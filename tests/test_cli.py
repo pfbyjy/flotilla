@@ -21,8 +21,12 @@ def test_cli_patterns_list_and_template():
 
     tmpl = runner.invoke(app, ["patterns", "map-reduce"])
     assert tmpl.exit_code == 0
-    assert "[jobs.map]" in tmpl.output
-    assert "[jobs.reduce]" in tmpl.output
+    assert "jobs:" in tmpl.output
+    assert "reduce:" in tmpl.output
+
+    tmpl_toml = runner.invoke(app, ["patterns", "map-reduce", "--format", "toml"])
+    assert tmpl_toml.exit_code == 0
+    assert "[jobs.map]" in tmpl_toml.output
 
 
 def test_cli_validate_workflow_dag_and_standard_harbor_task(tmp_path: Path):
@@ -36,7 +40,7 @@ def test_cli_validate_workflow_dag_and_standard_harbor_task(tmp_path: Path):
     (task_dir / "instruction.md").write_text("Solve it.\n", encoding="utf-8")
 
     for target in [
-        str(EXAMPLES_DIR / "workflow.toml"),
+        str(EXAMPLES_DIR / "workflow.yml"),
         str(EXAMPLES_DIR / "prompts_dag.toml"),
         str(task_dir),
     ]:

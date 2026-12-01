@@ -164,7 +164,8 @@ def test_all_builtin_pattern_templates_validate():
         wf = sample_workflow_for_pattern(name)
         plan = wf.validate_workflow()
         assert plan.order
-        # Round-trip via TOML cleanly
+        # Round-trip via YAML and TOML cleanly
+        assert Workflow.model_validate_yaml(wf.model_dump_yaml()).name == wf.name
         assert Workflow.model_validate_toml(wf.model_dump_toml()).name == wf.name
 
 
@@ -190,7 +191,7 @@ async def test_regular_single_harbor_task_exec_and_verify(tmp_path: Path):
 
 async def test_github_actions_workflow_uses_harbor_task_and_promotes(tmp_path: Path):
     harbor_task = _make_standard_harbor_task(tmp_path / "existing-task", with_verifier=False)
-    wf = Workflow.from_toml_file(EXAMPLES_DIR / "workflow.toml")
+    wf = Workflow.from_file(EXAMPLES_DIR / "workflow.yml")
     # Also wire a regular single Harbor task into the same workflow!
     wf = wf.model_copy(
         update={

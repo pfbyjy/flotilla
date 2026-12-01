@@ -1164,7 +1164,7 @@ class Run:
         """Execute a GitHub-Actions-style `Workflow` through this `Run` session."""
         plan = wf.validate_workflow()
         self.roles.update(wf.roles)
-        (self.run_dir / "workflow.toml").write_text(wf.model_dump_toml(), encoding="utf-8")
+        (self.run_dir / "workflow.yml").write_text(wf.model_dump_yaml(), encoding="utf-8")
 
         job_results: dict[str, NodeResult | MapResult] = {}
         succeeded: set[str] = set()

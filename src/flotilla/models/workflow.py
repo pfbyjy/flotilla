@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import tomli_w
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from flotilla.models.dag import (
     BoardConfig,
@@ -239,6 +240,27 @@ class Workflow(BaseModel):
     )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("on", mode="before")
+    @classmethod
+    def _coerce_on(cls, v: Any) -> list[str]:
+        if isinstance(v, str):
+            return [v]
+        return list(v)
+
+    @classmethod
+    def model_validate_yaml(cls, text: str) -> Workflow:
+        data = yaml.safe_load(text) or {}
+        if not isinstance(data, dict):
+            raise DagValidationError("Workflow YAML root must be a mapping.")
+        # YAML 1.1 (PyYAML) parses bare `on:` as boolean True; normalize back to "on".
+        if True in data and "on" not in data:
+            data = {("on" if k is True else k): v for k, v in data.items()}
+        return cls.model_validate(data)
+
+    @classmethod
+    def from_yaml_file(cls, path: Path | str) -> Workflow:
+        return cls.model_validate_yaml(Path(path).read_text(encoding="utf-8"))
+
     @classmethod
     def model_validate_toml(cls, text: str) -> Workflow:
         return cls.model_validate(tomllib.loads(text))
@@ -246,6 +268,34 @@ class Workflow(BaseModel):
     @classmethod
     def from_toml_file(cls, path: Path | str) -> Workflow:
         return cls.model_validate_toml(Path(path).read_text(encoding="utf-8"))
+
+    @classmethod
+    def from_file(cls, path: Path | str) -> Workflow:
+        """Load a Workflow from `.yml`/`.yaml` or `.toml`."""
+        p = Path(path)
+        if p.suffix.lower() in {".yml", ".yaml"}:
+            return cls.from_yaml_file(p)
+        return cls.from_toml_file(p)
+
+    def model_dump_yaml(self) -> str:
+        raw = strip_none(self.model_dump(mode="json", exclude_none=True, exclude_defaults=True))
+        # Always keep name + jobs visible even if defaults match
+        ordered: dict[str, Any] = {"name": self.name}
+        if "on" in raw:
+            ordered["on"] = raw.pop("on")
+        for key in (
+            "description",
+            "environment",
+            "execution",
+            "roles",
+            "jobs",
+            "verifier",
+            "metadata",
+        ):
+            if key in raw:
+                ordered[key] = raw.pop(key)
+        ordered.update(raw)
+        return yaml.safe_dump(ordered, sort_keys=False, width=100)
 
     def model_dump_toml(self) -> str:
         raw = self.model_dump(mode="json", exclude_none=True)

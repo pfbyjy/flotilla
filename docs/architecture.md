@@ -14,8 +14,8 @@ When you skip the verifier (`verifier.disable = true`), Harbor becomes a **repro
 
 Instead of two competing DAG frameworks, Flotilla has **one async `Run` engine** (`flotilla.run.Run`) with two ergonomic frontends:
 
-1. **GitHub-Actions-style TOML workflows (`Workflow`)**:
-   - Flat `[jobs.<id>]` map with `needs = [...]` (parallel by default).
+1. **GitHub-Actions-style YAML (or TOML) workflows (`Workflow`)**:
+   - Strictly Pydantic-validated (`extra="forbid"`), flat `jobs:` map with `needs` (parallel by default).
    - `uses = "./path/to/harbor-task"` runs any regular single-step or multi-step Harbor task directory.
    - `matrix = { ... }` fans out across isolated sandboxes (`max_parallel`, `min_succeeded` quorum).
    - `steps = [...]` runs sequential shell (`run`) and agent (`prompt`, optional `resume = true`) steps inside one container.

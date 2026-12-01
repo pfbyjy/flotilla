@@ -1,0 +1,77 @@
+# GitHub-Actions-style multi-agent workflow in YAML (validated strictly by Pydantic v2).
+# - Each job under `jobs:` runs in an isolated Harbor sandbox (or multi-container swarm/pod).
+# - `needs` defines the DAG; jobs run in parallel by default.
+# - `matrix` fans out across isolated sandboxes (`max_parallel`, `min_succeeded`).
+# - `inputs` are uploaded read-only at runtime (zero Dockerfile rebuilds in prod).
+#
+# Validate:  flotilla validate examples/workflow.yml
+# Run:       flotilla run examples/workflow.yml
+
+name: repo-audit
+on: [manual, pr]
+
+environment:
+  docker_image: python:3.12-slim
+
+execution:
+  max_parallel_setup: 4
+  n_concurrent_trials: 4
+  per_provider_concurrency:
+    openai: 8
+    anthropic: 6
+
+roles:
+  sol:
+    agent: codex
+    model: openai/gpt-6.2-sol
+    reasoning_effort: high
+  sonnet:
+    agent: claude-code
+    model: anthropic/claude-sonnet-5-5
+
+jobs:
+  # Job 1: single container mapping the repo once for downstream jobs
+  scout:
+    role: sonnet
+    prompt: Map the repository structure and key entrypoints. Write /outputs/map.md.
+    outputs:
+      - /outputs/map.md
+
+  # Job 2: matrix fan-out across isolated sandboxes (with quorum & step retries)
+  analyze:
+    needs: [scout]
+    role: sol
+    matrix:
+      section: [auth, billing, queue]
+    max_parallel: 3
+    min_succeeded: 2
+    inputs:
+      /inputs/map.md: scout:map.md
+    outputs:
+      - /outputs/findings.json
+    retry:
+      max_attempts: 3
+      backoff_sec: 5.0
+    prompt: |
+      Read /inputs/map.md and audit the `${{ matrix.section }}` subsystem for bugs and edge cases.
+      Write structured JSON findings to /outputs/findings.json.
+
+  # Job 3: pure peer swarm (isolated containers talking via host-relayed `collab`)
+  reconcile:
+    needs: [analyze]
+    inputs:
+      /inputs/analyze: analyze:*
+    outputs:
+      - /outputs/final.json
+    swarm:
+      prompt: Review all findings under /inputs/analyze, debate disagreements over `collab`, and produce /outputs/final.json.
+      board:
+        transport: host_relay
+        stop_when: leader_done
+      peers:
+        - name: lead
+          role: sol
+          leader: true
+        - name: critic
+          role: sonnet
+          on_error: degrade_to_leader

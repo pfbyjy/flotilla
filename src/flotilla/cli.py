@@ -47,7 +47,9 @@ def _load_python_attr(target: str) -> Any:
     return obj
 
 
-def _load_toml_target(path: Path) -> Workflow | FlotillaTaskConfig:
+def _load_spec_file(path: Path) -> Workflow | FlotillaTaskConfig:
+    if path.suffix.lower() in {".yml", ".yaml"}:
+        return Workflow.from_yaml_file(path)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     if "jobs" in data:
         return Workflow.model_validate(data)
@@ -58,10 +60,10 @@ def _load_toml_target(path: Path) -> Workflow | FlotillaTaskConfig:
 def validate(
     target: str = typer.Argument(
         ...,
-        help="Path to workflow.toml, task.toml, Harbor task dir, or script.py:workflow",
+        help="Path to workflow.yml/.toml, task.toml, Harbor task dir, or script.py:workflow",
     ),
 ) -> None:
-    """Validate a workflow.toml, task.toml DAG, or standard Harbor task directory."""
+    """Validate a workflow.yml/.toml, task.toml DAG, or standard Harbor task directory."""
     if ":" in target and not Path(target).exists():
         loaded: Any = _load_python_attr(target)
         if callable(loaded) and not isinstance(loaded, (Workflow, FlotillaTaskConfig)):
@@ -72,7 +74,7 @@ def validate(
             cfg_path = p / "task.toml"
             if not cfg_path.is_file():
                 raise typer.BadParameter(f"Directory '{p}' does not contain task.toml")
-            loaded = _load_toml_target(cfg_path)
+            loaded = _load_spec_file(cfg_path)
             if isinstance(loaded, FlotillaTaskConfig) and not loaded.has_dag_features():
                 ok_exec = Task.is_valid_dir(p, disable_verification=True)
                 ok_eval = Task.is_valid_dir(p, disable_verification=False)
@@ -84,7 +86,7 @@ def validate(
                 )
                 return
         elif p.is_file():
-            loaded = _load_toml_target(p)
+            loaded = _load_spec_file(p)
         else:
             raise typer.BadParameter(f"Target not found: {target}")
 
@@ -184,7 +186,7 @@ def compile_cmd(
 def run(
     target: str = typer.Argument(
         ...,
-        help="Harbor task dir, task.toml, workflow.toml, or script.py:main",
+        help="Harbor task dir, task.toml, workflow.yml/.toml, or script.py:main",
     ),
     out: Path | None = typer.Option(None, "--out", "-o", help="Explicit run output directory"),
     verify: bool = typer.Option(
@@ -229,7 +231,7 @@ def run(
         if not p.is_file():
             raise typer.BadParameter(f"Target not found: {target}")
 
-        loaded = _load_toml_target(p)
+        loaded = _load_spec_file(p)
         if isinstance(loaded, Workflow):
             async with Flotilla.run(
                 loaded.name, run_dir=out, settings=settings, verify=verify
@@ -343,13 +345,14 @@ def promote(
 def patterns(
     name: str | None = typer.Argument(
         None,
-        help="Optional pattern name to print a starter GitHub-Actions-style workflow.toml.",
+        help="Optional pattern name to print a starter GitHub-Actions-style workflow.yml.",
     ),
+    fmt: str = typer.Option("yaml", "--format", "-f", help="Output format: yaml or toml."),
 ) -> None:
-    """List general workflow patterns or dump a starter workflow.toml."""
+    """List general workflow patterns or dump a starter workflow.yml (or .toml)."""
     if name is not None:
         wf = sample_workflow_for_pattern(name)
-        typer.echo(wf.model_dump_toml())
+        typer.echo(wf.model_dump_toml() if fmt.lower() == "toml" else wf.model_dump_yaml())
         return
 
     table = Table(title="Flotilla Patterns")
@@ -358,7 +361,7 @@ def patterns(
     for info in PATTERN_CATALOG.values():
         table.add_row(info.name, info.summary)
     console.print(table)
-    console.print("Run `flotilla patterns <name>` to print a starter workflow.toml.")
+    console.print("Run `flotilla patterns <name>` to print a starter workflow.yml.")
 
 
 if __name__ == "__main__":

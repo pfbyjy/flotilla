@@ -141,9 +141,14 @@ def test_quorum_exceeds_dependencies_rejected():
 
 
 def test_github_actions_workflow_example_and_isolation():
-    wf = Workflow.from_toml_file(EXAMPLES_DIR / "workflow.toml")
+    wf = Workflow.from_file(EXAMPLES_DIR / "workflow.yml")
+    assert wf.on == ["manual", "pr"]
     plan = wf.validate_workflow()
     assert plan.waves == [["scout"], ["analyze"], ["reconcile"]]
+
+    # YAML and TOML round-trips preserve schema strictly
+    assert Workflow.model_validate_yaml(wf.model_dump_yaml()).name == wf.name
+    assert Workflow.model_validate_toml(wf.model_dump_toml()).name == wf.name
 
     # Non-ancestor input reference must raise DagIsolationError
     leaky = Workflow(

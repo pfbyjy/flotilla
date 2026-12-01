@@ -5,7 +5,7 @@
 Flotilla turns Harbor into a general multi-agent **execution environment**:
 
 1. **Skip the verifier by default** — run regular Harbor tasks, multi-job workflows, and pure peer swarms directly in Harbor sandboxes (Docker, Modal, Daytona, Podman, ...) with zero dummy `tests/test.sh`.
-2. **GitHub-Actions-style TOML workflows OR normal async Python** — write `[jobs.<id>]` with `needs`, `matrix`, `uses`, `steps`, and `swarm` in TOML, or write normal Python (`async with Flotilla.run(...) as r:`) with real `if/else` and loops. Both run on the same engine.
+2. **GitHub-Actions-style YAML workflows OR normal async Python** — write `jobs:` with `needs`, `matrix`, `uses`, `steps`, and `swarm` in strictly Pydantic-validated YAML (or TOML), or write normal Python (`async with Flotilla.run(...) as r:`) with real `if/else` and loops. Both run on the same engine.
 3. **Regular single Harbor tasks work natively** — `flotilla run ./tasks/my-task [--verify]`, `uses = "./tasks/my-task"` in a workflow, or `await r.harbor_task("./tasks/my-task")` in Python.
 4. **Runtime artifact staging + trivial prod-to-eval** — in live runs, inter-job inputs are uploaded read-only via `upload_file` (no Docker image rebuilds). Every run saves `run-manifest.json`, and `flotilla promote` freezes any node + its snapshotted inputs + a verifier into a reproducible Harbor eval task.
 
@@ -35,72 +35,71 @@ flotilla run ./tasks/my-harbor-task
 flotilla run ./tasks/my-harbor-task --verify
 ```
 
-### 2. GitHub-Actions-style workflow ([examples/workflow.toml](examples/workflow.toml))
+### 2. GitHub-Actions-style workflow ([examples/workflow.yml](examples/workflow.yml))
 
-```toml
-name = "repo-audit"
-on = ["manual", "pr"]
+```yaml
+name: repo-audit
+on: [manual, pr]
 
-[roles.sol]
-agent = "codex"
-model = "openai/gpt-6.2-sol"
-reasoning_effort = "high"
+roles:
+  sol:
+    agent: codex
+    model: openai/gpt-6.2-sol
+    reasoning_effort: high
+  sonnet:
+    agent: claude-code
+    model: anthropic/claude-sonnet-5-5
 
-[roles.sonnet]
-agent = "claude-code"
-model = "anthropic/claude-sonnet-5-5"
+jobs:
+  # Job 1: single container
+  scout:
+    role: sonnet
+    prompt: Map the repository structure and key entrypoints. Write /outputs/map.md.
+    outputs: [/outputs/map.md]
 
-# Job 1: single container
-[jobs.scout]
-role = "sonnet"
-prompt = "Map the repository structure and write /outputs/map.md."
-outputs = ["/outputs/map.md"]
+  # Job 2: matrix fan-out across isolated sandboxes (with quorum & retries)
+  analyze:
+    needs: [scout]
+    role: sol
+    matrix:
+      section: [auth, billing, queue]
+    max_parallel: 3
+    min_succeeded: 2
+    inputs:
+      /inputs/map.md: scout:map.md
+    outputs: [/outputs/findings.json]
+    prompt: Read /inputs/map.md and audit ${{ matrix.section }}. Write /outputs/findings.json.
 
-# Job 2: matrix fan-out across isolated sandboxes (with quorum & retries)
-[jobs.analyze]
-needs = ["scout"]
-role = "sol"
-max_parallel = 3
-min_succeeded = 2
-inputs = { "/inputs/map.md" = "scout:map.md" }
-outputs = ["/outputs/findings.json"]
-prompt = "Read /inputs/map.md and audit ${{ matrix.section }}. Write /outputs/findings.json."
-
-[jobs.analyze.matrix]
-section = ["auth", "billing", "queue"]
-
-# Job 3: pure peer swarm (isolated containers talking via auto-injected `collab`)
-[jobs.reconcile]
-needs = ["analyze"]
-inputs = { "/inputs/analyze" = "analyze:*" }
-outputs = ["/outputs/final.json"]
-
-[jobs.reconcile.swarm]
-prompt = "Debate /inputs/analyze over `collab` and agree on /outputs/final.json."
-
-[[jobs.reconcile.swarm.peers]]
-name = "lead"
-role = "sol"
-leader = true
-
-[[jobs.reconcile.swarm.peers]]
-name = "critic"
-role = "sonnet"
-on_error = "degrade_to_leader"
+  # Job 3: pure peer swarm (isolated containers talking via auto-injected `collab`)
+  reconcile:
+    needs: [analyze]
+    inputs:
+      /inputs/analyze: analyze:*
+    outputs: [/outputs/final.json]
+    swarm:
+      prompt: Debate /inputs/analyze over `collab` and agree on /outputs/final.json.
+      peers:
+        - name: lead
+          role: sol
+          leader: true
+        - name: critic
+          role: sonnet
+          on_error: degrade_to_leader
 ```
 
 You can also mix regular Harbor tasks right into a workflow:
 
-```toml
-[jobs.existing_task]
-uses = "./tasks/fix-auth-bug"
-role = "sol"
-verify = true
+```yaml
+jobs:
+  existing_task:
+    uses: ./tasks/fix-auth-bug
+    role: sol
+    verify: true
 ```
 
 ```bash
-flotilla validate examples/workflow.toml
-flotilla run examples/workflow.toml
+flotilla validate examples/workflow.yml
+flotilla run examples/workflow.yml
 ```
 
 ### 3. Or write normal async Python ([examples/python_run.py](examples/python_run.py))
