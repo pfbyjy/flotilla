@@ -16,11 +16,14 @@ Exercises the full live stack without mocks:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
@@ -31,9 +34,14 @@ from flotilla import (
     BoardConfig,
     EventLog,
     Flotilla,
+    JobSpec,
+    JobSwarmConfig,
     Peer,
     RunManifest,
+    SwarmApp,
     VerifierSpec,
+    Workflow,
+    create_app,
     load_viz_state,
     promote_run_to_eval,
     render_viz_html,
@@ -364,3 +372,147 @@ async def test_real_docker_dynamic_swarm_spawn_remove_and_viz(tmp_path: Path):
     assert "elastic-room" in html
     assert "specialist" in html
     assert "SPECIALIST_LIVE_REPORT" in html
+
+
+class RealInteractiveAppAgent(BaseAgent):
+    """Real Docker Harbor agent that communicates with an external App consumer via `collab reply`."""
+
+    @staticmethod
+    def name() -> str:
+        return "flotilla-interactive-app-agent"
+
+    def version(self) -> str | None:
+        return "0.1.0"
+
+    async def setup(self, environment: BaseEnvironment) -> None:
+        res = await environment.exec("mkdir -p /outputs")
+        assert res.return_code == 0, res.stderr
+
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        id_res = await environment.exec('printf "%s" "${FLOTILLA_PEER_NAME:-}"')
+        peer_name = (id_res.stdout or "").strip()
+
+        if peer_name == "lead":
+            # Signal consumer we are ready for live mid-run steering
+            r1 = await environment.exec('/usr/local/bin/collab reply "ASKING_CONSUMER_FOR_FOCUS"')
+            assert r1.return_code == 0, r1.stderr
+
+            got_msg = ""
+            for _ in range(45):
+                rd = await environment.exec("/usr/local/bin/collab read --wait 1 --json")
+                assert rd.return_code == 0, rd.stderr
+                msgs = json.loads(rd.stdout or "[]")
+                for m in msgs:
+                    if m.get("sender") == "user" and m.get("body"):
+                        got_msg = m["body"]
+                        break
+                if got_msg:
+                    break
+            assert got_msg, "lead never received live consumer message inside Docker"
+
+            r2 = await environment.exec(f'/usr/local/bin/collab reply "CONFIRMED: {got_msg}"')
+            assert r2.return_code == 0, r2.stderr
+            w = await environment.exec(
+                f"printf 'Handled: %s' {shlex.quote(got_msg)} > /outputs/answer.md"
+            )
+            assert w.return_code == 0, w.stderr
+            d = await environment.exec('/usr/local/bin/collab done "answered"')
+            assert d.return_code == 0, d.stderr
+        else:
+            await environment.exec("sleep 20")
+
+        context.model_usage = {
+            "test/app": ModelUsage(n_input_tokens=15, n_output_tokens=8, cost_usd=0.01)
+        }
+        context.cost_usd = 0.01
+
+
+INTERACTIVE_APP_AGENT_PATH = "tests.test_docker_e2e:RealInteractiveAppAgent"
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="Docker daemon not available")
+async def test_real_docker_swarm_app_live_steer_and_reply(tmp_path: Path):
+    """End-to-end live Docker Swarm App: consumer starts session, steers mid-flight, gets reply & artifact."""
+    live_agent = AgentSpec(import_path=INTERACTIVE_APP_AGENT_PATH, model="test/app")
+    swarm_app = SwarmApp(
+        name="docker-live-desk",
+        description="Live Docker interactive swarm app",
+        mode="session",
+        workflow=Workflow(
+            name="docker-live-wf",
+            agents={"responder": live_agent},
+            jobs={
+                "helpdesk": JobSpec(
+                    swarm=JobSwarmConfig(
+                        prompt="Assist the user.",
+                        board=BoardConfig(
+                            transport="host_relay",
+                            room_id="live-desk-room",
+                            stop_when="leader_done",
+                            poll_interval_sec=0.25,
+                        ),
+                        peers=[
+                            Peer(name="lead", agent="responder", leader=True),
+                            Peer(name="helper", agent="responder"),
+                        ],
+                    ),
+                    outputs=["/outputs/answer.md"],
+                )
+            },
+        ),
+    )
+
+    api = create_app(swarm_app, data_dir=tmp_path / "live_server_data")
+    transport = httpx.ASGITransport(app=api)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        start = await client.post("/sessions", json={"message": "Check auth latency"})
+        assert start.status_code == 202
+        sid = start.json()["session_id"]
+
+        # Wait until the live Docker container emits `ASKING_CONSUMER_FOR_FOCUS`
+        manager = api.state.manager
+        for _ in range(120):
+            evs = manager.load_all_events(sid)
+            if any(
+                e.kind == "user_reply" and "ASKING_CONSUMER_FOR_FOCUS" in e.data.get("body", "")
+                for e in evs
+            ):
+                break
+            await asyncio.sleep(0.25)
+        else:
+            raise AssertionError("Docker swarm never emitted ASKING_CONSUMER_FOR_FOCUS")
+
+        # Send live consumer steering message while Docker swarm is running!
+        steer = await client.post(
+            f"/sessions/{sid}/messages",
+            json={"message": "Focus on OAuth refresh"},
+        )
+        assert steer.status_code == 200
+        assert steer.json()["action"] == "steered"
+
+        # Wait for turn to complete cleanly into `idle`
+        for _ in range(120):
+            cur = (await client.get(f"/sessions/{sid}")).json()
+            if cur["status"] in ("idle", "completed", "failed"):
+                break
+            await asyncio.sleep(0.25)
+
+        final = (await client.get(f"/sessions/{sid}")).json()
+        assert final["status"] == "idle", final
+        reply_bodies = [m["content"] for m in final["messages"] if m["role"] == "assistant"]
+        assert any("CONFIRMED: Focus on OAuth refresh" in b for b in reply_bodies), reply_bodies
+        assert "answer.md" in final["artifacts"]
+        assert not any("room-transcript" in a for a in final["artifacts"])
+
+        art = await client.get(f"/sessions/{sid}/artifacts/answer.md")
+        assert art.status_code == 200
+        assert art.text == "Handled: Focus on OAuth refresh"
+
+        viz = await client.get(f"/builder/sessions/{sid}/viz")
+        assert viz.status_code == 200
+        assert "live-desk-room" in viz.text

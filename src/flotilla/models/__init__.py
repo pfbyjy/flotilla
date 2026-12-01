@@ -1,6 +1,7 @@
 """Public Pydantic models for Flotilla agents, Harbor task.toml DAGs, workflows, and run manifests."""
 
 from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec, infer_provider
+from flotilla.models.app import AppInputField, SwarmApp
 from flotilla.models.dag import (
     BoardConfig,
     CollabParticipant,
@@ -44,6 +45,7 @@ __all__ = [
     "AgentOverride",
     "AgentRef",
     "AgentSpec",
+    "AppInputField",
     "AssetMount",
     "BoardConfig",
     "CollabParticipant",
@@ -69,6 +71,7 @@ __all__ = [
     "StepJoinConfig",
     "StepOutput",
     "StepRetryConfig",
+    "SwarmApp",
     "VerifierSpec",
     "Workflow",
     "WorkflowPlan",

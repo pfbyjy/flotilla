@@ -1,0 +1,354 @@
+"""FastAPI application cleanly separating Consumer App API/UI from Builder Debug/Viz/Promote routes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from flotilla.control import ControlMessage
+from flotilla.models.app import SwarmApp
+from flotilla.models.run import VerifierSpec
+from flotilla.run import SandboxBackend
+from flotilla.runtime.promote import promote_run_to_eval
+from flotilla.server.session import SessionManager, TurnDispatcher, project_consumer_event
+from flotilla.server.ui import render_consumer_ui
+from flotilla.settings import FlotillaSettings
+from flotilla.viz.renderer import render_viz_html
+
+
+class StartSessionRequest(BaseModel):
+    message: str = Field(min_length=1)
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+
+class SendMessageRequest(BaseModel):
+    message: str = Field(min_length=1)
+    target: str = "lead"
+
+
+class BuilderControlRequest(BaseModel):
+    op: str = Field(description="steer | spawn | remove | cancel")
+    target: str = "lead"
+    body: str = ""
+    peer: str | None = None
+    prompt: str | None = None
+    agent: str | None = None
+    reason: str | None = None
+
+
+class PromoteSessionRequest(BaseModel):
+    out_dir: str | None = None
+    node: str | None = None
+    inline_verifier: str | None = None
+    require_artifacts: list[str] = Field(default_factory=list)
+
+
+def _extract_bearer(request: Request, query_param: str) -> str | None:
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    val = request.query_params.get(query_param)
+    return val.strip() if val else None
+
+
+def create_app(
+    swarm_app: SwarmApp,
+    *,
+    data_dir: Path | str,
+    base_dir: Path | None = None,
+    settings: FlotillaSettings | None = None,
+    backend: SandboxBackend | None = None,
+    provider_override: str | None = None,
+    dispatcher: TurnDispatcher | None = None,
+    api_key: str | None = None,
+    builder_key: str | None = None,
+) -> FastAPI:
+    """Create the FastAPI server with separate Consumer (`/`, `/sessions/*`) and Builder (`/builder/*`) APIs."""
+    eff_api_key = api_key if api_key is not None else (os.getenv("FLOTILLA_API_KEY") or None)
+    eff_builder_key = (
+        builder_key if builder_key is not None else (os.getenv("FLOTILLA_BUILDER_KEY") or None)
+    )
+
+    manager = SessionManager(
+        swarm_app=swarm_app,
+        data_dir=data_dir,
+        base_dir=base_dir,
+        settings=settings,
+        backend=backend,
+        provider_override=provider_override,
+        dispatcher=dispatcher,
+    )
+
+    api = FastAPI(
+        title=swarm_app.name,
+        description=swarm_app.description,
+        version=swarm_app.version,
+    )
+    api.state.manager = manager
+    api.state.swarm_app = swarm_app
+
+    async def _require_consumer_auth(request: Request) -> None:
+        if not eff_api_key:
+            return
+        token = _extract_bearer(request, "api_key")
+        if not token or not secrets.compare_digest(token, eff_api_key):
+            raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+    async def _require_builder_auth(request: Request) -> None:
+        required = eff_builder_key or eff_api_key
+        if not required:
+            return
+        token = _extract_bearer(request, "builder_key") or _extract_bearer(request, "api_key")
+        if not token or not secrets.compare_digest(token, required):
+            raise HTTPException(status_code=401, detail="Invalid or missing builder key.")
+
+    # =========================================================================
+    # CONSUMER SURFACE (zero internal Harbor, agent, or container details!)
+    # =========================================================================
+
+    @api.get("/", response_class=HTMLResponse, include_in_schema=False)
+    async def consumer_home() -> HTMLResponse:
+        return HTMLResponse(render_consumer_ui(swarm_app, requires_api_key=bool(eff_api_key)))
+
+    @api.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        return {"ok": True, "app": swarm_app.name, "version": swarm_app.version}
+
+    @api.get("/info", dependencies=[Depends(_require_consumer_auth)])
+    async def app_info() -> dict[str, Any]:
+        return swarm_app.public_info()
+
+    @api.get("/sessions", dependencies=[Depends(_require_consumer_auth)])
+    async def list_sessions() -> list[dict[str, Any]]:
+        return [s.to_consumer_summary() for s in manager.list_sessions()]
+
+    @api.post("/sessions", status_code=202, dependencies=[Depends(_require_consumer_auth)])
+    async def start_session(req: StartSessionRequest) -> dict[str, Any]:
+        try:
+            rec = await manager.start_session(message=req.message, inputs=req.inputs)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return rec.to_consumer_dict()
+
+    @api.get("/sessions/{session_id}", dependencies=[Depends(_require_consumer_auth)])
+    async def get_session(session_id: str) -> dict[str, Any]:
+        try:
+            rec = manager.load_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return rec.to_consumer_dict()
+
+    @api.post("/sessions/{session_id}/messages", dependencies=[Depends(_require_consumer_auth)])
+    async def post_session_message(session_id: str, req: SendMessageRequest) -> dict[str, Any]:
+        try:
+            rec, action = await manager.send_message(
+                session_id, message=req.message, target=req.target
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"action": action, "session": rec.to_consumer_dict()}
+
+    @api.post("/sessions/{session_id}/stop", dependencies=[Depends(_require_consumer_auth)])
+    async def stop_session(
+        session_id: str,
+        force: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            rec = await manager.stop_session(session_id, force=force)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return rec.to_consumer_dict()
+
+    @api.get(
+        "/sessions/{session_id}/artifacts/{artifact_path:path}",
+        dependencies=[Depends(_require_consumer_auth)],
+    )
+    async def download_artifact(session_id: str, artifact_path: str) -> FileResponse:
+        try:
+            path = manager.resolve_artifact_path(session_id, artifact_path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(path, filename=path.name)
+
+    @api.get("/sessions/{session_id}/stream", dependencies=[Depends(_require_consumer_auth)])
+    async def stream_consumer_events(
+        session_id: str,
+        request: Request,
+        follow: bool = Query(default=True),
+        until_idle: bool = Query(default=False),
+    ) -> StreamingResponse:
+        try:
+            manager.load_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        last_event_id = request.headers.get("last-event-id")
+
+        async def _gen():
+            sent: set[str] = set()
+            seen_last = last_event_id is None
+            while True:
+                if await request.is_disconnected():
+                    break
+                events = manager.load_all_events(session_id)
+                for ev in events:
+                    if not seen_last:
+                        if ev.event_id == last_event_id:
+                            seen_last = True
+                        sent.add(ev.event_id)
+                        continue
+                    if ev.event_id in sent:
+                        continue
+                    sent.add(ev.event_id)
+                    projected = project_consumer_event(
+                        ev, expose_internals=swarm_app.expose_internals
+                    )
+                    if projected is not None:
+                        yield f"id: {ev.event_id}\ndata: {json.dumps(projected)}\n\n"
+
+                rec = manager.load_session(session_id)
+                if not follow or rec.status in ("completed", "failed", "cancelled"):
+                    break
+                if rec.status == "idle":
+                    if until_idle:
+                        break
+                    await asyncio.sleep(0.5)
+                    yield ": keepalive\n\n"
+                    continue
+                await asyncio.sleep(0.35)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # =========================================================================
+    # BUILDER / OPERATOR SURFACE (full swarm internals, viz, overrides, promote)
+    # =========================================================================
+
+    @api.get("/builder/sessions", dependencies=[Depends(_require_builder_auth)])
+    async def builder_list_sessions() -> list[dict[str, Any]]:
+        return [s.to_builder_dict() for s in manager.list_sessions()]
+
+    @api.get("/builder/sessions/{session_id}/state", dependencies=[Depends(_require_builder_auth)])
+    async def builder_session_state(session_id: str) -> dict[str, Any]:
+        try:
+            return manager.load_builder_viz_state(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.get(
+        "/builder/sessions/{session_id}/viz",
+        response_class=HTMLResponse,
+        dependencies=[Depends(_require_builder_auth)],
+    )
+    async def builder_session_viz(session_id: str, request: Request) -> HTMLResponse:
+        try:
+            rec = manager.load_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        bkey = _extract_bearer(request, "builder_key") or _extract_bearer(request, "api_key")
+        qs = f"?builder_key={bkey}" if bkey else ""
+        target = Path(rec.latest_run_dir) if rec.latest_run_dir else manager.session_dir(session_id)
+        html = render_viz_html(
+            target if target.is_dir() else manager.session_dir(session_id),
+            live=True,
+            state_url=f"/builder/sessions/{session_id}/state{qs}",
+        )
+        return HTMLResponse(html)
+
+    @api.get("/builder/sessions/{session_id}/events", dependencies=[Depends(_require_builder_auth)])
+    async def builder_session_events(
+        session_id: str,
+        request: Request,
+        follow: bool = Query(default=False),
+    ) -> StreamingResponse:
+        try:
+            manager.load_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        async def _gen():
+            sent: set[str] = set()
+            while True:
+                if await request.is_disconnected():
+                    break
+                for ev in manager.load_all_events(session_id):
+                    if ev.event_id in sent:
+                        continue
+                    sent.add(ev.event_id)
+                    yield f"id: {ev.event_id}\ndata: {ev.model_dump_json()}\n\n"
+                rec = manager.load_session(session_id)
+                if not follow or rec.status in ("completed", "failed", "cancelled", "idle"):
+                    break
+                await asyncio.sleep(0.35)
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @api.post(
+        "/builder/sessions/{session_id}/control", dependencies=[Depends(_require_builder_auth)]
+    )
+    async def builder_control(session_id: str, req: BuilderControlRequest) -> dict[str, Any]:
+        if req.op not in {"steer", "spawn", "remove", "cancel"}:
+            raise HTTPException(status_code=422, detail=f"Unsupported op '{req.op}'.")
+        try:
+            await manager.send_builder_control(
+                session_id,
+                ControlMessage(
+                    op=req.op,  # type: ignore[arg-type]
+                    actor="operator",
+                    target=req.target,
+                    body=req.body,
+                    peer=req.peer,
+                    prompt=req.prompt,
+                    agent=req.agent,
+                    reason=req.reason,
+                ),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "session_id": session_id, "op": req.op}
+
+    @api.post(
+        "/builder/sessions/{session_id}/promote", dependencies=[Depends(_require_builder_auth)]
+    )
+    async def builder_promote(session_id: str, req: PromoteSessionRequest) -> dict[str, Any]:
+        try:
+            rec = manager.load_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not rec.latest_run_dir:
+            raise HTTPException(status_code=409, detail="Session has no completed turn yet.")
+        out_dir = (
+            Path(req.out_dir).resolve()
+            if req.out_dir
+            else (manager.data_dir / "promoted_evals" / session_id)
+        )
+        v_spec = VerifierSpec(
+            inline_script=req.inline_verifier,
+            required_artifacts=list(req.require_artifacts),
+            enabled=True,
+        )
+        eval_dir = promote_run_to_eval(
+            run_dir=Path(rec.latest_run_dir),
+            output_dir=out_dir,
+            verifier=v_spec,
+            node_name=req.node,
+            settings=settings,
+        )
+        return {"ok": True, "eval_dir": str(eval_dir)}
+
+    return api

@@ -19,6 +19,9 @@ EventKind = Literal[
     "peer_removed",
     "peer_done",
     "message",
+    "user_message",
+    "user_reply",
+    "session_status",
 ]
 
 

@@ -11,15 +11,19 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import httpx
 import typer
+import yaml
 from harbor.models.task.task import Task
 from rich.console import Console
 from rich.table import Table
 
-from flotilla.models import FlotillaTaskConfig, RunManifest, VerifierSpec, Workflow
+from flotilla.deploy import deploy_to_modal
+from flotilla.models import FlotillaTaskConfig, RunManifest, SwarmApp, VerifierSpec, Workflow
 from flotilla.patterns import PATTERN_CATALOG, sample_workflow_for_pattern
 from flotilla.run import Flotilla
 from flotilla.runtime import FlotillaCompiler, promote_run_to_eval
+from flotilla.server import create_app
 from flotilla.settings import load_settings
 from flotilla.viz import render_viz_html, render_viz_terminal, serve_viz
 
@@ -48,9 +52,13 @@ def _load_python_attr(target: str) -> Any:
     return obj
 
 
-def _load_spec_file(path: Path) -> Workflow | FlotillaTaskConfig:
+def _load_spec_file(path: Path) -> SwarmApp | Workflow | FlotillaTaskConfig:
     if path.suffix.lower() in {".yml", ".yaml"}:
-        return Workflow.from_yaml_file(path)
+        raw_text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_text) or {}
+        if isinstance(data, dict) and ("workflow" in data or "workflow_file" in data):
+            return SwarmApp.model_validate_yaml(raw_text)
+        return Workflow.model_validate_yaml(raw_text)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     if "jobs" in data:
         return Workflow.model_validate(data)
@@ -94,6 +102,21 @@ def validate(
             base_dir = p.resolve().parent
         else:
             raise typer.BadParameter(f"Target not found: {target}")
+
+    if isinstance(loaded, SwarmApp):
+        wf = loaded.resolve_workflow(base_dir)
+        console.print(
+            f"[bold green]Valid Swarm App:[/bold green] {loaded.name} "
+            f"(v{loaded.version}, mode={loaded.mode})"
+        )
+        if loaded.inputs:
+            console.print(
+                "Consumer inputs: "
+                + ", ".join(
+                    f"{k}:{f.type}{'*' if f.required else ''}" for k, f in loaded.inputs.items()
+                )
+            )
+        loaded = wf
 
     if isinstance(loaded, Workflow):
         plan = loaded.validate_workflow()
@@ -270,6 +293,8 @@ def run(
             raise typer.BadParameter(f"Target not found: {target}")
 
         loaded = _load_spec_file(p)
+        if isinstance(loaded, SwarmApp):
+            loaded = loaded.resolve_workflow(p.parent)
         if isinstance(loaded, Workflow):
             async with Flotilla.run(
                 loaded.name, run_dir=out, settings=settings, verify=verify
@@ -432,6 +457,251 @@ def viz(
         import webbrowser
 
         webbrowser.open(dest.as_uri())
+
+
+def _parse_kv_inputs(entries: list[str]) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    for item in entries:
+        if "=" not in item:
+            raise typer.BadParameter(f"Expected --input key=value, got: {item}")
+        k, v = item.split("=", 1)
+        parsed[k.strip()] = v
+    return parsed
+
+
+def _stream_sse_turn(
+    client: httpx.Client,
+    base_url: str,
+    session_id: str,
+    headers: dict[str, str],
+) -> None:
+    url = f"{base_url.rstrip('/')}/sessions/{session_id}/stream?until_idle=true"
+    with client.stream("GET", url, headers=headers, timeout=None) as resp:
+        resp.raise_for_status()
+        for line in resp.iter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            raw = line.removeprefix("data:").strip()
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            etype = ev.get("type")
+            if etype == "progress":
+                console.print(f"[dim]… {ev.get('detail', 'Working...')}[/dim]")
+            elif etype == "reply":
+                console.print(f"[bold cyan]app>[/bold cyan] {ev.get('content', '')}")
+            elif etype == "artifact":
+                arts = ", ".join(ev.get("artifacts", []))
+                console.print(f"[green]artifacts:[/green] {arts}")
+            elif etype == "status" and ev.get("status") in ("failed", "cancelled"):
+                console.print(f"[bold red]{ev.get('status')}:[/bold red] {ev.get('detail', '')}")
+
+
+@app.command()
+def serve(
+    target: Path = typer.Argument(..., help="Path to app.yml or workflow.yml/.toml"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host"),
+    port: int = typer.Option(8000, "--port", "-p", help="Bind port"),
+    data_dir: Path = typer.Option(
+        Path(".flotilla_data"), "--data-dir", help="Session & artifact storage directory"
+    ),
+    provider: str | None = typer.Option(
+        None, "--provider", help="Override Harbor environment provider (e.g. docker, modal)"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", envvar="FLOTILLA_API_KEY", help="Optional Consumer Bearer API key"
+    ),
+    builder_key: str | None = typer.Option(
+        None,
+        "--builder-key",
+        envvar="FLOTILLA_BUILDER_KEY",
+        help="Optional Builder Bearer key for /builder/* routes",
+    ),
+    config: Path | None = typer.Option(None, "--config", help="Optional flotilla.toml path"),
+) -> None:
+    """Serve a Flotilla Swarm App locally (Consumer Web UI/API + Builder Viz/Control)."""
+    import uvicorn
+
+    swarm_app, base_dir = SwarmApp.from_file(target)
+    fastapi_app = create_app(
+        swarm_app,
+        data_dir=data_dir,
+        base_dir=base_dir,
+        settings=load_settings(config),
+        provider_override=provider,
+        api_key=api_key,
+        builder_key=builder_key,
+    )
+    console.print(
+        f"[bold green]Serving Swarm App:[/bold green] {swarm_app.name} (mode={swarm_app.mode})"
+    )
+    console.print(f"  Consumer UI / API: [cyan]http://{host}:{port}/[/cyan]")
+    console.print(f"  Builder Sessions:  [magenta]http://{host}:{port}/builder/sessions[/magenta]")
+    uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command()
+def deploy(
+    target: Path = typer.Argument(..., help="Path to app.yml or workflow.yml/.toml"),
+    out: Path | None = typer.Option(
+        None, "--out", "-o", help="Output directory for generated Modal deployment bundle"
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Generate modal_app.py + inlined app.yml without invoking `modal deploy`.",
+    ),
+    env: str | None = typer.Option(None, "--env", help="Optional Modal environment name"),
+) -> None:
+    """Deploy a Flotilla Swarm App to Modal (Consumer UI/API + Modal Sandboxes + Builder Viz)."""
+    try:
+        inlined, modal_file = deploy_to_modal(target, out_dir=out, dry_run=dry_run, env_name=env)
+    except RuntimeError as exc:
+        console.print(f"[bold red]Deploy error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if dry_run:
+        console.print(
+            f"[bold green]Generated Modal bundle for '{inlined.name}':[/bold green] {modal_file}"
+        )
+        console.print(f"Deploy anytime with: [cyan]modal deploy {modal_file}[/cyan]")
+    else:
+        console.print(f"[bold green]Deployed '{inlined.name}' to Modal[/bold green] ({modal_file})")
+
+
+@app.command()
+def call(
+    url: str = typer.Argument(..., help="Deployed Swarm App base URL (e.g. https://...modal.run)"),
+    message: str = typer.Argument(..., help="Message / request to send to the App"),
+    inputs: list[str] = typer.Option([], "--input", "-i", help="Optional key=value app inputs"),
+    session_id: str | None = typer.Option(
+        None, "--session", "-s", help="Existing session_id to continue or steer"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", envvar="FLOTILLA_API_KEY", help="Optional Consumer Bearer API key"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print final session JSON"),
+) -> None:
+    """Consumer CLI: send a request to a deployed Swarm App and stream the response."""
+    base = url.rstrip("/")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    with httpx.Client(timeout=60.0) as client:
+        if session_id:
+            resp = client.post(
+                f"{base}/sessions/{session_id}/messages",
+                json={"message": message},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            sid = session_id
+        else:
+            resp = client.post(
+                f"{base}/sessions",
+                json={"message": message, "inputs": _parse_kv_inputs(inputs)},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            sid = resp.json()["session_id"]
+            if not json_output:
+                console.print(f"[dim]session: {sid}[/dim]")
+
+        if not json_output:
+            _stream_sse_turn(client, base, sid, headers)
+            final = client.get(f"{base}/sessions/{sid}", headers=headers)
+            final.raise_for_status()
+            sdata = final.json()
+            if sdata.get("artifacts"):
+                console.print(
+                    "[bold]Downloads:[/bold] "
+                    + ", ".join(f"{base}/sessions/{sid}/artifacts/{a}" for a in sdata["artifacts"])
+                )
+        else:
+            # Wait for stream completion silently then emit final JSON
+            with client.stream(
+                "GET",
+                f"{base}/sessions/{sid}/stream?until_idle=true",
+                headers=headers,
+                timeout=None,
+            ) as sresp:
+                sresp.raise_for_status()
+                for _ in sresp.iter_lines():
+                    pass
+            final = client.get(f"{base}/sessions/{sid}", headers=headers)
+            final.raise_for_status()
+            typer.echo(json.dumps(final.json(), indent=2))
+
+
+@app.command()
+def chat(
+    url: str = typer.Argument(..., help="Deployed Swarm App base URL"),
+    inputs: list[str] = typer.Option([], "--input", "-i", help="Optional key=value app inputs"),
+    api_key: str | None = typer.Option(
+        None, "--api-key", envvar="FLOTILLA_API_KEY", help="Optional Consumer Bearer API key"
+    ),
+) -> None:
+    """Consumer CLI: interactive multi-turn chat session with a deployed Swarm App."""
+    base = url.rstrip("/")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    parsed_inputs = _parse_kv_inputs(inputs)
+    with httpx.Client(timeout=60.0) as client:
+        info = client.get(f"{base}/info", headers=headers)
+        info.raise_for_status()
+        meta = info.json()
+        console.print(
+            f"[bold green]Connected to {meta['name']}[/bold green] "
+            f"(v{meta.get('version', '0.1.0')}, mode={meta.get('mode', 'session')})"
+        )
+        if meta.get("description"):
+            console.print(f"[dim]{meta['description']}[/dim]")
+        console.print("[dim]Type a message, /stop to cancel, or /exit to quit.[/dim]")
+
+        sid: str | None = None
+        while True:
+            try:
+                user_text = console.input("[bold blue]you>[/bold blue] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
+                break
+            if not user_text:
+                continue
+            if user_text in {"/exit", "/quit"}:
+                break
+            if user_text == "/stop" and sid:
+                client.post(f"{base}/sessions/{sid}/stop", headers=headers)
+                console.print("[yellow]Session stopped.[/yellow]")
+                sid = None
+                continue
+
+            if sid is None:
+                resp = client.post(
+                    f"{base}/sessions",
+                    json={"message": user_text, "inputs": parsed_inputs},
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                sid = resp.json()["session_id"]
+            else:
+                resp = client.post(
+                    f"{base}/sessions/{sid}/messages",
+                    json={"message": user_text},
+                    headers=headers,
+                )
+                if resp.status_code == 409:
+                    console.print(
+                        "[yellow]Previous task completed; starting a new session.[/yellow]"
+                    )
+                    resp = client.post(
+                        f"{base}/sessions",
+                        json={"message": user_text, "inputs": parsed_inputs},
+                        headers=headers,
+                    )
+                    resp.raise_for_status()
+                    sid = resp.json()["session_id"]
+                else:
+                    resp.raise_for_status()
+
+            _stream_sse_turn(client, base, sid, headers)
 
 
 @app.command()

@@ -362,11 +362,17 @@ def _safe_json_for_script(payload: dict[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
 
 
-def render_viz_html(run_dir: Path | str, *, live: bool = False) -> str:
+def render_viz_html(
+    run_dir: Path | str,
+    *,
+    live: bool = False,
+    state_url: str = "/api/state",
+) -> str:
     """Render a self-contained dark-mode interactive HTML visualizer for a Flotilla run."""
     state = load_viz_state(run_dir)
     initial_json = _safe_json_for_script(state)
     live_flag = "true" if live else "false"
+    state_url_json = json.dumps(state_url)
     title = f"Flotilla Viz — {state['name']}"
 
     return f"""<!DOCTYPE html>
@@ -499,6 +505,9 @@ def render_viz_html(run_dir: Path | str, *, live: bool = False) -> str:
   .k-peer_removed {{ background: rgba(239,68,68,.16); color: #fca5a5; }}
   .k-peer_done {{ background: rgba(167,139,250,.18); color: #ddd6fe; }}
   .k-artifact_handoff {{ background: rgba(245,158,11,.16); color: #fcd34d; }}
+  .k-user_message {{ background: rgba(244,114,182,.18); color: #f9a8d4; }}
+  .k-user_reply {{ background: rgba(34,197,94,.22); color: #86efac; }}
+  .k-session_status {{ background: rgba(56,189,248,.14); color: #bae6fd; }}
   .k-node_started, .k-node_finished {{ background: rgba(148,163,184,.16); color: #cbd5e1; }}
   .ev-time {{ font-size: 10px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
   .ev-body {{ font-size: 12px; color: var(--text); white-space: pre-wrap; word-break: break-word; line-height: 1.4; }}
@@ -555,6 +564,7 @@ def render_viz_html(run_dir: Path | str, *, live: bool = False) -> str:
 
 <script>
 const LIVE_MODE = {live_flag};
+const STATE_URL = {state_url_json};
 let STATE = {initial_json};
 let CURRENT_VIEW = (STATE.rooms && STATE.rooms.length > 0) ? 'swarm' : 'dag';
 let SELECTED_ROOM = (STATE.rooms && STATE.rooms.length > 0) ? STATE.rooms[0].room_id : null;
@@ -1041,6 +1051,12 @@ function renderFeed() {{
       body = `Started <strong>${{esc(ev.node)}}</strong> (${{esc(ev.data?.kind || 'agent')}})`;
     }} else if (ev.kind === 'node_finished') {{
       body = `Finished <strong>${{esc(ev.node)}}</strong> → <strong>${{esc(ev.data?.status || '')}}</strong> ($${{Number(ev.data?.cost_usd || 0).toFixed(4)}})`;
+    }} else if (ev.kind === 'user_message') {{
+      body = `<strong>USER</strong>: ${{esc(ev.data?.body || '')}}`;
+    }} else if (ev.kind === 'user_reply') {{
+      body = `<strong>APP REPLY</strong> (${{esc(ev.actor || 'app')}}): ${{esc(ev.data?.body || '')}}`;
+    }} else if (ev.kind === 'session_status') {{
+      body = `Session status → <strong>${{esc(ev.data?.status || '')}}</strong> ${{esc(ev.data?.detail || '')}}`;
     }}
 
     const stepNum = idx + 1;
@@ -1072,7 +1088,7 @@ render();
 if (LIVE_MODE) {{
   setInterval(async () => {{
     try {{
-      const res = await fetch('/api/state', {{ cache: 'no-store' }});
+      const res = await fetch(STATE_URL, {{ cache: 'no-store' }});
       if (!res.ok) return;
       const next = await res.json();
       const prevLen = (STATE.events || []).length;

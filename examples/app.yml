@@ -1,0 +1,30 @@
+# Deployable Flotilla Swarm App (`flotilla serve examples/app.yml` or `flotilla deploy examples/app.yml`)
+# Consumers only see `name`, `description`, `welcome_message`, and `inputs` (never internal agents/containers).
+name: incident-desk
+description: Multi-agent incident triage & root-cause analysis desk.
+version: 0.2.0
+mode: session
+idle_timeout_sec: 900
+welcome_message: >
+  Describe an outage, failing test, or error trace. I will dispatch specialists
+  to investigate and reply with root cause and a verified fix.
+
+inputs:
+  repo_url:
+    type: string
+    description: Optional Git repository URL to inspect
+    required: false
+  severity:
+    type: string
+    description: Incident severity (sev1, sev2, sev3)
+    default: sev2
+
+# Internal swarm implementation (hidden from consumers; inspectable by builders under /builder/*)
+workflow_file: ./dynamic_swarm.yml
+
+# Modal cloud deployment configuration
+modal_app_name: flotilla-incident-desk
+modal_secret_names:
+  - flotilla-secrets
+modal_volume_name: flotilla-incident-runs
+modal_timeout_sec: 3600

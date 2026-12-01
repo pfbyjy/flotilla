@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from flotilla.control import ControlChannel
 from flotilla.events import EventLog
 from flotilla.models.dag import BoardConfig, CollabParticipant
 
@@ -312,6 +313,12 @@ def cmd_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reply(args: argparse.Namespace) -> int:
+    args.to = "user"
+    args.tag = "reply"
+    return cmd_post(args)
+
+
 def cmd_peers(args: argparse.Namespace) -> int:
     room_dir = _room_dir()
     peers_file = room_dir / "peers.json"
@@ -353,6 +360,11 @@ def main() -> int:
     p_post.add_argument("--to", default="all")
     p_post.add_argument("--tag", default="message")
     p_post.set_defaults(func=cmd_post)
+
+    p_reply = sub.add_parser("reply", help="Send a consumer-facing reply to the user")
+    p_reply.add_argument("message", nargs="*")
+    p_reply.add_argument("--file")
+    p_reply.set_defaults(func=cmd_reply)
 
     p_read = sub.add_parser("read", help="Read unread messages")
     p_read.add_argument("--wait", type=float, default=0.0)
@@ -413,9 +425,13 @@ CMD="${1:-}"
 shift
 
 case "$CMD" in
-    post)
+    post|reply)
         TO="all"
         TAG="message"
+        if [ "$CMD" = "reply" ]; then
+            TO="user"
+            TAG="reply"
+        fi
         FILE=""
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -585,6 +601,7 @@ class CollabBridge:
         node_name: str | None = None,
         on_spawn: ControlHandler | None = None,
         on_remove: ControlHandler | None = None,
+        control_channel: ControlChannel | None = None,
     ) -> None:
         self.room_id = board.room_id or room_id
         self.board = board
@@ -594,6 +611,7 @@ class CollabBridge:
         self._node_name = node_name or self.room_id
         self._on_spawn = on_spawn
         self._on_remove = on_remove
+        self._control_channel = control_channel
 
         self._messages: list[CollabMessage] = []
         self._done_peers: dict[str, str] = {}
@@ -662,7 +680,8 @@ class CollabBridge:
             f"You are `{participant.name}` collaborating with peers: {peers or '(none yet)'}.{role_note}",
             f"Use `{cli}` to coordinate:",
             f'- `{cli} post "<message>"` (optional `--to <peer>` or `--tag <tag>`)',
-            f"- `{cli} read --wait 15` (read unread peer messages)",
+            f'- `{cli} reply "<message>"` (send a direct user-facing response)',
+            f"- `{cli} read --wait 15` (read unread peer or user messages)",
             f"- `{cli} history` (view full room transcript)",
             f'- `{cli} done "<summary>"` when your work in this room is complete.',
         ]
@@ -997,15 +1016,107 @@ class CollabBridge:
                     tag="control_error",
                 )
 
+    def _emit_message_events(self, msg: CollabMessage) -> None:
+        if self._event_log is None:
+            return
+        self._event_log.emit(
+            "message",
+            node=self._node_name,
+            room_id=self.room_id,
+            actor=msg.sender,
+            target=msg.to,
+            data={"seq": msg.seq, "tag": msg.tag, "body": msg.body},
+        )
+        if msg.to == "user" or msg.tag == "reply":
+            self._event_log.emit(
+                "user_reply",
+                node=self._node_name,
+                room_id=self.room_id,
+                actor=msg.sender,
+                target="user",
+                data={"seq": msg.seq, "body": msg.body},
+            )
+
+    async def _drain_external_control(self, *, process_control: bool) -> int:
+        """Drain live user/operator messages, spawn/remove overrides, and cancel signals."""
+        if self._control_channel is None:
+            return 0
+        added = 0
+        for ext in self._control_channel.drain():
+            if ext.op == "cancel":
+                self._stop_reason = "cancelled"
+                self._append_system_message(f"Session cancelled by {ext.actor}.", tag="control")
+                self._stop_event.set()
+                return added
+            if ext.op in ("user_message", "steer"):
+                target = ext.target
+                if target == "lead":
+                    target = self.leader_name or "all"
+                msg = CollabMessage(
+                    seq=len(self._messages) + 1,
+                    ts=ext.ts,
+                    room_id=self.room_id,
+                    sender=ext.actor,
+                    to=target,
+                    tag=ext.op,
+                    body=ext.body,
+                )
+                self._messages.append(msg)
+                added += 1
+                self._last_activity_mono = time.monotonic()
+                if self._event_log is not None:
+                    self._event_log.emit(
+                        "message",
+                        node=self._node_name,
+                        room_id=self.room_id,
+                        actor=msg.sender,
+                        target=msg.to,
+                        data={"seq": msg.seq, "tag": msg.tag, "body": msg.body},
+                    )
+            elif process_control and ext.op == "spawn" and ext.peer:
+                req = ControlRequest(
+                    op="spawn",
+                    requested_by=ext.actor,
+                    peer=ext.peer,
+                    prompt=ext.prompt or "",
+                    agent=ext.agent,
+                )
+                if self._on_spawn is not None:
+                    try:
+                        await self._on_spawn(req)
+                    except Exception as exc:  # noqa: BLE001
+                        self._append_system_message(
+                            f"Operator spawn of '{req.peer}' failed: {exc}", tag="control_error"
+                        )
+            elif process_control and ext.op == "remove" and ext.peer:
+                req = ControlRequest(
+                    op="remove",
+                    requested_by=ext.actor,
+                    peer=ext.peer,
+                    reason=ext.reason or "removed by operator",
+                )
+                if self._on_remove is not None:
+                    try:
+                        await self._on_remove(req)
+                    except Exception as exc:  # noqa: BLE001
+                        self._append_system_message(
+                            f"Operator removal of '{req.peer}' failed: {exc}", tag="control_error"
+                        )
+                else:
+                    await self.remove_peer(req.peer, removed_by=req.requested_by, reason=req.reason)
+        return added
+
     async def sync_once(self, *, process_control: bool = True) -> int:
         """Drain outboxes, done markers, and control requests; fan out messages to inboxes."""
-        new_count = 0
+        new_count = await self._drain_external_control(process_control=process_control)
+        if self._stop_event.is_set():
+            return new_count
         room_dir = self.container_room_dir
         active_snapshot = list(self.active_participants)
 
         if self.board.transport == "shared_volume":
             if not active_snapshot:
-                return 0
+                return new_count
             first_env = self.service_envs[active_snapshot[0].name]
             res = await first_env.exec(
                 f"if [ -f {shlex.quote(room_dir)}/messages.jsonl ]; then "
@@ -1019,19 +1130,11 @@ class CollabBridge:
                         parsed.append(CollabMessage.model_validate_json(line))
                 if len(parsed) > len(self._messages):
                     new_msgs = parsed[len(self._messages) :]
-                    new_count = len(new_msgs)
+                    new_count += len(new_msgs)
                     self._messages = parsed
                     self._last_activity_mono = time.monotonic()
-                    if self._event_log is not None:
-                        for m in new_msgs:
-                            self._event_log.emit(
-                                "message",
-                                node=self._node_name,
-                                room_id=self.room_id,
-                                actor=m.sender,
-                                target=m.to,
-                                data={"seq": m.seq, "tag": m.tag, "body": m.body},
-                            )
+                    for m in new_msgs:
+                        self._emit_message_events(m)
             await self._poll_done_markers(first_env, room_dir)
             if process_control and self.board.dynamic:
                 for req in await self._drain_control_requests(first_env, room_dir):
@@ -1079,15 +1182,7 @@ class CollabBridge:
                     self._messages.append(msg)
                     new_count += 1
                     self._last_activity_mono = time.monotonic()
-                    if self._event_log is not None:
-                        self._event_log.emit(
-                            "message",
-                            node=self._node_name,
-                            room_id=self.room_id,
-                            actor=msg.sender,
-                            target=msg.to,
-                            data={"seq": msg.seq, "tag": msg.tag, "body": msg.body},
-                        )
+                    self._emit_message_events(msg)
 
             await self._poll_done_markers(env, room_dir)
             if process_control and self.board.dynamic:

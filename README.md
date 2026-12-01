@@ -8,7 +8,8 @@ Flotilla turns Harbor into a general multi-agent **execution environment**:
 2. **GitHub-Actions-style YAML workflows OR normal async Python** — write `jobs:` with `needs`, `matrix`, `uses`, `steps`, and `swarm` in strictly Pydantic-validated YAML (or TOML), or write normal Python (`async with Flotilla.run(...) as r:`) with real `if/else` and loops.
 3. **Clear agent separation (`name` ≠ `harness` ≠ `model`)** — define reusable `agents:` with a `harness` (`codex`, `claude-code`, `gemini-cli`, ...) and `model` (`openai/gpt-6.2-sol`, `anthropic/claude-sonnet-5-5`, ...), or pass an inline `{ harness, model }` directly on any job or peer.
 4. **Regular single Harbor tasks work natively** — `flotilla run ./tasks/my-task [--verify]`, `uses: ./tasks/my-task` in a workflow, or `await r.harbor_task("./tasks/my-task")` in Python.
-5. **Runtime artifact staging + trivial prod-to-eval** — in live runs, inter-job inputs are uploaded read-only via `upload_file` (no Docker image rebuilds). Every run saves `run-manifest.json`, and `flotilla promote` freezes any node + its snapshotted inputs + a verifier into a reproducible Harbor eval task.
+5. **Deployable Swarm Apps (Builder vs Consumer separation)** — wrap any workflow or dynamic swarm in an `app.yml`, run locally via `flotilla serve` or ship to Modal via `flotilla deploy`. Consumers talk to the App through a clean Web UI, SSE/HTTP API, or `flotilla chat` / `flotilla call` without ever seeing Harbor, containers, or internal peers; builders get `/builder/*` for live swarm viz, direct overrides, and prod-to-eval promotion.
+6. **Runtime artifact staging + trivial prod-to-eval** — in live runs, inter-job inputs are uploaded read-only via `upload_file` (no Docker image rebuilds). Every run saves `run-manifest.json`, and `flotilla promote` freezes any node + its snapshotted inputs + a verifier into a reproducible Harbor eval task.
 
 ---
 
@@ -16,6 +17,8 @@ Flotilla turns Harbor into a general multi-agent **execution environment**:
 
 ```bash
 uv pip install -e .
+# with Modal cloud deployment support:
+uv pip install -e ".[modal]"
 # or with dev tools:
 uv sync --extra dev
 ```
@@ -188,14 +191,58 @@ Inside the sandbox, agents control the swarm roster directly:
 
 ```bash
 collab spawn auth-auditor --prompt "Audit JWT validation" --agent debugger
+collab reply "Found the bug in auth/middleware.py — preparing fix."
 collab peers
 collab read --wait 20
 collab remove auth-auditor --reason "findings received"
 ```
 
-### 5. Swarm & Workflow Visualizer (`flotilla viz`)
+### 5. Deploy a Swarm as an App (Builder vs Consumer) ([examples/app.yml](examples/app.yml))
 
-Every run writes an append-only `events.jsonl` stream (`node_started`, `artifact_handoff`, `peer_joined`, `peer_removed`, `peer_done`, `message`, `node_finished`). Visualize any completed or in-progress run:
+Wrap any workflow or dynamic swarm in an `app.yml` to expose a clean App interface to end users while keeping internal agents, sandboxes, and peer chatter encapsulated:
+
+```yaml
+name: incident-desk
+description: Multi-agent incident triage & root-cause analysis desk.
+mode: session            # "session" (multi-turn + live steering) or "task" (one-shot)
+inputs:
+  repo_url:
+    type: string
+    description: Optional Git repository URL to inspect
+workflow_file: ./dynamic_swarm.yml
+modal_secret_names: [flotilla-secrets]
+```
+
+**Builder commands (dev, deploy, inspect, promote):**
+
+```bash
+# 1. Validate both consumer interface and internal workflow:
+flotilla validate examples/app.yml
+
+# 2. Run locally on Docker (serves Consumer Web UI at http://127.0.0.1:8000/ and Builder Viz at /builder/sessions):
+flotilla serve examples/app.yml
+
+# 3. Deploy to Modal (generates & deploys ASGI FastAPI + Modal worker + Modal Sandboxes + Volume + Queue):
+flotilla deploy examples/app.yml              # or --dry-run to inspect generated modal_app.py
+```
+
+**Consumer commands (zero YAML, Harbor, or container knowledge required):**
+
+```bash
+# Interactive multi-turn chat against any deployed App URL:
+flotilla chat https://<org>--flotilla-incident-desk-web.modal.run
+
+# One-shot call with live SSE streaming (or continue/steer an existing session with --session):
+flotilla call https://<org>--flotilla-incident-desk-web.modal.run "Auth 500s on /login" --input severity=sev1
+```
+
+**Clean API separation:**
+- **Consumer surface** (optional `FLOTILLA_API_KEY`): `GET /` (Web Chat UI), `GET /info`, `POST /sessions`, `POST /sessions/{id}/messages` (live steering if running, follow-up turn if idle), `GET /sessions/{id}/stream` (consumer-safe SSE — hides internal peer debates), `GET /sessions/{id}/artifacts/{path}`, `POST /sessions/{id}/stop`.
+- **Builder surface** (optional `FLOTILLA_BUILDER_KEY`): `GET /builder/sessions`, `GET /builder/sessions/{id}/viz` (live Swarm Visualizer), `GET /builder/sessions/{id}/events` (raw internal stream), `POST /builder/sessions/{id}/control` (operator `steer`/`spawn`/`remove`/`cancel`), `POST /builder/sessions/{id}/promote` (1-click prod → Harbor eval).
+
+### 6. Swarm & Workflow Visualizer (`flotilla viz`)
+
+Every run writes an append-only `events.jsonl` stream (`node_started`, `artifact_handoff`, `peer_joined`, `peer_removed`, `peer_done`, `message`, `user_message`, `user_reply`, `node_finished`). Visualize any completed or in-progress run:
 
 ```bash
 # Generate a self-contained interactive HTML visualizer (topology graph + spawn/remove arrows + time-scrubber playback):
@@ -208,14 +255,14 @@ flotilla viz jobs/repo-audit-20261201... --serve --port 8765
 flotilla viz jobs/repo-audit-20261201... --ascii
 ```
 
-### 6. Prompts-only Harbor `task.toml` DAG ([examples/prompts_dag.toml](examples/prompts_dag.toml))
+### 7. Prompts-only Harbor `task.toml` DAG ([examples/prompts_dag.toml](examples/prompts_dag.toml))
 
 ```bash
 flotilla validate examples/prompts_dag.toml
 flotilla compile examples/prompts_dag.toml --out /tmp/prompts-dag
 ```
 
-### 7. Production -> Eval Promotion
+### 8. Production -> Eval Promotion
 
 Every `flotilla run` saves `run-manifest.json` with snapshotted inputs, outputs, transcripts, trajectories, and per-model costs:
 

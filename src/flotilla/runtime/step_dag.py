@@ -35,6 +35,7 @@ from harbor.models.trial.result import ExceptionInfo, StepResult, TimingInfo
 from harbor.trial.trial import load_model_usage_from_trajectory, resolve_task_verifier_mode
 
 from flotilla.bridges.collab import CollabBridge, ControlRequest
+from flotilla.control import ControlChannel, get_active_control_channel
 from flotilla.events import EventLog
 from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec, infer_provider
 from flotilla.models.dag import (
@@ -153,6 +154,7 @@ class FlotillaDagRunner:
         default_agent_config: HarborAgentConfig | None = None,
         settings: FlotillaSettings | None = None,
         agent_builder: AgentBuilder = _default_agent_builder,
+        control_channel: ControlChannel | None = None,
     ) -> None:
         self.config = config
         self.plan: StepDagPlan = config.plan()
@@ -165,6 +167,7 @@ class FlotillaDagRunner:
             model_name=self.settings.default_model,
         )
         self._agent_builder = agent_builder
+        self._control_channel = control_channel or get_active_control_channel()
 
         self._service_envs: dict[str, ServiceEnvironment] = {
             svc: ServiceEnvironment(base_env, svc) for svc in self.plan.all_services
@@ -811,6 +814,7 @@ class FlotillaDagRunner:
                 node_name=step.name,
                 on_spawn=_handle_spawn,
                 on_remove=_handle_remove,
+                control_channel=self._control_channel,
             )
             await bridge.setup()
             await bridge.start_relay()
@@ -1222,6 +1226,7 @@ def install_flotilla_runtime(settings: FlotillaSettings | None = None) -> None:
                 run_dir=self.paths.trial_dir,
                 default_agent_config=self.config.agent,
                 settings=active_settings,
+                control_channel=get_active_control_channel(),
             )
             await runner.prepare()
             self._flotilla_runner = runner  # type: ignore[attr-defined]

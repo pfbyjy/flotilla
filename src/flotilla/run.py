@@ -41,6 +41,11 @@ from harbor.models.trial.config import (
 )
 from harbor.trial.trial import Trial
 
+from flotilla.control import (
+    ControlChannel,
+    reset_active_control_channel,
+    set_active_control_channel,
+)
 from flotilla.events import EventLog
 from flotilla.models.agents import AgentRef, AgentSpec
 from flotilla.models.dag import (
@@ -362,6 +367,7 @@ class Run:
         agents: dict[str, AgentSpec] | None = None,
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
+        control_channel: ControlChannel | None = None,
     ) -> None:
         self.name = name
         self.settings = settings or FlotillaSettings()
@@ -395,6 +401,7 @@ class Run:
         ).resolve()
         self._nodes: list[NodeRecord] = []
         self._node_lock = asyncio.Lock()
+        self.control_channel = control_channel
         self.event_log = EventLog(self.run_dir / "events.jsonl", run_id=self.run_id)
         self.manifest: RunManifest | None = None
 
@@ -648,15 +655,19 @@ class Run:
                 Path(tmp) / node_slug,
                 env_spec=env_spec,
             )
-            outcome = await self.backend.execute_trial(
-                task_dir=task_dir,
-                trial_dir=self.run_dir / "trials" / t_name,
-                trial_name=t_name,
-                agent_config=agent_cfg,
-                environment_provider=provider,
-                disable_verifier=disable_verifier,
-                load_trajectory=load_trajectory,
-            )
+            tok = set_active_control_channel(self.control_channel)
+            try:
+                outcome = await self.backend.execute_trial(
+                    task_dir=task_dir,
+                    trial_dir=self.run_dir / "trials" / t_name,
+                    trial_name=t_name,
+                    agent_config=agent_cfg,
+                    environment_provider=provider,
+                    disable_verifier=disable_verifier,
+                    load_trajectory=load_trajectory,
+                )
+            finally:
+                reset_active_control_channel(tok)
         finished_at = datetime.now(UTC)
         if outcome.events_path is not None:
             self.event_log.merge_from(outcome.events_path, node=name)
@@ -755,15 +766,19 @@ class Run:
                 "provider": provider,
             },
         )
-        outcome = await self.backend.execute_trial(
-            task_dir=snap_dir,
-            trial_dir=self.run_dir / "trials" / t_name,
-            trial_name=t_name,
-            agent_config=agent_cfg,
-            environment_provider=provider,
-            disable_verifier=disable_verifier,
-            load_trajectory=str(load_trajectory) if load_trajectory else None,
-        )
+        tok = set_active_control_channel(self.control_channel)
+        try:
+            outcome = await self.backend.execute_trial(
+                task_dir=snap_dir,
+                trial_dir=self.run_dir / "trials" / t_name,
+                trial_name=t_name,
+                agent_config=agent_cfg,
+                environment_provider=provider,
+                disable_verifier=disable_verifier,
+                load_trajectory=str(load_trajectory) if load_trajectory else None,
+            )
+        finally:
+            reset_active_control_channel(tok)
         finished_at = datetime.now(UTC)
         if outcome.events_path is not None:
             self.event_log.merge_from(outcome.events_path, node=node_name)
@@ -1837,6 +1852,7 @@ class Flotilla:
         agents: dict[str, AgentSpec] | None = None,
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
+        control_channel: ControlChannel | None = None,
     ) -> Run:
         return Run(
             name=name,
@@ -1848,4 +1864,5 @@ class Flotilla:
             agents=agents,
             execution=execution,
             verify=verify,
+            control_channel=control_channel,
         )
