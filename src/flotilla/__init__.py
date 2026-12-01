@@ -70,9 +70,11 @@ from flotilla.runtime import (
     ServiceEnvironment,
     install_flotilla_runtime,
     promote_run_to_eval,
+    run_eval_from_run,
 )
 from flotilla.server import (
     ChatMessage,
+    EvalRecord,
     LocalTurnDispatcher,
     SessionManager,
     SessionRecord,
@@ -115,6 +117,7 @@ __all__ = [
     "DagValidationError",
     "EnvironmentSpec",
     "EnvRef",
+    "EvalRecord",
     "EventLog",
     "ExecutionConfig",
     "FileControlChannel",
@@ -173,6 +176,7 @@ __all__ = [
     "render_modal_app_source",
     "render_viz_html",
     "render_viz_terminal",
+    "run_eval_from_run",
     "serve_viz",
     "validate_step_dag",
     "validate_workflow",

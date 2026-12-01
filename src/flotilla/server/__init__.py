@@ -3,6 +3,7 @@
 from flotilla.server.app import create_app
 from flotilla.server.session import (
     ChatMessage,
+    EvalRecord,
     LocalTurnDispatcher,
     SessionManager,
     SessionRecord,
@@ -13,6 +14,7 @@ from flotilla.server.ui import render_consumer_ui
 
 __all__ = [
     "ChatMessage",
+    "EvalRecord",
     "LocalTurnDispatcher",
     "SessionManager",
     "SessionRecord",

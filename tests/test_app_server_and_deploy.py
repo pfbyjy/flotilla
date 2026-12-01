@@ -110,6 +110,7 @@ class StubAppSandboxBackend:
             status="succeeded",
             outputs={out_file.name: out_file},
             events_path=ev_path,
+            rewards=None if disable_verifier else {"reward": 1.0},
             model_usage={
                 "anthropic/claude-sonnet-5-5": ModelUsageRecord(
                     n_input_tokens=100, n_output_tokens=40, cost_usd=0.07
@@ -271,6 +272,26 @@ async def test_consumer_builder_separation_auth_multiturn_sse_and_promote(tmp_pa
         assert promo.status_code == 200, promo.text
         eval_dir = Path(promo.json()["eval_dir"])
         assert Task.is_valid_dir(eval_dir, disable_verification=False)
+
+        # Builder 1-step semantic eval (no separate promote/pull dance!)
+        ev_res = await client.post(
+            f"/builder/sessions/{sid}/eval",
+            json={
+                "inline_verifier": "#!/usr/bin/env bash\nmkdir -p /logs/verifier\necho 1 > /logs/verifier/reward.txt\n",
+                "model": "anthropic/claude-haiku-4-5",
+            },
+            headers=b_headers,
+        )
+        assert ev_res.status_code == 200, ev_res.text
+        ev_data = ev_res.json()
+        assert ev_data["status"] == "succeeded"
+        assert ev_data["passed"] is True
+        assert ev_data["rewards"] == {"reward": 1.0}
+        assert ev_data["model"] == "anthropic/claude-haiku-4-5"
+
+        ev_list = (await client.get(f"/builder/sessions/{sid}/evals", headers=b_headers)).json()
+        assert len(ev_list) == 1
+        assert ev_list[0]["eval_id"] == ev_data["eval_id"]
 
 
 async def test_live_control_channel_steer_reply_and_cancel(tmp_path: Path):

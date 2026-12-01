@@ -709,6 +709,15 @@ wheels = [
 ]
 
 [[package]]
+name = "dockerfile-parse"
+version = "2.0.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/92/df/929ee0b5d2c8bd8d713c45e71b94ab57c7e11e322130724d54f469b2cd48/dockerfile-parse-2.0.1.tar.gz", hash = "sha256:3184ccdc513221983e503ac00e1aa504a2aa8f84e5de673c46b0b6eee99ec7bc", size = 24556, upload-time = "2023-07-18T13:36:07.897Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7a/6c/79cd5bc1b880d8c1a9a5550aa8dacd57353fa3bb2457227e1fb47383eb49/dockerfile_parse-2.0.1-py2.py3-none-any.whl", hash = "sha256:bdffd126d2eb26acf1066acb54cb2e336682e1d72b974a40894fac76a4df17f6", size = 14845, upload-time = "2023-07-18T13:36:06.052Z" },
+]
+
+[[package]]
 name = "docstring-parser"
 version = "0.18.0"
 source = { registry = "https://pypi.org/simple" }
@@ -901,6 +910,7 @@ dev = [
     { name = "ruff" },
 ]
 modal = [
+    { name = "harbor", extra = ["modal"] },
     { name = "modal" },
 ]
 
@@ -908,9 +918,10 @@ modal = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "harbor", specifier = ">=0.27.0" },
+    { name = "harbor", extras = ["modal"], marker = "extra == 'modal'", specifier = ">=0.27.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "jsonschema", specifier = ">=4.23.0" },
-    { name = "modal", marker = "extra == 'modal'", specifier = ">=0.73.0" },
+    { name = "modal", marker = "extra == 'modal'", specifier = ">=1.6.0" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pydantic-settings", specifier = ">=2.7.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
@@ -1101,6 +1112,12 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b2/24/f1819360ac28b889ce9c3e0de3c3cd991271ea651f3f649dad0794491270/harbor-0.27.0.tar.gz", hash = "sha256:043f35a1fb8ef5f1dfac7e23c2b27c818d17b59f9782a3ef21e10844e2ab089e", size = 2558160, upload-time = "2026-11-21T04:35:22.065Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/91/47/2c2dffef319bfc42ba409689b1018eeda8ea6f664c3df37355443c4b7328/harbor-0.27.0-py3-none-any.whl", hash = "sha256:79c4eea06e02229e36d85a584b447c907f936b52c02368ded9d0a1bb27bd3a00", size = 2810520, upload-time = "2026-11-21T04:35:17.553Z" },
+]
+
+[package.optional-dependencies]
+modal = [
+    { name = "dockerfile-parse" },
+    { name = "modal" },
 ]
 
 [[package]]

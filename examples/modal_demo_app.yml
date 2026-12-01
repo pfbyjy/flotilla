@@ -1,0 +1,59 @@
+# Live Modal Demo Swarm App:
+#   flotilla deploy examples/modal_demo_app.yml --env testing
+#   flotilla chat https://<org>-testing--flotilla-demo-swarm-web.modal.run
+name: demo-swarm
+description: Live 2-peer (+ dynamic specialist) Claude swarm running on Modal Sandboxes.
+version: 0.2.0
+mode: session
+welcome_message: >
+  Ask me to analyze, design, or code anything. A lead and reviewer collaborate
+  in isolated containers (and can spawn a specialist if needed) before replying.
+
+modal_app_name: flotilla-demo-swarm
+modal_secret_names:
+  - flotilla-demo-anthropic
+modal_volume_name: flotilla-demo-swarm-runs
+modal_timeout_sec: 1200
+
+workflow:
+  name: demo-swarm-wf
+  environment:
+    docker_image: python:3.12-slim
+    provider: modal
+  agents:
+    haiku:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-haiku-4-5-20251001
+  jobs:
+    collaborate:
+      outputs:
+        - /outputs/answer.md
+      swarm:
+        dynamic: true
+        max_peers: 3
+        allow_spawn: leader
+        allow_remove: leader
+        board:
+          transport: host_relay
+          room_id: demo-room
+          stop_when: leader_done
+          poll_interval_sec: 0.5
+        prompt: >
+          Work together in this swarm room to answer the user's request thoroughly.
+        peers:
+          - name: lead
+            agent: haiku
+            leader: true
+            prompt: >
+              You are the lead. Draft an initial solution and share it with `reviewer`
+              using `collab post "..."`. Wait for feedback with `collab read --wait 25`.
+              Incorporate any valid improvements, write the final clean markdown answer to
+              `/outputs/answer.md`, send the final answer to the user via `collab reply "..."`,
+              and finish with `collab done "complete"`.
+          - name: reviewer
+            agent: haiku
+            on_error: degrade_to_leader
+            prompt: >
+              You are the skeptical reviewer. Wait for `lead`'s proposal using
+              `collab read --wait 25`, test or critique edge cases briefly, post crisp
+              feedback with `collab post "..."`, and mark `collab done "reviewed"`.

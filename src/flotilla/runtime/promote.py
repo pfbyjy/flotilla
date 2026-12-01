@@ -14,6 +14,7 @@ import shutil
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from harbor.models.task.task import Task
 
@@ -168,3 +169,113 @@ def promote_run_to_eval(
         shutil.move(str(staged), str(out))
 
     return out
+
+
+async def run_eval_from_run(
+    *,
+    run_dir: Path,
+    verifier: VerifierSpec,
+    eval_run_dir: Path | None = None,
+    node_name: str | None = None,
+    agent_override_model: str | None = None,
+    agent_override_harness: str | None = None,
+    agent_override_import_path: str | None = None,
+    environment_provider: str | None = None,
+    settings: FlotillaSettings | None = None,
+    backend: Any = None,
+) -> dict[str, Any]:
+    """Run a 1-step Harbor eval directly from a recorded production run (zero manual promote/pull)."""
+    from flotilla.models.agents import AgentSpec
+    from flotilla.run import Flotilla
+
+    run_path = Path(run_dir).resolve()
+    manifest = RunManifest.load(run_path / "run-manifest.json")
+    node = _select_node(manifest, node_name)
+
+    with tempfile.TemporaryDirectory(prefix="flotilla_eval_task_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        eval_task_dir = promote_run_to_eval(
+            run_dir=run_path,
+            output_dir=tmp_path / "task",
+            verifier=verifier,
+            node_name=node.name,
+            settings=settings,
+        )
+
+        # If the user asked to test a different model or harness against this prod case,
+        # patch the temporary task's `[agents.*]` table as well as the default trial agent.
+        eval_agent: AgentSpec | None = None
+        if agent_override_model or agent_override_harness or agent_override_import_path:
+            eff_harness = agent_override_harness
+            eff_import = agent_override_import_path
+            if eff_harness is None and eff_import is None:
+                fallback_h = node.harness or (
+                    settings.default_harness if settings is not None else "codex"
+                )
+                if ":" in fallback_h:
+                    eff_import = fallback_h
+                else:
+                    eff_harness = fallback_h
+            eval_agent = AgentSpec(
+                harness=eff_harness,
+                import_path=eff_import,
+                model=agent_override_model or node.model,
+            )
+            cfg_path = eval_task_dir / "task.toml"
+            if cfg_path.is_file():
+                cfg = FlotillaTaskConfig.from_toml_file(cfg_path)
+                if cfg.agents:
+                    patched_agents = {}
+                    for k, spec in cfg.agents.items():
+                        upd: dict[str, Any] = {}
+                        if agent_override_model:
+                            upd["model"] = agent_override_model
+                        if agent_override_import_path:
+                            upd["import_path"] = agent_override_import_path
+                            upd["harness"] = None
+                        elif agent_override_harness:
+                            upd["harness"] = agent_override_harness
+                            upd["import_path"] = None
+                        patched_agents[k] = spec.model_copy(update=upd)
+                    cfg = cfg.model_copy(update={"agents": patched_agents})
+                    cfg_path.write_text(cfg.model_dump_toml(), encoding="utf-8")
+
+        provider = environment_provider or node.environment.provider
+        dest_run_dir = (
+            Path(eval_run_dir).resolve() if eval_run_dir is not None else (tmp_path / "run")
+        )
+        async with Flotilla.run(
+            f"eval-{node.name}",
+            run_dir=dest_run_dir,
+            settings=settings,
+            backend=backend,
+            verify=True,
+        ) as r:
+            res = await r.harbor_task(
+                eval_task_dir,
+                name=node.name,
+                agent=eval_agent,
+                environment_provider=provider,
+                verify=True,
+            )
+
+    rewards = res.rewards or {}
+    primary_reward = rewards.get("reward")
+    if primary_reward is None and rewards:
+        primary_reward = next(iter(rewards.values()))
+    passed = bool(res.ok and primary_reward is not None and float(primary_reward) > 0.0)
+    cost_delta = round(res.cost_usd - node.cost_usd, 8)
+    return {
+        "source_run_id": manifest.run_id,
+        "node": node.name,
+        "status": "succeeded" if res.ok else "failed",
+        "passed": passed,
+        "rewards": rewards,
+        "cost_usd": res.cost_usd,
+        "baseline_cost_usd": node.cost_usd,
+        "cost_delta_usd": cost_delta,
+        "model": agent_override_model or node.model,
+        "harness": agent_override_harness or agent_override_import_path or node.harness,
+        "outputs": sorted(res.record.outputs.keys()),
+        "error": res.record.error,
+    }

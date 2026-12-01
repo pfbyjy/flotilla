@@ -15,8 +15,10 @@ from pydantic import BaseModel, Field
 from flotilla.control import ControlChannel, ControlMessage, FileControlChannel
 from flotilla.events import EventLog, SwarmEvent
 from flotilla.models.app import SwarmApp
+from flotilla.models.run import VerifierSpec
 from flotilla.run import Flotilla, SandboxBackend
 from flotilla.runtime.compiler import slugify
+from flotilla.runtime.promote import run_eval_from_run
 from flotilla.settings import FlotillaSettings
 from flotilla.viz.renderer import load_viz_state
 
@@ -91,10 +93,35 @@ class SessionRecord(BaseModel):
         return self.model_dump(mode="json")
 
 
+class EvalRecord(BaseModel):
+    """Persisted record of one 1-step eval run executed directly against a prod session turn."""
+
+    eval_id: str
+    session_id: str
+    turn: int
+    node: str | None = None
+    status: Literal["running", "succeeded", "failed"] = "running"
+    passed: bool | None = None
+    rewards: dict[str, float] = Field(default_factory=dict)
+    cost_usd: float = 0.0
+    baseline_cost_usd: float = 0.0
+    cost_delta_usd: float = 0.0
+    model: str | None = None
+    harness: str | None = None
+    outputs: list[str] = Field(default_factory=list)
+    error: str | None = None
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    finished_at: str | None = None
+
+
 class TurnDispatcher(Protocol):
     """Pluggable execution dispatcher (in-process asyncio for local serve; Modal Function for cloud)."""
 
     async def dispatch_turn(self, session_id: str, turn: int, message: str) -> str | None: ...
+
+    async def dispatch_eval(
+        self, session_id: str, eval_id: str, spec: dict[str, Any]
+    ) -> str | None: ...
 
     def control_channel_for(self, session_id: str) -> ControlChannel: ...
 
@@ -125,6 +152,12 @@ class LocalTurnDispatcher:
 
         task.add_done_callback(_cleanup)
         return f"local:{session_id}:t{turn}"
+
+    async def dispatch_eval(
+        self, session_id: str, eval_id: str, spec: dict[str, Any]
+    ) -> str | None:
+        await self._manager.execute_eval(session_id, eval_id, spec)
+        return f"local:eval:{eval_id}"
 
     async def force_cancel(self, session_id: str, call_id: str | None) -> None:
         task = self._tasks.get(session_id)
@@ -178,12 +211,18 @@ def project_consumer_event(
         )
         return {**base, "type": "progress", "detail": detail}
     if ev.kind == "node_finished":
-        outputs = ev.data.get("outputs") or []
+        outputs = sorted(
+            {
+                Path(o).name
+                for o in (ev.data.get("outputs") or [])
+                if Path(o).name not in {"room-transcript.json", "room-transcript.jsonl"}
+            }
+        )
         if outputs:
             return {
                 **base,
                 "type": "artifact",
-                "artifacts": [Path(o).name for o in outputs],
+                "artifacts": outputs,
             }
         return None
     if expose_internals and ev.kind == "message":
@@ -615,3 +654,128 @@ class SessionManager:
         if artifact_names:
             return f"Done. Generated artifacts: {', '.join(artifact_names)}."
         return "Done."
+
+    def _eval_path(self, session_id: str, eval_id: str) -> Path:
+        return self.session_dir(session_id) / "evals" / slugify(eval_id) / "eval.json"
+
+    def save_eval(self, record: EvalRecord) -> None:
+        path = self._eval_path(record.session_id, record.eval_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+        tmp.replace(path)
+        self.dispatcher.commit_storage()
+
+    def load_eval(self, session_id: str, eval_id: str) -> EvalRecord:
+        self.dispatcher.reload_storage()
+        path = self._eval_path(session_id, eval_id)
+        if not path.is_file():
+            raise KeyError(f"Eval '{eval_id}' not found for session '{session_id}'.")
+        return EvalRecord.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def list_evals(self, session_id: str) -> list[EvalRecord]:
+        self.dispatcher.reload_storage()
+        evals_root = self.session_dir(session_id) / "evals"
+        if not evals_root.is_dir():
+            return []
+        out: list[EvalRecord] = []
+        for p in sorted(evals_root.glob("*/eval.json"), reverse=True):
+            try:
+                out.append(EvalRecord.model_validate_json(p.read_text(encoding="utf-8")))
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    async def start_eval(
+        self,
+        session_id: str,
+        *,
+        turn: int | None = None,
+        node: str | None = None,
+        inline_verifier: str | None = None,
+        require_artifacts: list[str] | None = None,
+        json_schemas: dict[str, dict[str, Any]] | None = None,
+        model: str | None = None,
+        harness: str | None = None,
+        import_path: str | None = None,
+    ) -> EvalRecord:
+        rec = self.load_session(session_id)
+        target_turn = turn or rec.turns
+        turn_dir = self.session_dir(session_id) / "turns" / f"turn_{target_turn:03d}"
+        if not (turn_dir / "run-manifest.json").is_file():
+            raise RuntimeError(
+                f"Session '{session_id}' turn {target_turn} has no completed run-manifest.json yet."
+            )
+        eval_id = f"eval-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        ev_rec = EvalRecord(
+            eval_id=eval_id,
+            session_id=session_id,
+            turn=target_turn,
+            node=node,
+            status="running",
+            model=model,
+            harness=harness or import_path,
+        )
+        self.save_eval(ev_rec)
+        spec = {
+            "turn": target_turn,
+            "node": node,
+            "inline_verifier": inline_verifier,
+            "require_artifacts": list(require_artifacts or []),
+            "json_schemas": dict(json_schemas or {}),
+            "model": model,
+            "harness": harness,
+            "import_path": import_path,
+        }
+        await self.dispatcher.dispatch_eval(session_id, eval_id, spec)
+        return self.load_eval(session_id, eval_id)
+
+    async def execute_eval(
+        self,
+        session_id: str,
+        eval_id: str,
+        spec: dict[str, Any],
+    ) -> EvalRecord:
+        ev_rec = self.load_eval(session_id, eval_id)
+        turn_dir = self.session_dir(session_id) / "turns" / f"turn_{int(spec['turn']):03d}"
+        eval_run_dir = self.session_dir(session_id) / "evals" / slugify(eval_id) / "run"
+
+        v_spec = VerifierSpec(
+            inline_script=spec.get("inline_verifier"),
+            required_artifacts=list(spec.get("require_artifacts") or []),
+            json_schemas=dict(spec.get("json_schemas") or {}),
+            enabled=True,
+        )
+        try:
+            outcome = await run_eval_from_run(
+                run_dir=turn_dir,
+                verifier=v_spec,
+                eval_run_dir=eval_run_dir,
+                node_name=spec.get("node"),
+                agent_override_model=spec.get("model"),
+                agent_override_harness=spec.get("harness"),
+                agent_override_import_path=spec.get("import_path"),
+                environment_provider=self.provider_override,
+                settings=self.settings,
+                backend=self.backend,
+            )
+            ev_rec.node = outcome["node"]
+            ev_rec.status = outcome["status"]
+            ev_rec.passed = outcome["passed"]
+            ev_rec.rewards = outcome["rewards"]
+            ev_rec.cost_usd = outcome["cost_usd"]
+            ev_rec.baseline_cost_usd = outcome["baseline_cost_usd"]
+            ev_rec.cost_delta_usd = outcome["cost_delta_usd"]
+            ev_rec.model = outcome["model"]
+            ev_rec.harness = outcome["harness"]
+            ev_rec.outputs = outcome["outputs"]
+            ev_rec.error = outcome["error"]
+            ev_rec.finished_at = datetime.now(UTC).isoformat()
+        except Exception as exc:  # noqa: BLE001
+            ev_rec.status = "failed"
+            ev_rec.passed = False
+            ev_rec.error = f"{type(exc).__name__}: {exc}"
+            ev_rec.finished_at = datetime.now(UTC).isoformat()
+
+        self.save_eval(ev_rec)
+        return ev_rec

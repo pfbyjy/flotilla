@@ -1042,7 +1042,11 @@ class CollabBridge:
         if self._control_channel is None:
             return 0
         added = 0
-        for ext in self._control_channel.drain():
+        if hasattr(self._control_channel, "drain_async"):
+            drained = await self._control_channel.drain_async()  # type: ignore[attr-defined]
+        else:
+            drained = self._control_channel.drain()
+        for ext in drained:
             if ext.op == "cancel":
                 self._stop_reason = "cancelled"
                 self._append_system_message(f"Session cancelled by {ext.actor}.", tag="control")

@@ -22,7 +22,7 @@ from flotilla.deploy import deploy_to_modal
 from flotilla.models import FlotillaTaskConfig, RunManifest, SwarmApp, VerifierSpec, Workflow
 from flotilla.patterns import PATTERN_CATALOG, sample_workflow_for_pattern
 from flotilla.run import Flotilla
-from flotilla.runtime import FlotillaCompiler, promote_run_to_eval
+from flotilla.runtime import FlotillaCompiler, promote_run_to_eval, run_eval_from_run
 from flotilla.server import create_app
 from flotilla.settings import load_settings
 from flotilla.viz import render_viz_html, render_viz_terminal, serve_viz
@@ -349,6 +349,143 @@ def inspect_run(
         )
     console.print(table)
     console.print(f"Total cost: ${manifest.total_cost_usd:.4f}")
+
+
+@app.command(name="eval")
+def eval_cmd(
+    target: str = typer.Argument(
+        ...,
+        help="Deployed App URL (with SESSION_ID) OR local prod run dir containing run-manifest.json",
+    ),
+    session_id: str | None = typer.Argument(
+        None,
+        help="Session ID when TARGET is a deployed App URL",
+    ),
+    turn: int | None = typer.Option(
+        None, "--turn", help="Turn number to evaluate (defaults to latest)"
+    ),
+    node: str | None = typer.Option(None, "--node", "-n", help="Specific node name to evaluate"),
+    verifier: Path | None = typer.Option(None, "--verifier", "-v", help="Path to verifier test.sh"),
+    inline_verifier: str | None = typer.Option(
+        None, "--inline-verifier", help="Inline bash verifier script"
+    ),
+    require_artifact: list[str] = typer.Option(
+        [], "--require-artifact", help="Container path(s) required to exist"
+    ),
+    json_schema: list[str] = typer.Option(
+        [], "--json-schema", help="Schema check in '<container_path>=<schema.json>' format"
+    ),
+    model: str | None = typer.Option(
+        None, "--model", "-m", help="Override model for this eval run"
+    ),
+    harness: str | None = typer.Option(
+        None, "--harness", help="Override agent harness for this eval"
+    ),
+    import_path: str | None = typer.Option(
+        None, "--import-path", help="Override custom Harbor agent import_path"
+    ),
+    builder_key: str | None = typer.Option(
+        None,
+        "--builder-key",
+        envvar="FLOTILLA_BUILDER_KEY",
+        help="Optional Builder Bearer key when evaluating a deployed App",
+    ),
+    config: Path | None = typer.Option(None, "--config", help="Optional flotilla.toml path"),
+) -> None:
+    """Run a 1-step Harbor eval straight from a prod session or run dir (no promote/pull dance)."""
+    import time
+
+    schemas: dict[str, dict[str, Any]] = {}
+    for entry in json_schema:
+        if "=" not in entry:
+            raise typer.BadParameter("--json-schema must be '<container_path>=<schema.json>'")
+        artifact_path, schema_file = entry.split("=", 1)
+        schemas[artifact_path] = json.loads(Path(schema_file).read_text(encoding="utf-8"))
+
+    inline_script = inline_verifier
+    if verifier is not None:
+        inline_script = verifier.read_text(encoding="utf-8")
+
+    if not inline_script and not require_artifact and not schemas:
+        raise typer.BadParameter(
+            "Provide --verifier, --inline-verifier, --require-artifact, or --json-schema."
+        )
+
+    def _print_result(data: dict[str, Any]) -> None:
+        passed = bool(data.get("passed"))
+        verdict = "[bold green]PASS[/bold green]" if passed else "[bold red]FAIL[/bold red]"
+        table = Table(title=f"Flotilla Eval — {data.get('node', 'eval')}")
+        table.add_column("Field", style="cyan")
+        table.add_column("Value")
+        table.add_row("Verdict", verdict)
+        table.add_row("Rewards", json.dumps(data.get("rewards") or {}))
+        table.add_row("Model", str(data.get("model") or "-"))
+        table.add_row("Harness", str(data.get("harness") or "-"))
+        cost = float(data.get("cost_usd") or 0.0)
+        base_cost = float(data.get("baseline_cost_usd") or 0.0)
+        delta = float(data.get("cost_delta_usd") or 0.0)
+        table.add_row("Cost (vs prod)", f"${cost:.4f} (baseline ${base_cost:.4f}, Δ {delta:+.4f})")
+        if data.get("error"):
+            table.add_row("Error", str(data["error"]))
+        console.print(table)
+        if not passed:
+            raise typer.Exit(code=1)
+
+    # Remote deployed App URL -> run eval directly inside Modal / server worker
+    if target.startswith(("http://", "https://")):
+        if not session_id:
+            raise typer.BadParameter("When TARGET is an App URL, also pass SESSION_ID.")
+        base = target.rstrip("/")
+        headers = {"Authorization": f"Bearer {builder_key}"} if builder_key else {}
+        payload = {
+            "turn": turn,
+            "node": node,
+            "inline_verifier": inline_script,
+            "require_artifacts": list(require_artifact),
+            "json_schemas": schemas,
+            "model": model,
+            "harness": harness,
+            "import_path": import_path,
+        }
+        with httpx.Client(timeout=300.0) as client:
+            resp = client.post(
+                f"{base}/builder/sessions/{session_id}/eval",
+                json=payload,
+                headers=headers,
+            )
+            resp.raise_for_status()
+            ev = resp.json()
+            eval_id = ev["eval_id"]
+            while ev.get("status") == "running":
+                time.sleep(2.0)
+                poll = client.get(
+                    f"{base}/builder/sessions/{session_id}/evals/{eval_id}",
+                    headers=headers,
+                )
+                poll.raise_for_status()
+                ev = poll.json()
+        _print_result(ev)
+        return
+
+    # Local prod run dir -> run eval directly in one step
+    v_spec = VerifierSpec(
+        inline_script=inline_script,
+        required_artifacts=list(require_artifact),
+        json_schemas=schemas,
+        enabled=True,
+    )
+    outcome = asyncio.run(
+        run_eval_from_run(
+            run_dir=Path(target),
+            verifier=v_spec,
+            node_name=node,
+            agent_override_model=model,
+            agent_override_harness=harness,
+            agent_override_import_path=import_path,
+            settings=load_settings(config),
+        )
+    )
+    _print_result(outcome)
 
 
 @app.command()

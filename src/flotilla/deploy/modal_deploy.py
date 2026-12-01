@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import flotilla as _flotilla_pkg
 from flotilla.models.app import SwarmApp
 from flotilla.runtime.compiler import slugify
 
@@ -57,10 +59,10 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install(
         "fastapi>=0.115.0",
-        "harbor>=0.27.0",
+        "harbor[modal]>=0.27.0",
         "httpx>=0.27.0",
         "jsonschema>=4.23.0",
-        "modal>=0.73.0",
+        "modal>=1.6.0",
         "pydantic>=2.10.0",
         "pydantic-settings>=2.7.0",
         "pyyaml>=6.0.2",
@@ -89,6 +91,27 @@ class ModalQueueControlChannel:
     def push(self, msg) -> None:
         self._queue.put(msg.model_dump_json(), partition=self._partition)
 
+    async def drain_async(self) -> list:
+        from flotilla.control import ControlMessage
+
+        items = []
+        while True:
+            try:
+                batch = await self._queue.get_many.aio(
+                    n_values=32, block=False, partition=self._partition
+                )
+            except Exception:  # noqa: BLE001
+                break
+            if not batch:
+                break
+            for raw in batch:
+                try:
+                    data = json.loads(raw) if isinstance(raw, str) else raw
+                    items.append(ControlMessage.model_validate(data))
+                except Exception:  # noqa: BLE001
+                    continue
+        return items
+
     def drain(self) -> list:
         from flotilla.control import ControlMessage
 
@@ -112,26 +135,32 @@ class ModalQueueControlChannel:
 
 
 class ModalTurnDispatcher:
-    """Dispatches Flotilla session turns onto Modal worker functions with Volume sync."""
+    """Dispatches Flotilla session turns and 1-step evals onto Modal worker functions."""
 
-    def __init__(self, vol: modal.Volume, queue: modal.Queue, worker_fn) -> None:
+    def __init__(self, vol: modal.Volume, queue: modal.Queue, worker_fn, eval_fn) -> None:
         self._vol = vol
         self._queue = queue
         self._worker_fn = worker_fn
+        self._eval_fn = eval_fn
 
     def control_channel_for(self, session_id: str):
         return ModalQueueControlChannel(self._queue, session_id)
 
     async def dispatch_turn(self, session_id: str, turn: int, message: str) -> str | None:
-        self._vol.commit()
-        call = self._worker_fn.spawn(session_id, turn, message)
+        await self._vol.commit.aio()
+        call = await self._worker_fn.spawn.aio(session_id, turn, message)
+        return str(call.object_id)
+
+    async def dispatch_eval(self, session_id: str, eval_id: str, spec: dict) -> str | None:
+        await self._vol.commit.aio()
+        call = await self._eval_fn.spawn.aio(session_id, eval_id, spec)
         return str(call.object_id)
 
     async def force_cancel(self, session_id: str, call_id: str | None) -> None:
         if not call_id:
             return
         with contextlib.suppress(Exception):
-            modal.FunctionCall.from_id(call_id).cancel()
+            await modal.FunctionCall.from_id(call_id).cancel.aio()
 
     def reload_storage(self) -> None:
         with contextlib.suppress(Exception):
@@ -159,9 +188,9 @@ async def execute_turn(session_id: str, turn: int, message: str) -> None:
     """Durable Modal worker running one turn of the SwarmApp on Harbor Modal sandboxes."""
     from flotilla.server.session import SessionManager
 
-    volume.reload()
+    await volume.reload.aio()
     swarm_app = _load_swarm_app()
-    dispatcher = ModalTurnDispatcher(volume, control_queue, execute_turn)
+    dispatcher = ModalTurnDispatcher(volume, control_queue, execute_turn, execute_eval)
     manager = SessionManager(
         swarm_app=swarm_app,
         data_dir=Path(DATA_MOUNT),
@@ -173,9 +202,9 @@ async def execute_turn(session_id: str, turn: int, message: str) -> None:
 
     async def _periodic_commit() -> None:
         while not stop_sync.is_set():
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(4.0)
             with contextlib.suppress(Exception):
-                volume.commit()
+                await volume.commit.aio()
 
     sync_task = asyncio.create_task(_periodic_commit())
     try:
@@ -185,7 +214,32 @@ async def execute_turn(session_id: str, turn: int, message: str) -> None:
         sync_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await sync_task
-        volume.commit()
+        await volume.commit.aio()
+
+
+@app.function(
+    image=image,
+    volumes={{DATA_MOUNT: volume}},
+    secrets=secrets,
+    timeout={timeout_sec},
+)
+async def execute_eval(session_id: str, eval_id: str, spec: dict) -> None:
+    """Durable Modal worker running a 1-step Harbor eval straight from a prod session turn."""
+    from flotilla.server.session import SessionManager
+
+    await volume.reload.aio()
+    swarm_app = _load_swarm_app()
+    dispatcher = ModalTurnDispatcher(volume, control_queue, execute_turn, execute_eval)
+    manager = SessionManager(
+        swarm_app=swarm_app,
+        data_dir=Path(DATA_MOUNT),
+        provider_override="modal",
+        dispatcher=dispatcher,
+    )
+    try:
+        await manager.execute_eval(session_id, eval_id, spec)
+    finally:
+        await volume.commit.aio()
 
 
 @app.function(
@@ -195,11 +249,11 @@ async def execute_turn(session_id: str, turn: int, message: str) -> None:
 )
 @modal.asgi_app()
 def web():
-    """Public Consumer App UI/API (`/`, `/sessions/*`) + Builder Debug/Viz (`/builder/*`)."""
+    """Public Consumer App UI/API (`/`, `/sessions/*`) + Builder Debug/Viz/Eval (`/builder/*`)."""
     from flotilla.server.app import create_app
 
     swarm_app = _load_swarm_app()
-    dispatcher = ModalTurnDispatcher(volume, control_queue, execute_turn)
+    dispatcher = ModalTurnDispatcher(volume, control_queue, execute_turn, execute_eval)
     return create_app(
         swarm_app,
         data_dir=Path(DATA_MOUNT),
@@ -240,23 +294,32 @@ def deploy_to_modal(
     if dry_run:
         return inlined, modal_file
 
-    modal_bin = shutil.which("modal")
-    if modal_bin is not None:
-        cmd = [modal_bin, "deploy"]
-    else:
-        try:
-            import modal  # noqa: F401
-        except ImportError as exc:
+    # Prefer the active Python environment's `modal` (which matches `harbor[modal]`'s `modal>=1.6.0`
+    # requirement) before falling back to an external `modal` binary on PATH that may be older.
+    cmd: list[str]
+    try:
+        import modal  # noqa: F401
+
+        cmd = [sys.executable, "-m", "modal", "deploy"]
+    except ImportError as exc:
+        modal_bin = shutil.which("modal")
+        if modal_bin is None:
             raise RuntimeError(
                 "The `modal` CLI/package is not installed. Install it with "
                 '`uv pip install "flotilla[modal]"` and authenticate via `modal setup`, '
                 f"or inspect the generated bundle at {modal_file} (pass --dry-run)."
             ) from exc
-        cmd = [sys.executable, "-m", "modal", "deploy"]
+        cmd = [modal_bin, "deploy"]
 
     if env_name:
         cmd.extend(["--env", env_name])
     cmd.append(str(modal_file))
 
-    subprocess.run(cmd, cwd=str(modal_file.parent), check=True)
+    # Ensure external `modal` CLI binaries can locate the `flotilla` package for add_local_python_source.
+    run_env = dict(os.environ)
+    src_parent = str(Path(_flotilla_pkg.__file__).resolve().parent.parent)
+    existing_pp = run_env.get("PYTHONPATH", "")
+    run_env["PYTHONPATH"] = f"{src_parent}{os.pathsep}{existing_pp}" if existing_pp else src_parent
+
+    subprocess.run(cmd, cwd=str(modal_file.parent), env=run_env, check=True)
     return inlined, modal_file

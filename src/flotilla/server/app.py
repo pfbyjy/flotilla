@@ -51,6 +51,17 @@ class PromoteSessionRequest(BaseModel):
     require_artifacts: list[str] = Field(default_factory=list)
 
 
+class RunEvalRequest(BaseModel):
+    turn: int | None = None
+    node: str | None = None
+    inline_verifier: str | None = None
+    require_artifacts: list[str] = Field(default_factory=list)
+    json_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    model: str | None = None
+    harness: str | None = None
+    import_path: str | None = None
+
+
 def _extract_bearer(request: Request, query_param: str) -> str | None:
     auth = request.headers.get("authorization") or ""
     if auth.lower().startswith("bearer "):
@@ -199,11 +210,11 @@ def create_app(
         async def _gen():
             sent: set[str] = set()
             seen_last = last_event_id is None
-            while True:
-                if await request.is_disconnected():
-                    break
-                events = manager.load_all_events(session_id)
-                for ev in events:
+
+            def _drain_new() -> list[str]:
+                nonlocal seen_last
+                chunks: list[str] = []
+                for ev in manager.load_all_events(session_id):
                     if not seen_last:
                         if ev.event_id == last_event_id:
                             seen_last = True
@@ -216,13 +227,24 @@ def create_app(
                         ev, expose_internals=swarm_app.expose_internals
                     )
                     if projected is not None:
-                        yield f"id: {ev.event_id}\ndata: {json.dumps(projected)}\n\n"
+                        chunks.append(f"id: {ev.event_id}\ndata: {json.dumps(projected)}\n\n")
+                return chunks
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                for chunk in _drain_new():
+                    yield chunk
 
                 rec = manager.load_session(session_id)
                 if not follow or rec.status in ("completed", "failed", "cancelled"):
+                    for chunk in _drain_new():
+                        yield chunk
                     break
                 if rec.status == "idle":
                     if until_idle:
+                        for chunk in _drain_new():
+                            yield chunk
                         break
                     await asyncio.sleep(0.5)
                     yield ": keepalive\n\n"
@@ -350,5 +372,49 @@ def create_app(
             settings=settings,
         )
         return {"ok": True, "eval_dir": str(eval_dir)}
+
+    @api.post("/builder/sessions/{session_id}/eval", dependencies=[Depends(_require_builder_auth)])
+    async def builder_run_eval(session_id: str, req: RunEvalRequest) -> dict[str, Any]:
+        if not req.inline_verifier and not req.require_artifacts and not req.json_schemas:
+            raise HTTPException(
+                status_code=422,
+                detail="Provide inline_verifier, require_artifacts, or json_schemas.",
+            )
+        try:
+            ev = await manager.start_eval(
+                session_id,
+                turn=req.turn,
+                node=req.node,
+                inline_verifier=req.inline_verifier,
+                require_artifacts=req.require_artifacts,
+                json_schemas=req.json_schemas,
+                model=req.model,
+                harness=req.harness,
+                import_path=req.import_path,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return ev.model_dump(mode="json")
+
+    @api.get("/builder/sessions/{session_id}/evals", dependencies=[Depends(_require_builder_auth)])
+    async def builder_list_evals(session_id: str) -> list[dict[str, Any]]:
+        try:
+            manager.load_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return [e.model_dump(mode="json") for e in manager.list_evals(session_id)]
+
+    @api.get(
+        "/builder/sessions/{session_id}/evals/{eval_id}",
+        dependencies=[Depends(_require_builder_auth)],
+    )
+    async def builder_get_eval(session_id: str, eval_id: str) -> dict[str, Any]:
+        try:
+            ev = manager.load_eval(session_id, eval_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return ev.model_dump(mode="json")
 
     return api
