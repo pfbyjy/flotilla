@@ -1,304 +1,181 @@
-"""General, domain-agnostic workflow pattern builders returning validated `WorkflowSpec`s.
+"""General workflow helpers (async Python helpers + starter GitHub-Actions-style TOML templates).
 
-Five composable primitives cover standard multi-agent execution topologies:
-- `fanout`: parallel isolated scatter across items or roles (no reducer)
-- `map_reduce`: parallel scatter (single sandboxes or multi-container pods) -> reduce
-- `pipeline`: sequential chain where each stage reads the previous stage's outputs read-only
-- `swarm`: flat peer containers talking freely over a scoped CollabBridge room
-- `loop`: bounded iterative cycle with artifact carry-over and optional early-stop command
+- Python helpers: `fanout`, `map_reduce`, `pipeline`, `loop` operating directly on `Run`.
+- TOML templates: `sample_workflow_for_pattern(...)` returning clean `Workflow` specs for
+  `fanout`, `map-reduce`, `pipeline`, `swarm`, and `harbor-task`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-from flotilla.models.dag import (
-    BoardConfig,
-    CollabParticipant,
-    ExecutionConfig,
-    StepOutput,
-    StepRetryConfig,
-)
+from flotilla.models.dag import BoardConfig, CollabParticipant, StepOutput, StepRetryConfig
 from flotilla.models.roles import RoleSpec
-from flotilla.models.workflow import (
-    CommandStage,
-    EnvironmentSpec,
-    LoopStage,
-    MapStage,
-    PodMapStage,
-    ShardItem,
-    StageInput,
-    StageSpec,
-    SwarmStage,
-    TrialStage,
-    VerifierSpec,
-    WorkflowSpec,
-)
+from flotilla.models.run import EnvironmentSpec
+from flotilla.models.workflow import JobSpec, JobSwarmConfig, Workflow
+from flotilla.run import MapResult, NodeResult, Run
 
 
-def fanout(
+async def fanout(
+    run: Run,
     *,
     name: str = "fanout",
-    items: list[ShardItem],
-    roles: dict[str, RoleSpec] | None = None,
-    default_role: str | None = None,
-    output_path: str = "/outputs/result.json",
-    n_concurrent: int | None = None,
+    items: list[dict[str, Any] | str],
+    prompt: str | Callable[[Any], str] | None = None,
+    role: RoleSpec | str | None = None,
+    env: EnvironmentSpec | None = None,
+    inputs: dict[str, Path | str | NodeResult] | None = None,
+    outputs: list[str | StepOutput] | None = None,
+    concurrency: int | None = None,
     min_succeeded: int | None = None,
-    environment: EnvironmentSpec | None = None,
-    execution: ExecutionConfig | None = None,
     retry: StepRetryConfig | None = None,
-    verifier: VerifierSpec | None = None,
-) -> WorkflowSpec:
-    """Parallel isolated scatter across N sandboxes (across shards, prompts, or roles)."""
-    role_map = roles or {}
-    fallback_role = default_role or next(iter(role_map.keys()), None)
-
-    wf = WorkflowSpec(
-        name=name,
-        description="Parallel isolated fan-out across sandboxes.",
-        environment=environment or EnvironmentSpec(),
-        roles=role_map,
-        execution=execution or ExecutionConfig(),
-        verifier=verifier,
-        stages=[
-            MapStage(
-                name="fanout",
-                items=items,
-                default_role=fallback_role,
-                outputs=[StepOutput(path=output_path, required=True)],
-                n_concurrent=n_concurrent,
-                min_succeeded=min_succeeded,
-                retry=retry or StepRetryConfig(max_attempts=2),
-            )
-        ],
+) -> MapResult:
+    """Scatter N isolated sandboxes in parallel (no reducer)."""
+    return await run.map(
+        name,
+        items,
+        prompt=prompt,
+        role=role,
+        env=env,
+        inputs=inputs,
+        outputs=outputs,
+        concurrency=concurrency,
+        min_succeeded=min_succeeded,
+        retry=retry,
     )
-    wf.validate_workflow()
-    return wf
 
 
-def map_reduce(
+async def map_reduce(
+    run: Run,
     *,
     name: str = "map-reduce",
-    items: list[ShardItem],
-    roles: dict[str, RoleSpec] | None = None,
-    map_role: str | None = None,
-    pod_roles: list[str] | None = None,
+    items: list[dict[str, Any] | str],
+    map_prompt: str | Callable[[Any], str] | None = None,
+    map_role: RoleSpec | str | None = None,
+    peers: list[CollabParticipant] | None = None,
     shards_per_pod: int = 1,
     blind_wave: bool = True,
-    pod_prompt: str | None = None,
-    board: BoardConfig | None = None,
-    reduce_role: str | None = None,
     reduce_prompt: str | None = None,
-    reduce_command: str | None = None,
-    output_path: str = "/outputs/result.json",
-    n_concurrent: int | None = None,
-    min_succeeded: int | None = None,
-    environment: EnvironmentSpec | None = None,
-    execution: ExecutionConfig | None = None,
-    retry: StepRetryConfig | None = None,
-    verifier: VerifierSpec | None = None,
-) -> WorkflowSpec:
-    """Parallel isolated `map` -> `reduce` (agent or deterministic command).
-
-    By default each item runs in its own isolated sandbox (`MapStage`). Pass `pod_roles`
-    (with optional `shards_per_pod > 1`) to run each mapped slice inside a warm
-    multi-container pod (`PodMapStage`) instead.
-    """
-    role_map = roles or {}
-    default_role = map_role or next(iter(role_map.keys()), None)
-    step_retry = retry or StepRetryConfig(max_attempts=2)
-
-    stages: list[StageSpec] = []
-    if pod_roles:
-        stages.append(
-            PodMapStage(
-                name="map",
-                items=items,
-                shards_per_pod=shards_per_pod,
-                participant_roles=pod_roles,
-                blind_wave=blind_wave,
-                debate_prompt=pod_prompt
-                or (
-                    "Compare peer outputs, resolve conflicts over `collab`, and write the "
-                    "consolidated shard JSON."
-                ),
-                board=board or BoardConfig(stop_when="leader_done"),
-                n_concurrent=n_concurrent,
-                min_succeeded=min_succeeded,
-                retry=step_retry,
-            )
-        )
-    else:
-        stages.append(
-            MapStage(
-                name="map",
-                items=items,
-                default_role=default_role,
-                outputs=[StepOutput(path=output_path, required=True)],
-                n_concurrent=n_concurrent,
-                min_succeeded=min_succeeded,
-                retry=step_retry,
-            )
-        )
-
-    if reduce_command is not None:
-        stages.append(
-            CommandStage(
-                name="reduce",
-                depends_on=["map"],
-                command=reduce_command,
-            )
-        )
-    else:
-        stages.append(
-            TrialStage(
-                name="reduce",
-                depends_on=["map"],
-                role=reduce_role or (pod_roles[0] if pod_roles else default_role),
-                inputs=[
-                    StageInput(
-                        from_stage="map",
-                        artifact="*",
-                        mount_as="/inputs/map",
-                        read_only=True,
-                    )
-                ],
-                outputs=[StepOutput(path=output_path, required=True)],
-                retry=step_retry,
-                prompt=reduce_prompt
-                or (
-                    "Read all mapped outputs mounted read-only under `/inputs/map`, "
-                    f"reconcile them, and write the reduced result to `{output_path}`."
-                ),
-            )
-        )
-
-    wf = WorkflowSpec(
-        name=name,
-        description="Parallel isolated map followed by reduction.",
-        environment=environment or EnvironmentSpec(),
-        roles=role_map,
-        execution=execution or ExecutionConfig(),
-        verifier=verifier,
-        stages=stages,
-    )
-    wf.validate_workflow()
-    return wf
-
-
-def pipeline(
-    *,
-    name: str = "pipeline",
-    stages: list[StageSpec],
-    roles: dict[str, RoleSpec] | None = None,
-    environment: EnvironmentSpec | None = None,
-    execution: ExecutionConfig | None = None,
-    verifier: VerifierSpec | None = None,
-    wire_sequentially: bool = True,
-) -> WorkflowSpec:
-    """Sequential stage chain (`stage_0 -> stage_1 -> ...`) with automatic read-only handoff."""
-    if not stages:
-        raise ValueError("pipeline requires at least one stage.")
-
-    wired: list[StageSpec] = []
-    for idx, stage in enumerate(stages):
-        if wire_sequentially and idx > 0 and not stage.depends_on:
-            prev_name = wired[idx - 1].name
-            inputs = list(stage.inputs)
-            if not isinstance(stage, CommandStage) and not any(
-                i.from_stage == prev_name for i in inputs
-            ):
-                inputs.append(
-                    StageInput(
-                        from_stage=prev_name,
-                        artifact="*",
-                        mount_as=f"/inputs/{prev_name}",
-                        read_only=True,
-                    )
-                )
-            stage = stage.model_copy(update={"depends_on": [prev_name], "inputs": inputs})
-        wired.append(stage)
-
-    wf = WorkflowSpec(
-        name=name,
-        description="Sequential multi-stage pipeline with read-only artifact handoffs.",
-        environment=environment or EnvironmentSpec(),
-        roles=roles or {},
-        execution=execution or ExecutionConfig(),
-        verifier=verifier,
-        stages=wired,
-    )
-    wf.validate_workflow()
-    return wf
-
-
-def swarm(
-    *,
-    name: str = "swarm",
-    shared_prompt: str,
-    peers: list[CollabParticipant],
-    roles: dict[str, RoleSpec] | None = None,
+    reduce_role: RoleSpec | str | None = None,
+    reduce_fn: Callable[[MapResult], Awaitable[Any] | Any] | None = None,
+    map_outputs: list[str | StepOutput] | None = None,
+    reduce_outputs: list[str | StepOutput] | None = None,
+    inputs: dict[str, Path | str | NodeResult] | None = None,
+    env: EnvironmentSpec | None = None,
     board: BoardConfig | None = None,
-    outputs: list[StepOutput] | None = None,
-    environment: EnvironmentSpec | None = None,
-    execution: ExecutionConfig | None = None,
-    verifier: VerifierSpec | None = None,
-) -> WorkflowSpec:
-    """Pure peer swarm: N containers talking freely over a scoped CollabBridge room."""
-    wf = WorkflowSpec(
-        name=name,
-        description="Pure peer swarm: containers communicating freely over a scoped collab room.",
-        environment=environment or EnvironmentSpec(),
-        roles=roles or {},
-        execution=execution or ExecutionConfig(),
-        verifier=verifier,
-        stages=[
-            SwarmStage(
-                name="swarm",
-                shared_prompt=shared_prompt,
-                participants=peers,
-                board=board or BoardConfig(stop_when="all_done"),
-                outputs=outputs or [],
-            )
-        ],
+    concurrency: int | None = None,
+    min_succeeded: int | None = None,
+    retry: StepRetryConfig | None = None,
+) -> tuple[MapResult, Any]:
+    """Parallel isolated map (single sandboxes or warm multi-container pods) -> reduce."""
+    if peers:
+        dict_items = [
+            it if isinstance(it, dict) else {"id": f"{i:03d}", "item": it}
+            for i, it in enumerate(items)
+        ]
+        mapped = await run.pod_map(
+            f"{name}__map",
+            dict_items,
+            peers=peers,
+            prompt=map_prompt
+            if isinstance(map_prompt, str)
+            else "Process item `${{ matrix.id }}`.",
+            shards_per_pod=shards_per_pod,
+            blind_wave=blind_wave,
+            board=board,
+            env=env,
+            inputs=inputs,
+            concurrency=concurrency,
+            min_succeeded=min_succeeded,
+            retry=retry,
+        )
+    else:
+        mapped = await run.map(
+            f"{name}__map",
+            items,
+            prompt=map_prompt,
+            role=map_role,
+            env=env,
+            inputs=inputs,
+            outputs=map_outputs,
+            concurrency=concurrency,
+            min_succeeded=min_succeeded,
+            retry=retry,
+        )
+
+    if not mapped.ok:
+        raise RuntimeError(
+            f"map_reduce('{name}') map phase failed quorum: "
+            f"{len(mapped.succeeded)}/{len(mapped.results)} succeeded (need {mapped.min_succeeded})."
+        )
+
+    if reduce_fn is not None:
+        reduced = reduce_fn(mapped)
+        if hasattr(reduced, "__await__"):
+            reduced = await reduced
+        return mapped, reduced
+
+    reduced_node = await run.agent(
+        f"{name}__reduce",
+        prompt=reduce_prompt
+        or "Read all mapped outputs under `/inputs/map`, reconcile them, and write `/outputs/result.json`.",
+        role=reduce_role or map_role,
+        env=env,
+        inputs={"/inputs/map": mapped.outputs_dir},
+        outputs=reduce_outputs or ["/outputs/result.json"],
+        retry=retry,
     )
-    wf.validate_workflow()
-    return wf
+    return mapped, reduced_node
 
 
-def loop(
+async def pipeline(
+    run: Run,
+    steps: list[dict[str, Any]],
     *,
-    name: str = "loop",
-    stages: list[TrialStage | MapStage | SwarmStage | CommandStage],
+    env: EnvironmentSpec | None = None,
+) -> list[NodeResult]:
+    """Run sequential agent steps, forwarding each step's outputs read-only to the next."""
+    results: list[NodeResult] = []
+    prev: NodeResult | None = None
+    for idx, spec in enumerate(steps):
+        step_inputs = dict(spec.get("inputs") or {})
+        if prev is not None:
+            step_inputs.setdefault(f"/inputs/{prev.name}", prev.outputs_dir)
+        res = await run.agent(
+            spec.get("name", f"step-{idx}"),
+            prompt=spec["prompt"],
+            role=spec.get("role"),
+            env=spec.get("env", env),
+            inputs=step_inputs,
+            outputs=spec.get("outputs"),
+            retry=spec.get("retry"),
+        )
+        results.append(res)
+        if not res.ok:
+            break
+        prev = res
+    return results
+
+
+async def loop(
+    fn: Callable[[int, Any], Awaitable[Any]],
+    *,
     max_iterations: int = 3,
-    stop_command: str | None = None,
-    carry_artifacts: bool = True,
-    roles: dict[str, RoleSpec] | None = None,
-    environment: EnvironmentSpec | None = None,
-    execution: ExecutionConfig | None = None,
-    verifier: VerifierSpec | None = None,
-) -> WorkflowSpec:
-    """Bounded iterative loop repeating `stages` up to `max_iterations` (or until `stop_command` exits 0)."""
-    wf = WorkflowSpec(
-        name=name,
-        description="Bounded iterative workflow loop with artifact carry-over.",
-        environment=environment or EnvironmentSpec(),
-        roles=roles or {},
-        execution=execution or ExecutionConfig(),
-        verifier=verifier,
-        stages=[
-            LoopStage(
-                name="loop",
-                stages=stages,
-                max_iterations=max_iterations,
-                stop_command=stop_command,
-                carry_artifacts=carry_artifacts,
-            )
-        ],
-    )
-    wf.validate_workflow()
-    return wf
+    until: Callable[[Any], bool] | None = None,
+) -> list[Any]:
+    """Bounded async iteration helper carrying the previous iteration's result forward."""
+    history: list[Any] = []
+    prev: Any = None
+    for iteration in range(1, max_iterations + 1):
+        curr = await fn(iteration, prev)
+        history.append(curr)
+        if until is not None and until(curr):
+            break
+        prev = curr
+    return history
 
 
 @dataclass(frozen=True)
@@ -310,99 +187,122 @@ class PatternInfo:
 PATTERN_CATALOG: dict[str, PatternInfo] = {
     "fanout": PatternInfo(
         name="fanout",
-        summary="Parallel isolated scatter across N items or roles (quorum-capable, no reducer).",
+        summary="Matrix fan-out across N isolated sandboxes (quorum-capable, no reducer).",
     ),
     "map-reduce": PatternInfo(
         name="map-reduce",
-        summary="Parallel scatter (single sandboxes or multi-container pods) -> agent or command reduce.",
+        summary="Matrix map across isolated sandboxes (or warm pods) -> downstream reduce job.",
     ),
     "pipeline": PatternInfo(
         name="pipeline",
-        summary="Sequential stage chain with read-only artifact handoffs between sandboxes.",
+        summary="Sequential job chain with `needs` and read-only runtime inputs.",
     ),
     "swarm": PatternInfo(
         name="swarm",
         summary="Pure peer swarm: N containers talking freely over a scoped CollabBridge room.",
     ),
-    "loop": PatternInfo(
-        name="loop",
-        summary="Bounded iterative loop with artifact carry-over and optional early-stop command.",
+    "harbor-task": PatternInfo(
+        name="harbor-task",
+        summary="Run a regular single Harbor task directory via `uses = './path/to/task'`.",
     ),
 }
 
 
-def sample_workflow_for_pattern(pattern_name: str) -> WorkflowSpec:
-    """Return a clean starter `WorkflowSpec` for `flotilla patterns <name>`."""
+def sample_workflow_for_pattern(pattern_name: str) -> Workflow:
+    """Return a clean starter GitHub-Actions-style `Workflow` for `flotilla patterns <name>`."""
     roles = {
-        "worker_a": RoleSpec(agent="codex", model="openai/gpt-6.2-sol", reasoning_effort="high"),
-        "worker_b": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
+        "sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol", reasoning_effort="high"),
+        "sonnet": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
     }
     if pattern_name == "fanout":
-        return fanout(
-            items=[
-                ShardItem(id="item-1", prompt="Analyze input 1.", role="worker_a"),
-                ShardItem(id="item-2", prompt="Analyze input 2.", role="worker_b"),
-            ],
+        return Workflow(
+            name="fanout-example",
             roles=roles,
+            jobs={
+                "analyze": JobSpec(
+                    role="sol",
+                    matrix={"target": ["auth", "billing", "queue"]},
+                    max_parallel=3,
+                    min_succeeded=2,
+                    prompt="Analyze the ${{ matrix.target }} module and write /outputs/report.json.",
+                    outputs=["/outputs/report.json"],
+                )
+            },
         )
     if pattern_name == "map-reduce":
-        return map_reduce(
-            items=[
-                ShardItem(id="shard-1", prompt="Process shard 1.", role="worker_a"),
-                ShardItem(id="shard-2", prompt="Process shard 2.", role="worker_b"),
-            ],
+        return Workflow(
+            name="map-reduce-example",
             roles=roles,
-            reduce_role="worker_a",
+            jobs={
+                "map": JobSpec(
+                    role="sonnet",
+                    matrix={"shard": ["part-1", "part-2", "part-3"]},
+                    max_parallel=3,
+                    prompt="Process ${{ matrix.shard }} and write /outputs/out.json.",
+                    outputs=["/outputs/out.json"],
+                ),
+                "reduce": JobSpec(
+                    needs=["map"],
+                    role="sol",
+                    inputs={"/inputs/map": "map:*"},
+                    prompt="Reconcile all files under /inputs/map and write /outputs/final.json.",
+                    outputs=["/outputs/final.json"],
+                ),
+            },
         )
     if pattern_name == "pipeline":
-        return pipeline(
+        return Workflow(
+            name="pipeline-example",
             roles=roles,
-            stages=[
-                TrialStage(
-                    name="extract",
-                    role="worker_b",
-                    prompt="Inspect the workspace and write `/outputs/context.json`.",
-                    outputs=[StepOutput(path="/outputs/context.json", required=True)],
+            jobs={
+                "extract": JobSpec(
+                    role="sonnet",
+                    prompt="Inspect the workspace and write /outputs/context.md.",
+                    outputs=["/outputs/context.md"],
                 ),
-                TrialStage(
-                    name="transform",
-                    role="worker_a",
-                    prompt="Read `/inputs/extract/context.json` and write `/outputs/result.json`.",
-                    outputs=[StepOutput(path="/outputs/result.json", required=True)],
+                "solve": JobSpec(
+                    needs=["extract"],
+                    role="sol",
+                    inputs={"/inputs/context.md": "extract:context.md"},
+                    prompt="Read /inputs/context.md and write /outputs/result.json.",
+                    outputs=["/outputs/result.json"],
                 ),
-            ],
+            },
         )
     if pattern_name == "swarm":
-        return swarm(
-            shared_prompt="Collaborate freely over `collab` to solve the task.",
+        return Workflow(
+            name="swarm-example",
             roles=roles,
-            peers=[
-                CollabParticipant(name="peer-1", role="worker_a", leader=True),
-                CollabParticipant(name="peer-2", role="worker_b"),
-                CollabParticipant(name="peer-3", role="worker_b"),
-            ],
-            outputs=[StepOutput(path="/outputs/result.json", required=True)],
+            jobs={
+                "room": JobSpec(
+                    swarm=JobSwarmConfig(
+                        prompt="Collaborate freely over `collab` and write /outputs/result.json.",
+                        board=BoardConfig(transport="host_relay", stop_when="leader_done"),
+                        peers=[
+                            CollabParticipant(name="lead", role="sol", leader=True),
+                            CollabParticipant(
+                                name="peer-a", role="sonnet", on_error="degrade_to_leader"
+                            ),
+                            CollabParticipant(
+                                name="peer-b", role="sonnet", on_error="degrade_to_leader"
+                            ),
+                        ],
+                    ),
+                    outputs=["/outputs/result.json"],
+                )
+            },
         )
-    if pattern_name == "loop":
-        return loop(
+    if pattern_name == "harbor-task":
+        return Workflow(
+            name="single-harbor-task",
             roles=roles,
-            max_iterations=3,
-            stages=[
-                TrialStage(
-                    name="step",
-                    role="worker_a",
-                    prompt="Draft or refine `/outputs/draft.md`.",
-                    outputs=[StepOutput(path="/outputs/draft.md", required=True)],
-                ),
-                TrialStage(
-                    name="review",
-                    depends_on=["step"],
-                    role="worker_b",
-                    inputs=[StageInput(from_stage="step", artifact="*", mount_as="/inputs/step")],
-                    prompt="Review `/inputs/step` and write `/outputs/feedback.json`.",
-                    outputs=[StepOutput(path="/outputs/feedback.json", required=True)],
-                ),
-            ],
+            jobs={
+                "run_task": JobSpec(
+                    uses=Path("./tasks/my-harbor-task"),
+                    role="sol",
+                    verify=False,
+                )
+            },
         )
     raise ValueError(
         f"Unknown pattern '{pattern_name}'. Available: {', '.join(sorted(PATTERN_CATALOG))}"

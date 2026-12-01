@@ -1,9 +1,4 @@
-"""Prod-to-Eval promotion: freeze any production Harbor run into a reproducible eval task.
-
-Because Flotilla runs production workflows inside Harbor sandboxes with recorded specs,
-assets, staged inputs, and ATIF trajectories, promoting a production run to an eval task
-simply freezes those exact inputs + environment + prompts and attaches a verifier.
-"""
+"""Prod-to-Eval promotion: freeze any node from a production `RunManifest` into a Harbor eval task."""
 
 from __future__ import annotations
 
@@ -15,13 +10,18 @@ from pathlib import Path
 from harbor.models.task.task import Task
 
 from flotilla.models.dag import FlotillaTaskConfig, TaskVerifierSection
-from flotilla.models.workflow import (
-    CommandStage,
-    VerifierSpec,
-    WorkflowRunManifest,
-)
+from flotilla.models.run import NodeRecord, RunManifest, VerifierSpec
 from flotilla.runtime.compiler import FlotillaCompiler, write_verifier
 from flotilla.settings import FlotillaSettings
+
+
+def _select_node(manifest: RunManifest, node_name: str | None) -> NodeRecord:
+    if node_name is not None:
+        return manifest.get_node(node_name)
+    candidates = [n for n in manifest.nodes if n.metadata.get("mode") != "host_command"]
+    if not candidates:
+        raise ValueError(f"Run '{manifest.run_id}' has no promotable nodes.")
+    return candidates[-1]
 
 
 def promote_run_to_eval(
@@ -29,92 +29,38 @@ def promote_run_to_eval(
     run_dir: Path,
     output_dir: Path,
     verifier: VerifierSpec,
-    stage_name: str | None = None,
+    node_name: str | None = None,
     settings: FlotillaSettings | None = None,
 ) -> Path:
-    """Turn a completed production Flotilla run into a self-contained Harbor eval task.
+    """Freeze a recorded production node into a self-contained, immutable Harbor eval task.
 
-    Args:
-        run_dir: Directory of a previous production run containing `run-manifest.json`.
-        output_dir: Destination directory for the new Harbor eval task.
-        verifier: Verifier script, inline script, or required-artifact / JSON Schema spec.
-        stage_name: Specific stage to promote. Defaults to the final non-command stage
-            (or the only stage in a single-stage workflow).
-        settings: Optional FlotillaSettings.
-
-    Returns:
-        Path to the newly created eval task directory (validated via `Task.is_valid_dir(..., disable_verification=False)`).
+    Works identically for nodes produced by `r.agent`, `r.map`, `r.swarm`, `r.pod_map`,
+    `r.dag`, `r.harbor_task`, or any job inside a GitHub-Actions-style `Workflow`.
     """
     run_path = Path(run_dir).resolve()
     manifest_path = run_path / "run-manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Cannot promote '{run_path}': missing run-manifest.json.")
 
-    manifest = WorkflowRunManifest.load(manifest_path)
-    plan = manifest.spec.validate_workflow()
-
-    # Pick target stage (default: final non-command stage in topological order)
-    if stage_name is not None:
-        if stage_name not in plan.stages_by_name:
-            raise ValueError(
-                f"Stage '{stage_name}' not found in workflow '{manifest.workflow_name}'. "
-                f"Available stages: {plan.order}"
-            )
-        target_stage = plan.stages_by_name[stage_name]
-    else:
-        non_cmd = [
-            name for name in plan.order if not isinstance(plan.stages_by_name[name], CommandStage)
-        ]
-        if not non_cmd:
-            raise ValueError(
-                f"Workflow '{manifest.workflow_name}' has no agent/swarm stages to promote."
-            )
-        target_stage = plan.stages_by_name[non_cmd[-1]]
+    manifest = RunManifest.load(manifest_path)
+    node = _select_node(manifest, node_name)
 
     out = Path(output_dir).resolve()
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
-    # Freeze upstream artifacts that existed during the production run so eval replay is deterministic
-    frozen_inputs: list[tuple[Path, str]] = []
-    for inp in target_stage.inputs:
-        up_rec = manifest.stages.get(inp.from_stage)
-        if up_rec and up_rec.artifacts_dir:
-            up_dir = Path(up_rec.artifacts_dir)
-            if up_dir.exists():
-                if inp.artifact == "*":
-                    frozen_inputs.append((up_dir, inp.mount_as))
-                else:
-                    cand = up_dir / inp.artifact
-                    if not cand.exists():
-                        matches = list(up_dir.rglob(inp.artifact))
-                        cand = matches[0] if matches else cand
-                    if cand.exists():
-                        frozen_inputs.append((cand, inp.mount_as))
-
-    # Re-compile the target stage with frozen inputs and the attached verifier
-    compiler = FlotillaCompiler(settings or FlotillaSettings())
     enabled_verifier = verifier.model_copy(update={"enabled": True})
-    compiled_dirs = compiler.compile_stage(
-        workflow=manifest.spec,
-        stage=target_stage,
-        output_dir=out,
-        verifier=enabled_verifier,
-        extra_staged_dirs=frozen_inputs,
-    )
+    frozen_inputs: list[tuple[Path, str]] = []
+    for mount_as, snap_path_str in node.staged_inputs.items():
+        snap = Path(snap_path_str)
+        if snap.exists():
+            frozen_inputs.append((snap, mount_as))
 
-    # For fan-out stages that emit subdirectories, promote the first task into out directly
-    # or ensure every emitted task gets the verifier attached.
-    if len(compiled_dirs) == 1 and compiled_dirs[0] == out:
-        target_dirs = [out]
-    else:
-        target_dirs = compiled_dirs
-        for td in target_dirs:
-            write_verifier(td, enabled_verifier)
-
-    for td in target_dirs:
-        cfg_path = td / "task.toml"
+    if node.kind == "harbor_task" and node.source_task_dir and Path(node.source_task_dir).is_dir():
+        shutil.copytree(Path(node.source_task_dir), out, dirs_exist_ok=True)
+        write_verifier(out, enabled_verifier)
+        cfg_path = out / "task.toml"
         cfg = FlotillaTaskConfig.from_toml_file(cfg_path)
         cfg.verifier = TaskVerifierSection(
             timeout_sec=enabled_verifier.timeout_sec,
@@ -123,37 +69,67 @@ def promote_run_to_eval(
         cfg.metadata.update(
             {
                 "promoted_from_run_id": manifest.run_id,
-                "promoted_from_workflow": manifest.workflow_name,
-                "promoted_stage": target_stage.name,
+                "promoted_node": node.name,
                 "promoted_at": datetime.now(UTC).isoformat(),
-                "baseline_cost_usd": manifest.total_cost_usd,
+                "baseline_cost_usd": node.cost_usd,
             }
         )
         cfg_path.write_text(cfg.model_dump_toml(), encoding="utf-8")
-
-        if not Task.is_valid_dir(td, disable_verification=False):
-            raise RuntimeError(
-                f"Promoted eval task at '{td}' failed Harbor Task.is_valid_dir("
-                "disable_verification=False)."
+    else:
+        if not node.task_toml:
+            raise ValueError(
+                f"Node '{node.name}' (kind={node.kind}) has no recorded task_toml to promote."
             )
+        cfg = FlotillaTaskConfig.model_validate_toml(node.task_toml)
+        # Strip runtime StepFiles whose targets are now baked read-only into environment/_flotilla_assets
+        frozen_targets = {mount_as for _, mount_as in frozen_inputs}
+        cleaned_steps = [
+            step.model_copy(
+                update={"files": [f for f in step.files if f.mount_as not in frozen_targets]}
+            )
+            for step in cfg.steps
+        ]
+        cfg = cfg.model_copy(
+            update={
+                "steps": cleaned_steps,
+                "metadata": {
+                    **cfg.metadata,
+                    "promoted_from_run_id": manifest.run_id,
+                    "promoted_from_run": manifest.name,
+                    "promoted_node": node.name,
+                    "promoted_at": datetime.now(UTC).isoformat(),
+                    "baseline_cost_usd": node.cost_usd,
+                },
+            }
+        )
+        compiler = FlotillaCompiler(settings or FlotillaSettings())
+        compiler.compile_task_config(
+            cfg,
+            out,
+            env_spec=node.environment,
+            verifier=enabled_verifier,
+            extra_staged_dirs=frozen_inputs,
+        )
 
-    # Record provenance + reference trajectories for side-by-side comparison against the prod run
-    stage_rec = manifest.stages.get(target_stage.name)
+    if not Task.is_valid_dir(out, disable_verification=False):
+        raise RuntimeError(
+            f"Promoted eval task at '{out}' failed Harbor Task.is_valid_dir("
+            "disable_verification=False)."
+        )
+
     provenance = {
         "promoted_from_run_id": manifest.run_id,
         "source_run_dir": str(run_path),
-        "workflow_name": manifest.workflow_name,
-        "promoted_stage": target_stage.name,
+        "run_name": manifest.name,
+        "promoted_node": node.name,
+        "node_kind": node.kind,
         "promoted_at": datetime.now(UTC).isoformat(),
-        "baseline_status": manifest.status,
-        "baseline_cost_usd": manifest.total_cost_usd,
-        "baseline_model_usage": {k: v.model_dump() for k, v in manifest.model_usage.items()},
-        "reference_trajectories": stage_rec.trajectory_paths if stage_rec else [],
+        "baseline_status": node.status,
+        "baseline_cost_usd": node.cost_usd,
+        "baseline_model_usage": {k: v.model_dump() for k, v in node.model_usage.items()},
+        "reference_trajectories": node.trajectory_paths,
+        "reference_transcript": node.transcript_path,
         "frozen_inputs": [mount for _, mount in frozen_inputs],
     }
-    (out / "provenance.json").write_text(
-        json.dumps(provenance, indent=2),
-        encoding="utf-8",
-    )
-
+    (out / "provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
     return out

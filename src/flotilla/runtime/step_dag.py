@@ -41,7 +41,7 @@ from flotilla.models.dag import (
     StepRetryConfig,
 )
 from flotilla.models.roles import AgentOverride, RoleSpec, infer_provider
-from flotilla.models.workflow import ModelUsageRecord
+from flotilla.models.run import ModelUsageRecord
 from flotilla.runtime.service_env import ServiceEnvironment
 from flotilla.runtime.usage import aggregate_step_usage
 from flotilla.settings import FlotillaSettings

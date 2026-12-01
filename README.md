@@ -1,13 +1,13 @@
 # Flotilla
 
-**Multi-agent DAGs, pure peer swarms, and prod-to-eval workflows built on [Harbor](https://github.com/laude-institute/harbor).**
+**GitHub-Actions-style multi-agent workflows, pure peer swarms, and prod-to-eval on [Harbor](https://github.com/laude-institute/harbor).**
 
 Flotilla turns Harbor into a general multi-agent **execution environment**:
 
-1. **Skip the verifier by default** — run production multi-agent DAGs and pure peer swarms directly in Harbor sandboxes (Docker, Modal, Daytona, Podman, ...) with zero dummy `test.sh` boilerplate.
-2. **Trivial prod-to-eval flywheel** — every prod run writes a frozen `run-manifest.json` (inputs, assets, resolved specs, artifacts, ATIF trajectories). Turn any prod run into a reproducible Harbor eval task in one command with `flotilla promote`.
-3. **Prompts-only DAGs or full Dockerfiles + assets** — define workflows in typed **Pydantic v2** Python or **TOML** (`task.toml` / `workflow.toml`), configured via **`pydantic-settings`** (`FLOTILLA_*` env vars, `.env`, `flotilla.toml`). Zero YAML DSL.
-4. **General primitives + pure swarms** — compose `fanout`, `map_reduce`, `pipeline`, `swarm`, and `loop` freely across isolated Harbor sandboxes or inside a single `task.toml` DAG.
+1. **Skip the verifier by default** — run regular Harbor tasks, multi-job workflows, and pure peer swarms directly in Harbor sandboxes (Docker, Modal, Daytona, Podman, ...) with zero dummy `tests/test.sh`.
+2. **GitHub-Actions-style TOML workflows OR normal async Python** — write `[jobs.<id>]` with `needs`, `matrix`, `uses`, `steps`, and `swarm` in TOML, or write normal Python (`async with Flotilla.run(...) as r:`) with real `if/else` and loops. Both run on the same engine.
+3. **Regular single Harbor tasks work natively** — `flotilla run ./tasks/my-task [--verify]`, `uses = "./tasks/my-task"` in a workflow, or `await r.harbor_task("./tasks/my-task")` in Python.
+4. **Runtime artifact staging + trivial prod-to-eval** — in live runs, inter-job inputs are uploaded read-only via `upload_file` (no Docker image rebuilds). Every run saves `run-manifest.json`, and `flotilla promote` freezes any node + its snapshotted inputs + a verifier into a reproducible Harbor eval task.
 
 ---
 
@@ -25,152 +25,155 @@ Requires Python 3.12+ and `harbor>=0.27.0`.
 
 ## Quickstart
 
-### 1. Prompts-only DAG in `task.toml` (zero Dockerfile, zero verifier)
+### 1. Run a regular single Harbor task
+
+```bash
+# Execution mode (verifier skipped by default):
+flotilla run ./tasks/my-harbor-task
+
+# Eval mode (runs Harbor's verifier and records rewards):
+flotilla run ./tasks/my-harbor-task --verify
+```
+
+### 2. GitHub-Actions-style workflow ([examples/workflow.toml](examples/workflow.toml))
 
 ```toml
-# examples/prompts_dag.toml
-schema_version = "1.4"
+name = "repo-audit"
+on = ["manual", "pr"]
 
-[environment]
-docker_image = "python:3.12-slim"
-
-[verifier]
-disable = true
-
-[roles.proposer]
+[roles.sol]
 agent = "codex"
 model = "openai/gpt-6.2-sol"
 reasoning_effort = "high"
 
-[roles.critic]
+[roles.sonnet]
 agent = "claude-code"
 model = "anthropic/claude-sonnet-5-5"
 
-[[steps]]
-name = "blind_proposer"
-service = "worker-a"
-role = "proposer"
-prompt = "Independently draft the spec and write /outputs/proposer.json."
-[[steps.outputs]]
-path = "/outputs/proposer.json"
-name = "proposer.json"
+# Job 1: single container
+[jobs.scout]
+role = "sonnet"
+prompt = "Map the repository structure and write /outputs/map.md."
+outputs = ["/outputs/map.md"]
 
-[[steps]]
-name = "blind_critic"
-service = "worker-b"
-role = "critic"
-prompt = "Independently draft the spec and write /outputs/critic.json."
-[[steps.outputs]]
-path = "/outputs/critic.json"
-name = "critic.json"
+# Job 2: matrix fan-out across isolated sandboxes (with quorum & retries)
+[jobs.analyze]
+needs = ["scout"]
+role = "sol"
+max_parallel = 3
+min_succeeded = 2
+inputs = { "/inputs/map.md" = "scout:map.md" }
+outputs = ["/outputs/findings.json"]
+prompt = "Read /inputs/map.md and audit ${{ matrix.section }}. Write /outputs/findings.json."
 
-[[steps]]
-name = "reconcile"
-service = "main"
-role = "proposer"
-depends_on = ["blind_proposer", "blind_critic"]
-prompt = "Compare /inputs/proposer.json and /inputs/critic.json (read-only) and write /outputs/final.json."
-[[steps.inputs]]
-from_step = "blind_proposer"
-path = "proposer.json"
-mount_as = "/inputs/proposer.json"
-[[steps.inputs]]
-from_step = "blind_critic"
-path = "critic.json"
-mount_as = "/inputs/critic.json"
-[[steps.outputs]]
-path = "/outputs/final.json"
+[jobs.analyze.matrix]
+section = ["auth", "billing", "queue"]
+
+# Job 3: pure peer swarm (isolated containers talking via auto-injected `collab`)
+[jobs.reconcile]
+needs = ["analyze"]
+inputs = { "/inputs/analyze" = "analyze:*" }
+outputs = ["/outputs/final.json"]
+
+[jobs.reconcile.swarm]
+prompt = "Debate /inputs/analyze over `collab` and agree on /outputs/final.json."
+
+[[jobs.reconcile.swarm.peers]]
+name = "lead"
+role = "sol"
+leader = true
+
+[[jobs.reconcile.swarm.peers]]
+name = "critic"
+role = "sonnet"
+on_error = "degrade_to_leader"
 ```
 
-Validate and compile to a Harbor-valid task directory:
+You can also mix regular Harbor tasks right into a workflow:
+
+```toml
+[jobs.existing_task]
+uses = "./tasks/fix-auth-bug"
+role = "sol"
+verify = true
+```
+
+```bash
+flotilla validate examples/workflow.toml
+flotilla run examples/workflow.toml
+```
+
+### 3. Or write normal async Python ([examples/python_run.py](examples/python_run.py))
+
+```python
+from flotilla import Flotilla, Peer, RoleSpec, map_reduce
+
+sol = RoleSpec(agent="codex", model="openai/gpt-6.2-sol", reasoning_effort="high")
+sonnet = RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5")
+
+async with Flotilla.run("audit", roles={"sol": sol, "sonnet": sonnet}) as r:
+    # Regular Harbor task
+    base = await r.harbor_task("./tasks/my-task", role="sol")
+
+    # Isolated map-reduce (pass `peers=[...]` + `shards_per_pod=3` for warm multi-container pods)
+    mapped, final = await map_reduce(
+        r,
+        items=[{"id": "auth"}, {"id": "billing"}, {"id": "queue"}],
+        map_role="sonnet",
+        map_prompt="Audit ${{ matrix.id }} and write /outputs/out.json.",
+        reduce_role="sol",
+        inputs={"/inputs/base": base.outputs_dir},
+    )
+
+    # Pure peer swarm (zero DAG edges, zero shared volumes via host_relay)
+    if final.json("result.json").get("disputed"):
+        await r.swarm(
+            "tiebreak",
+            peers=[Peer("lead", role="sol", leader=True), Peer("critic", role="sonnet")],
+            prompt="Resolve the disputed findings and write /outputs/final.json.",
+            inputs={"/inputs/result.json": final.output("result.json")},
+            outputs=["/outputs/final.json"],
+        )
+```
+
+### 4. Prompts-only Harbor `task.toml` DAG ([examples/prompts_dag.toml](examples/prompts_dag.toml))
+
+Need a single self-contained Harbor task directory with parallel steps, strict ancestor isolation, and heterogeneous models? Write a single `task.toml` (zero Dockerfile, zero `test.sh`):
 
 ```bash
 flotilla validate examples/prompts_dag.toml
 flotilla compile examples/prompts_dag.toml --out /tmp/prompts-dag
 ```
 
-### 2. Pure Peer Swarm (containers talking freely, zero DAG edges)
+### 5. Production -> Eval Promotion
 
-```python
-from flotilla import BoardConfig, CollabParticipant, RoleSpec, swarm
-
-workflow = swarm(
-    name="incident-triage",
-    shared_prompt="Diagnose the service regression together and write /outputs/rca.json.",
-    roles={
-        "lead": RoleSpec(agent="codex", model="openai/gpt-6.2-sol", reasoning_effort="high"),
-        "analyst": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
-    },
-    peers=[
-        CollabParticipant(name="lead", role="lead", leader=True),
-        CollabParticipant(name="logs", role="analyst", on_error="degrade_to_leader"),
-        CollabParticipant(name="profiler", role="analyst", on_error="degrade_to_leader"),
-    ],
-    board=BoardConfig(transport="host_relay", stop_when="leader_done"),
-)
-```
-
-Flotilla automatically injects `/usr/local/bin/collab` into every container (`collab post`, `collab read --wait`, `collab history`, `collab done`) and relays messages via the host with zero shared volumes.
-
-### 3. Map-Reduce (single sandboxes or warm multi-container pods)
-
-```python
-from flotilla import ExecutionConfig, RoleSpec, ShardItem, StepRetryConfig, map_reduce
-
-workflow = map_reduce(
-    name="hetero-pod-map-reduce",
-    items=[ShardItem(id=f"shard-{i:02d}", prompt=f"Analyze shard {i}.") for i in range(1, 12)],
-    roles={
-        "sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol", reasoning_effort="high"),
-        "sonnet": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
-    },
-    pod_roles=["sol", "sonnet"],  # Omit for 1-container-per-item MapStage
-    shards_per_pod=3,             # 11 shards -> 4 warm 2-container pods with resume_from
-    reduce_role="sol",
-    min_succeeded=3,              # Quorum tolerance
-    execution=ExecutionConfig(
-        max_parallel_steps=4,
-        max_parallel_setup=4,
-        per_provider_concurrency={"openai": 8, "anthropic": 6},
-    ),
-    retry=StepRetryConfig(max_attempts=3, backoff_sec=5.0),
-)
-```
-
-### 4. Production -> Eval Promotion
-
-Run a workflow in production execution mode (verifier skipped by default), then freeze the run into a reproducible Harbor eval task:
+Every `flotilla run` saves `run-manifest.json` with snapshotted inputs, outputs, transcripts, trajectories, and per-model costs:
 
 ```bash
-flotilla run examples/map_reduce.py:workflow --out jobs/prod-run-01
+flotilla inspect jobs/repo-audit-20261201...
 
-# Promote with a bash verifier or auto-generated artifact/JSON-schema checks:
-flotilla promote jobs/prod-run-01 \
-  --require-artifact /outputs/result.json \
-  --out evals/regression-01
+flotilla promote jobs/repo-audit-20261201... \
+  --node reconcile \
+  --require-artifact /outputs/final.json \
+  --out evals/repo-audit-case-01
 ```
 
-The promoted directory includes frozen upstream inputs, environment files, prompts, `task.toml` (`verifier.disable = false`), `tests/test.sh`, and `provenance.json`, validated with `harbor.models.task.task.Task.is_valid_dir(..., disable_verification=False)`.
+The promoted directory freezes all runtime inputs into `environment/_flotilla_assets/`, writes `tests/test.sh` + `provenance.json`, sets `verifier.disable = false`, and passes `harbor.models.task.task.Task.is_valid_dir(..., disable_verification=False)`.
 
 ---
 
-## Built-in Patterns
+## Patterns & Configuration
 
-Run `flotilla patterns` to inspect all patterns or `flotilla patterns <name>` to dump a starter `workflow.toml`:
+List built-in patterns or print a starter TOML template:
 
-| Pattern | Topology |
-|---|---|
-| `fanout` | Parallel isolated scatter across N items or roles (quorum-capable, no reducer) |
-| `map-reduce` | Parallel scatter (single sandboxes or multi-container pods) -> agent or command reduce |
-| `pipeline` | Sequential stage chain with read-only artifact handoffs between sandboxes |
-| `swarm` | Pure peer swarm: N containers talking freely over a scoped `CollabBridge` room |
-| `loop` | Bounded iterative loop with artifact carry-over and optional early-stop command |
+```bash
+flotilla patterns
+flotilla patterns map-reduce
+flotilla patterns swarm
+flotilla patterns harbor-task
+```
 
----
-
-## Configuration (`pydantic-settings`)
-
-`FlotillaSettings` loads automatically from environment variables (`FLOTILLA_*`, nested via `__`), `.env`, and `flotilla.toml`:
+Global settings use `pydantic-settings` (`FLOTILLA_*` env vars with `__` nesting, `.env`, or `flotilla.toml`):
 
 ```toml
 # flotilla.toml
@@ -189,4 +192,4 @@ anthropic = 6
 google = 6
 ```
 
-See [docs/architecture.md](docs/architecture.md) for full details on isolation guarantees, heterogeneous roles, and operational resilience.
+See [docs/architecture.md](docs/architecture.md) for isolation, `CollabBridge`, and resilience details.

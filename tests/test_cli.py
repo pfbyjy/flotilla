@@ -1,4 +1,4 @@
-"""CLI smoke tests for `flotilla validate`, `compile`, `patterns`, and `promote`."""
+"""CLI smoke tests for `flotilla patterns`, `validate`, `compile`, and `inspect`."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from flotilla.cli import app
+from flotilla.models import RunManifest
 
 runner = CliRunner()
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
@@ -15,30 +16,48 @@ EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 def test_cli_patterns_list_and_template():
     res = runner.invoke(app, ["patterns"])
     assert res.exit_code == 0
-    for name in ("fanout", "map-reduce", "pipeline", "swarm", "loop"):
+    for name in ("fanout", "map-reduce", "pipeline", "swarm", "harbor-task"):
         assert name in res.output
 
-    tmpl = runner.invoke(app, ["patterns", "swarm"])
+    tmpl = runner.invoke(app, ["patterns", "map-reduce"])
     assert tmpl.exit_code == 0
-    assert 'kind = "swarm"' in tmpl.output
+    assert "[jobs.map]" in tmpl.output
+    assert "[jobs.reduce]" in tmpl.output
 
 
-def test_cli_validate_toml_and_python_specs():
+def test_cli_validate_workflow_dag_and_standard_harbor_task(tmp_path: Path):
+    # Standard Harbor task directory
+    task_dir = tmp_path / "plain-harbor-task"
+    task_dir.mkdir()
+    (task_dir / "task.toml").write_text(
+        'schema_version = "1.4"\n[environment]\ndocker_image = "python:3.12-slim"\n',
+        encoding="utf-8",
+    )
+    (task_dir / "instruction.md").write_text("Solve it.\n", encoding="utf-8")
+
     for target in [
+        str(EXAMPLES_DIR / "workflow.toml"),
         str(EXAMPLES_DIR / "prompts_dag.toml"),
-        str(EXAMPLES_DIR / "pure_swarm.toml"),
-        f"{EXAMPLES_DIR / 'map_reduce.py'}:workflow",
-        f"{EXAMPLES_DIR / 'loop.py'}:workflow",
+        str(task_dir),
     ]:
         res = runner.invoke(app, ["validate", target])
         assert res.exit_code == 0, f"Failed validating {target}: {res.output}"
 
 
-def test_cli_compile(tmp_path: Path):
-    out = tmp_path / "out_map_reduce"
+def test_cli_compile_and_inspect(tmp_path: Path):
+    out = tmp_path / "compiled_dag"
     res = runner.invoke(
         app,
-        ["compile", f"{EXAMPLES_DIR / 'map_reduce.py'}:workflow", "--out", str(out)],
+        ["compile", str(EXAMPLES_DIR / "prompts_dag.toml"), "--out", str(out)],
     )
     assert res.exit_code == 0, res.output
-    assert (out / "workflow.toml").is_file()
+    assert (out / "task.toml").is_file()
+
+    run_dir = tmp_path / "fake_run"
+    run_dir.mkdir()
+    RunManifest(run_id="test-01", name="demo", run_dir=str(run_dir)).save(
+        run_dir / "run-manifest.json"
+    )
+    insp = runner.invoke(app, ["inspect", str(run_dir)])
+    assert insp.exit_code == 0, insp.output
+    assert "test-01" in insp.output

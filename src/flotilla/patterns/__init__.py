@@ -1,4 +1,4 @@
-"""General built-in workflow pattern builders."""
+"""General workflow helpers and starter GitHub-Actions-style TOML templates."""
 
 from flotilla.patterns.builders import (
     PATTERN_CATALOG,
@@ -8,7 +8,6 @@ from flotilla.patterns.builders import (
     map_reduce,
     pipeline,
     sample_workflow_for_pattern,
-    swarm,
 )
 
 __all__ = [
@@ -19,5 +18,4 @@ __all__ = [
     "map_reduce",
     "pipeline",
     "sample_workflow_for_pattern",
-    "swarm",
 ]

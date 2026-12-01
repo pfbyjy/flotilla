@@ -1,103 +1,137 @@
-"""Flotilla CLI: validate, compile, run, promote (prod -> eval), and inspect swarm patterns."""
+"""Flotilla CLI: run, validate, compile, inspect, promote (prod -> eval), and patterns."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
+import inspect
 import json
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import typer
+from harbor.models.task.task import Task
 from rich.console import Console
 from rich.table import Table
 
-from flotilla.models.dag import FlotillaTaskConfig
-from flotilla.models.workflow import VerifierSpec, WorkflowSpec
-from flotilla.patterns.builders import PATTERN_CATALOG, sample_workflow_for_pattern
-from flotilla.runtime.compiler import FlotillaCompiler
-from flotilla.runtime.executor import WorkflowExecutor
-from flotilla.runtime.promote import promote_run_to_eval
+from flotilla.models import FlotillaTaskConfig, RunManifest, VerifierSpec, Workflow
+from flotilla.patterns import PATTERN_CATALOG, sample_workflow_for_pattern
+from flotilla.run import Flotilla
+from flotilla.runtime import FlotillaCompiler, promote_run_to_eval
 from flotilla.settings import load_settings
 
 app = typer.Typer(
     name="flotilla",
-    help="Multi-agent DAGs, pure peer swarms, and prod-to-eval workflows built on Harbor.",
+    help="GitHub-Actions-style multi-agent workflows, pure swarms, and prod-to-eval on Harbor.",
     no_args_is_help=True,
 )
 console = Console()
 
 
-def load_spec(target: str) -> WorkflowSpec | FlotillaTaskConfig:
-    """Load a `WorkflowSpec` or `FlotillaTaskConfig` from a TOML file or `path.py:attr`."""
-    if ":" in target and not Path(target).exists():
-        file_part, attr = target.rsplit(":", 1)
-        py_path = Path(file_part).resolve()
-        if not py_path.is_file():
-            raise typer.BadParameter(f"Python spec file not found: {py_path}")
-        spec = importlib.util.spec_from_file_location("_flotilla_user_spec", py_path)
-        if spec is None or spec.loader is None:
-            raise typer.BadParameter(f"Could not load module from {py_path}")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["_flotilla_user_spec"] = mod
-        spec.loader.exec_module(mod)
-        obj = getattr(mod, attr, None)
-        if callable(obj) and not isinstance(obj, (WorkflowSpec, FlotillaTaskConfig)):
-            obj = obj()
-        if not isinstance(obj, (WorkflowSpec, FlotillaTaskConfig)):
-            raise typer.BadParameter(
-                f"Attribute '{attr}' in {py_path} must be a WorkflowSpec or FlotillaTaskConfig."
-            )
-        return obj
+def _load_python_attr(target: str) -> Any:
+    file_part, attr = target.rsplit(":", 1)
+    py_path = Path(file_part).resolve()
+    if not py_path.is_file():
+        raise typer.BadParameter(f"Python file not found: {py_path}")
+    spec = importlib.util.spec_from_file_location("_flotilla_user_target", py_path)
+    if spec is None or spec.loader is None:
+        raise typer.BadParameter(f"Could not load module from {py_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_flotilla_user_target"] = mod
+    spec.loader.exec_module(mod)
+    obj = getattr(mod, attr, None)
+    if obj is None:
+        raise typer.BadParameter(f"Attribute '{attr}' not found in {py_path}")
+    return obj
 
-    path = Path(target)
-    if path.is_dir():
-        path = path / "task.toml"
-    if not path.is_file():
-        raise typer.BadParameter(f"Spec file not found: {path}")
 
-    raw_text = path.read_text(encoding="utf-8")
-    data = tomllib.loads(raw_text)
-    if "stages" in data:
-        return WorkflowSpec.model_validate(data)
+def _load_toml_target(path: Path) -> Workflow | FlotillaTaskConfig:
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    if "jobs" in data:
+        return Workflow.model_validate(data)
     return FlotillaTaskConfig.model_validate(data)
 
 
 @app.command()
 def validate(
-    spec: str = typer.Argument(..., help="Path to task.toml, workflow.toml, or script.py:attr"),
+    target: str = typer.Argument(
+        ...,
+        help="Path to workflow.toml, task.toml, Harbor task dir, or script.py:workflow",
+    ),
 ) -> None:
-    """Validate DAG acyclicity, blind-wave isolation, roles, pools, and quorum constraints."""
-    loaded = load_spec(spec)
-    if isinstance(loaded, WorkflowSpec):
+    """Validate a workflow.toml, task.toml DAG, or standard Harbor task directory."""
+    if ":" in target and not Path(target).exists():
+        loaded: Any = _load_python_attr(target)
+        if callable(loaded) and not isinstance(loaded, (Workflow, FlotillaTaskConfig)):
+            loaded = loaded()
+    else:
+        p = Path(target)
+        if p.is_dir():
+            cfg_path = p / "task.toml"
+            if not cfg_path.is_file():
+                raise typer.BadParameter(f"Directory '{p}' does not contain task.toml")
+            loaded = _load_toml_target(cfg_path)
+            if isinstance(loaded, FlotillaTaskConfig) and not loaded.has_dag_features():
+                ok_exec = Task.is_valid_dir(p, disable_verification=True)
+                ok_eval = Task.is_valid_dir(p, disable_verification=False)
+                if not ok_exec:
+                    raise typer.Exit(code=1)
+                console.print(
+                    f"[bold green]Valid Harbor task directory:[/bold green] {p.name} "
+                    f"(exec={ok_exec}, eval={ok_eval})"
+                )
+                return
+        elif p.is_file():
+            loaded = _load_toml_target(p)
+        else:
+            raise typer.BadParameter(f"Target not found: {target}")
+
+    if isinstance(loaded, Workflow):
         plan = loaded.validate_workflow()
-        console.print(f"[bold green]Valid WorkflowSpec:[/bold green] {loaded.name}")
-        table = Table(title="Outer Execution Waves")
+        console.print(f"[bold green]Valid Workflow:[/bold green] {loaded.name}")
+        table = Table(title="Job Execution Waves")
         table.add_column("Wave", style="cyan")
-        table.add_column("Stage", style="bold")
+        table.add_column("Job", style="bold")
         table.add_column("Kind")
-        table.add_column("Depends On")
-        table.add_column("Inputs (Read-Only)")
+        table.add_column("Needs")
+        table.add_column("Matrix")
+        table.add_column("Inputs")
         for w_idx, wave in enumerate(plan.waves):
-            for s_name in wave:
-                st = plan.stages_by_name[s_name]
+            for jid in wave:
+                job = loaded.jobs[jid]
+                kind = (
+                    f"uses:{job.uses}"
+                    if job.uses
+                    else "swarm"
+                    if job.swarm
+                    else "command"
+                    if job.run
+                    else f"steps({len(job.steps)})"
+                    if job.steps
+                    else "agent"
+                )
+                matrix_str = (
+                    ", ".join(f"{k}[{len(v)}]" for k, v in job.matrix.items())
+                    if job.matrix
+                    else "-"
+                )
                 table.add_row(
                     str(w_idx),
-                    s_name,
-                    st.kind,
-                    ", ".join(st.depends_on) or "-",
-                    ", ".join(f"{i.from_stage}:{i.artifact}->{i.mount_as}" for i in st.inputs)
-                    or "-",
+                    jid,
+                    kind,
+                    ", ".join(job.needs) or "-",
+                    matrix_str,
+                    ", ".join(f"{ref}->{dst}" for dst, ref in job.inputs.items()) or "-",
                 )
         console.print(table)
         console.print(
             f"Roles: {', '.join(f'{k} ({v.agent}/{v.model})' for k, v in loaded.roles.items()) or 'default'}"
         )
-        console.print(
-            f"Verifier: {'enabled' if (loaded.verifier and loaded.verifier.enabled) else 'disabled (prod execution mode)'}"
-        )
-    else:
+        return
+
+    if isinstance(loaded, FlotillaTaskConfig):
         plan = loaded.plan()
         console.print("[bold green]Valid FlotillaTaskConfig (task.toml)[/bold green]")
         table = Table(title="Step DAG Waves")
@@ -110,7 +144,7 @@ def validate(
         for w_idx, wave in enumerate(plan.waves):
             for step_name in wave:
                 st = plan.steps_by_name[step_name]
-                target = (
+                svc = (
                     f"pool:{st.pool}"
                     if st.pool
                     else (
@@ -123,97 +157,142 @@ def validate(
                     str(w_idx),
                     st.name,
                     st.mode,
-                    target,
+                    svc,
                     st.role or ("multi" if st.participants else "default"),
                     ", ".join(st.depends_on) or "-",
                 )
         console.print(table)
-        console.print(f"Services required: {', '.join(sorted(plan.all_services))}")
+        return
+
+    raise typer.BadParameter(f"Unsupported target object: {type(loaded).__name__}")
 
 
 @app.command(name="compile")
 def compile_cmd(
-    spec: str = typer.Argument(..., help="Path to task.toml, workflow.toml, or script.py:attr"),
-    out: Path = typer.Option(..., "--out", "-o", help="Output directory for compiled Harbor tasks"),
-    verify: bool = typer.Option(
-        False,
-        "--verify",
-        help="Include verifier tests/test.sh (disabled by default for execution mode).",
-    ),
+    spec: Path = typer.Argument(..., help="Path to a Flotilla task.toml"),
+    out: Path = typer.Option(..., "--out", "-o", help="Output Harbor task directory"),
     config: Path | None = typer.Option(None, "--config", help="Optional flotilla.toml path"),
 ) -> None:
-    """Compile a Flotilla spec into Harbor-valid task directories."""
+    """Compile a Flotilla task.toml into a Harbor-valid task directory."""
     settings = load_settings(config)
-    compiler = FlotillaCompiler(settings)
-    loaded = load_spec(spec)
-
-    if isinstance(loaded, WorkflowSpec):
-        result = compiler.compile_workflow(loaded, out, include_verifier=verify)
-        total_tasks = sum(len(paths) for paths in result.values())
-        console.print(
-            f"[bold green]Compiled workflow '{loaded.name}'[/bold green] -> {out} "
-            f"({len(result)} stages, {total_tasks} Harbor task dirs)"
-        )
-    else:
-        compiled = compiler.compile_task_config(loaded, out)
-        console.print(f"[bold green]Compiled task[/bold green] -> {compiled}")
+    cfg = FlotillaTaskConfig.from_toml_file(spec)
+    compiled = FlotillaCompiler(settings).compile_task_config(cfg, out)
+    console.print(f"[bold green]Compiled Harbor task[/bold green] -> {compiled}")
 
 
 @app.command()
 def run(
-    spec: str = typer.Argument(..., help="Path to workflow.toml or script.py:attr"),
+    target: str = typer.Argument(
+        ...,
+        help="Harbor task dir, task.toml, workflow.toml, or script.py:main",
+    ),
     out: Path | None = typer.Option(None, "--out", "-o", help="Explicit run output directory"),
     verify: bool = typer.Option(
         False,
         "--verify",
-        help="Run verification after execution (skipped by default in prod execution mode).",
+        help="Run Harbor verifier (skipped by default for execution mode).",
     ),
     config: Path | None = typer.Option(None, "--config", help="Optional flotilla.toml path"),
 ) -> None:
-    """Run a workflow across Harbor sandboxes and save a frozen run-manifest.json."""
+    """Run a Harbor task, task.toml DAG, workflow.toml, or Python async workflow."""
     settings = load_settings(config)
-    loaded = load_spec(spec)
-    if isinstance(loaded, FlotillaTaskConfig):
-        from flotilla.models.workflow import EnvironmentSpec, TrialStage
 
-        loaded = WorkflowSpec(
-            name=str(loaded.metadata.get("name", "task-dag")),
-            environment=EnvironmentSpec(
-                docker_image=loaded.environment.docker_image or settings.default_image,
-                cpus=loaded.environment.cpus,
-                memory_mb=loaded.environment.memory_mb,
-                storage_mb=loaded.environment.storage_mb,
-                workdir=loaded.environment.workdir or "/workspace",
-                env=dict(loaded.environment.env),
-            ),
-            roles=loaded.roles,
-            execution=loaded.execution,
-            stages=[
-                TrialStage(
-                    name="main",
-                    inner_steps=loaded.steps,
-                    inner_pools=loaded.pools,
-                )
-            ],
-        )
+    async def _exec() -> RunManifest:
+        if ":" in target and not Path(target).exists():
+            obj = _load_python_attr(target)
+            if isinstance(obj, Workflow):
+                async with Flotilla.run(
+                    obj.name, run_dir=out, settings=settings, verify=verify
+                ) as r:
+                    await r.workflow(obj, base_dir=Path(target.rsplit(":", 1)[0]).resolve().parent)
+                assert r.manifest is not None
+                return r.manifest
+            if callable(obj):
+                run_name = getattr(obj, "__name__", "python-run")
+                async with Flotilla.run(
+                    run_name, run_dir=out, settings=settings, verify=verify
+                ) as r:
+                    res = obj(r)
+                    if inspect.isawaitable(res):
+                        await res
+                assert r.manifest is not None
+                return r.manifest
+            raise typer.BadParameter(f"Target '{target}' must be a Workflow or callable(run).")
 
-    executor = WorkflowExecutor(settings=settings)
-    manifest = asyncio.run(executor.run(loaded, run_dir=out, verify=verify))
+        p = Path(target).resolve()
+        if p.is_dir():
+            async with Flotilla.run(p.name, run_dir=out, settings=settings, verify=verify) as r:
+                await r.harbor_task(p, verify=verify)
+            assert r.manifest is not None
+            return r.manifest
 
+        if not p.is_file():
+            raise typer.BadParameter(f"Target not found: {target}")
+
+        loaded = _load_toml_target(p)
+        if isinstance(loaded, Workflow):
+            async with Flotilla.run(
+                loaded.name, run_dir=out, settings=settings, verify=verify
+            ) as r:
+                await r.workflow(loaded, base_dir=p.parent)
+            assert r.manifest is not None
+            return r.manifest
+
+        run_name = str(loaded.metadata.get("name", p.stem))
+        async with Flotilla.run(run_name, run_dir=out, settings=settings, verify=verify) as r:
+            await r.dag(loaded, verify=verify)
+        assert r.manifest is not None
+        return r.manifest
+
+    manifest = asyncio.run(_exec())
+    color = "green" if manifest.status == "succeeded" else "red"
     console.print(
-        f"[bold]{manifest.workflow_name}[/bold] finished with status "
-        f"[bold {'green' if manifest.status == 'succeeded' else 'red'}]{manifest.status}[/bold] "
-        f"(cost: ${manifest.total_cost_usd:.4f})"
+        f"[bold]{manifest.name}[/bold] -> [bold {color}]{manifest.status}[/bold {color}] "
+        f"({len(manifest.nodes)} nodes, ${manifest.total_cost_usd:.4f})"
     )
     console.print(f"Manifest: {Path(manifest.run_dir) / 'run-manifest.json'}")
     if manifest.status != "succeeded":
         raise typer.Exit(code=1)
 
 
+@app.command(name="inspect")
+def inspect_run(
+    run_dir: Path = typer.Argument(..., help="Run directory containing run-manifest.json"),
+) -> None:
+    """Inspect a completed run's nodes, models, costs, rewards, and outputs."""
+    manifest = RunManifest.load(run_dir / "run-manifest.json")
+    table = Table(title=f"Run: {manifest.run_id} ({manifest.status})")
+    table.add_column("Node", style="bold")
+    table.add_column("Kind", style="cyan")
+    table.add_column("Status")
+    table.add_column("Model")
+    table.add_column("Cost")
+    table.add_column("Rewards")
+    table.add_column("Outputs")
+    for n in manifest.nodes:
+        table.add_row(
+            n.name,
+            n.kind,
+            n.status,
+            n.model_name or n.agent_name or "-",
+            f"${n.cost_usd:.4f}",
+            json.dumps(n.rewards) if n.rewards else "-",
+            ", ".join(sorted(set(n.outputs.keys()))) or "-",
+        )
+    console.print(table)
+    console.print(f"Total cost: ${manifest.total_cost_usd:.4f}")
+
+
 @app.command()
 def promote(
-    run_dir: Path = typer.Argument(..., help="Completed prod run directory with run-manifest.json"),
+    run_dir: Path = typer.Argument(..., help="Completed prod run dir with run-manifest.json"),
     out: Path = typer.Option(..., "--out", "-o", help="Destination Harbor eval task directory"),
+    node: str | None = typer.Option(
+        None,
+        "--node",
+        "-n",
+        help="Specific node name to promote (defaults to final non-command node).",
+    ),
     verifier: Path | None = typer.Option(
         None, "--verifier", "-v", help="Path to verifier test.sh script"
     ),
@@ -221,19 +300,16 @@ def promote(
         None, "--inline-verifier", help="Inline bash verifier script"
     ),
     require_artifact: list[str] = typer.Option(
-        [], "--require-artifact", help="Container path(s) checked by an auto-generated verifier"
+        [], "--require-artifact", help="Container path(s) checked by auto-generated verifier"
     ),
     json_schema: list[str] = typer.Option(
         [],
         "--json-schema",
         help="Auto-verifier schema check in '<container_path>=<schema.json>' format",
     ),
-    stage: str | None = typer.Option(
-        None, "--stage", help="Specific stage name to promote (defaults to final agent/swarm stage)"
-    ),
     config: Path | None = typer.Option(None, "--config", help="Optional flotilla.toml path"),
 ) -> None:
-    """Promote a completed production run into a reproducible Harbor eval task."""
+    """Promote any node from a production run into a frozen Harbor eval task."""
     schemas: dict[str, dict] = {}
     for entry in json_schema:
         if "=" not in entry:
@@ -253,37 +329,36 @@ def promote(
         json_schemas=schemas,
         enabled=True,
     )
-    settings = load_settings(config)
     eval_dir = promote_run_to_eval(
         run_dir=run_dir,
         output_dir=out,
         verifier=v_spec,
-        stage_name=stage,
-        settings=settings,
+        node_name=node,
+        settings=load_settings(config),
     )
-    console.print(f"[bold green]Promoted prod run to Harbor eval task:[/bold green] {eval_dir}")
+    console.print(f"[bold green]Promoted prod node to Harbor eval task:[/bold green] {eval_dir}")
 
 
 @app.command()
 def patterns(
     name: str | None = typer.Argument(
         None,
-        help="Optional pattern name to print a ready-to-edit TOML template.",
+        help="Optional pattern name to print a starter GitHub-Actions-style workflow.toml.",
     ),
 ) -> None:
-    """List built-in swarm & DAG patterns or dump a starter TOML template."""
+    """List general workflow patterns or dump a starter workflow.toml."""
     if name is not None:
         wf = sample_workflow_for_pattern(name)
         typer.echo(wf.model_dump_toml())
         return
 
-    table = Table(title="Built-in Flotilla Patterns")
+    table = Table(title="Flotilla Patterns")
     table.add_column("Pattern", style="cyan bold")
     table.add_column("Description")
     for info in PATTERN_CATALOG.values():
         table.add_row(info.name, info.summary)
     console.print(table)
-    console.print("Run `flotilla patterns <name>` to emit a starter workflow.toml.")
+    console.print("Run `flotilla patterns <name>` to print a starter workflow.toml.")
 
 
 if __name__ == "__main__":

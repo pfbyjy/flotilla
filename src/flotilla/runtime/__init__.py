@@ -1,12 +1,6 @@
-"""Runtime components for inner-plane DAGs, outer-plane workflows, and prod-to-eval promotion."""
+"""Runtime exports for inner DAG execution, Harbor task compilation, and prod-to-eval promotion."""
 
 from flotilla.runtime.compiler import FlotillaCompiler, render_auto_verifier_script, write_verifier
-from flotilla.runtime.executor import (
-    HarborTrialRunner,
-    TaskExecutionOutcome,
-    TrialRunner,
-    WorkflowExecutor,
-)
 from flotilla.runtime.promote import promote_run_to_eval
 from flotilla.runtime.service_env import ServiceEnvironment
 from flotilla.runtime.step_dag import (
@@ -24,13 +18,9 @@ __all__ = [
     "DagRunResult",
     "FlotillaCompiler",
     "FlotillaDagRunner",
-    "HarborTrialRunner",
     "OutputValidationError",
     "PoolManager",
     "ServiceEnvironment",
-    "TaskExecutionOutcome",
-    "TrialRunner",
-    "WorkflowExecutor",
     "aggregate_step_usage",
     "install_flotilla_runtime",
     "merge_model_usage",

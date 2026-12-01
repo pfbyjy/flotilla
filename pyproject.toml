@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flotilla"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multi-agent DAGs, pure peer swarms, and prod-to-eval workflows built on Harbor."
 readme = "README.md"
 license = { text = "Apache-2.0" }

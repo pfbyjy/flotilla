@@ -10,7 +10,7 @@ from __future__ import annotations
 from harbor.models.agent.context import AgentContext, ModelUsage
 from harbor.models.trial.result import StepResult
 
-from flotilla.models.workflow import ModelUsageRecord
+from flotilla.models.run import ModelUsageRecord
 
 
 def aggregate_step_usage(
