@@ -1,0 +1,596 @@
+"""CollabBridge: pod-scoped peer messaging for DAG collab debates and pure peer swarms.
+
+Injects a zero-dependency standalone `collab` CLI into every participant container so
+Dockerfiles never need boilerplate board scripts. Supports two transports:
+
+- `host_relay` (default): Zero shared Docker volumes. Containers remain completely
+  filesystem-isolated; the host runtime relays outbox -> canonical room log -> peer inboxes.
+- `shared_volume`: Room-scoped directory `<mount_path>/<room_id>/` using atomic `fcntl.flock`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import shlex
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel, Field
+
+from flotilla.models.dag import BoardConfig, CollabParticipant
+
+if TYPE_CHECKING:
+    from flotilla.runtime.service_env import ServiceEnvironment
+
+
+class CollabMessage(BaseModel):
+    """Canonical message envelope stored in a room's JSONL transcript."""
+
+    seq: int
+    ts: str
+    room_id: str
+    sender: str
+    to: str = "all"
+    tag: str = "message"
+    body: str
+
+
+class CollabTranscript(BaseModel):
+    """Summary exported after a collab or pure-swarm session completes."""
+
+    room_id: str
+    transport: str
+    participants: list[str]
+    stop_reason: str
+    rounds: int = 0
+    done_participants: dict[str, str] = Field(default_factory=dict)
+    messages: list[CollabMessage] = Field(default_factory=list)
+
+
+# Zero-dependency Python 3 CLI injected into participant containers at `/usr/local/bin/collab`.
+COLLAB_CLI_SCRIPT = r'''#!/usr/bin/env python3
+"""Flotilla standalone collab CLI injected into swarm/collab participant containers."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default)
+
+
+def _room_dir() -> Path:
+    base = Path(_env("FLOTILLA_BOARD_PATH", "/run/flotilla/board"))
+    room = _env("FLOTILLA_ROOM_ID", "default")
+    d = base / room
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _peer() -> str:
+    return _env("FLOTILLA_PEER_NAME", "peer")
+
+
+def _transport() -> str:
+    return _env("FLOTILLA_BOARD_TRANSPORT", "host_relay")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _cursor_path(room_dir: Path, peer: str) -> Path:
+    d = room_dir / "cursors"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{peer}.cursor"
+
+
+def _read_cursor(room_dir: Path, peer: str) -> int:
+    p = _cursor_path(room_dir, peer)
+    if not p.exists():
+        return 0
+    try:
+        return int(p.read_text(encoding="utf-8").strip() or "0")
+    except ValueError:
+        return 0
+
+
+def _write_cursor(room_dir: Path, peer: str, seq: int) -> None:
+    p = _cursor_path(room_dir, peer)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(str(seq), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _load_messages(room_dir: Path, peer: str) -> list[dict]:
+    msgs: list[dict] = []
+    if _transport() == "shared_volume":
+        log_path = room_dir / "messages.jsonl"
+        if log_path.exists():
+            for line in log_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line:
+                    msgs.append(json.loads(line))
+    else:
+        inbox = room_dir / "inbox"
+        if inbox.exists():
+            for path in sorted(inbox.glob("*.json")):
+                try:
+                    msgs.append(json.loads(path.read_text(encoding="utf-8")))
+                except Exception:
+                    continue
+    msgs.sort(key=lambda m: int(m.get("seq", 0)))
+    return [m for m in msgs if m.get("to", "all") in ("all", peer) or m.get("sender") == peer]
+
+
+def cmd_post(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    if args.file:
+        body = Path(args.file).read_text(encoding="utf-8")
+    elif args.message:
+        body = " ".join(args.message)
+    else:
+        body = sys.stdin.read()
+
+    payload = {
+        "ts": _now_iso(),
+        "room_id": _env("FLOTILLA_ROOM_ID", "default"),
+        "sender": peer,
+        "to": args.to,
+        "tag": args.tag,
+        "body": body,
+    }
+
+    if _transport() == "shared_volume":
+        lock_path = room_dir / ".board.lock"
+        log_path = room_dir / "messages.jsonl"
+        with open(lock_path, "w", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            seq = 1
+            if log_path.exists():
+                lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                seq = len(lines) + 1
+            payload["seq"] = seq
+            with open(log_path, "a", encoding="utf-8") as mf:
+                mf.write(json.dumps(payload) + "\n")
+                mf.flush()
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        print(json.dumps({"ok": True, "seq": seq}))
+    else:
+        outbox = room_dir / "outbox"
+        outbox.mkdir(parents=True, exist_ok=True)
+        msg_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.json"
+        tmp = outbox / f".{msg_id}.tmp"
+        dst = outbox / msg_id
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(dst)
+        print(json.dumps({"ok": True, "queued": msg_id}))
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    deadline = time.monotonic() + float(args.wait or 0.0)
+
+    while True:
+        cursor = 0 if args.all else _read_cursor(room_dir, peer)
+        msgs = [
+            m for m in _load_messages(room_dir, peer)
+            if int(m.get("seq", 0)) > cursor
+            and (args.include_self or m.get("sender") != peer)
+        ]
+        if msgs or time.monotonic() >= deadline:
+            if msgs and not args.all:
+                _write_cursor(room_dir, peer, max(int(m["seq"]) for m in msgs))
+            if args.json:
+                print(json.dumps(msgs, indent=2))
+            else:
+                for m in msgs:
+                    print(f"[{m['seq']}] {m['sender']} -> {m.get('to', 'all')} ({m.get('tag', 'message')}): {m['body']}")
+            return 0
+        time.sleep(0.25)
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    msgs = _load_messages(room_dir, peer)
+    if args.limit:
+        msgs = msgs[-args.limit:]
+    if args.json:
+        print(json.dumps(msgs, indent=2))
+    else:
+        for m in msgs:
+            print(f"[{m['seq']}] {m['sender']} -> {m.get('to', 'all')} ({m.get('tag', 'message')}): {m['body']}")
+    return 0
+
+
+def cmd_done(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    done_dir = room_dir / "done"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    summary = " ".join(args.summary) if args.summary else "done"
+    marker = {"peer": peer, "ts": _now_iso(), "summary": summary}
+    tmp = done_dir / f".{peer}.json.tmp"
+    dst = done_dir / f"{peer}.json"
+    tmp.write_text(json.dumps(marker), encoding="utf-8")
+    tmp.replace(dst)
+    print(json.dumps({"ok": True, "done": peer}))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    msgs = _load_messages(room_dir, peer)
+    done_dir = room_dir / "done"
+    done_peers = sorted(p.stem for p in done_dir.glob("*.json")) if done_dir.exists() else []
+    print(
+        json.dumps(
+            {
+                "room_id": _env("FLOTILLA_ROOM_ID", "default"),
+                "peer": peer,
+                "transport": _transport(),
+                "message_count": len(msgs),
+                "done_peers": done_peers,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="collab", description="Flotilla room messaging CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_post = sub.add_parser("post", help="Post a message to the room")
+    p_post.add_argument("message", nargs="*", help="Message body (or use --file / stdin)")
+    p_post.add_argument("--file", help="Read message body from file")
+    p_post.add_argument("--to", default="all", help="Recipient peer name or 'all'")
+    p_post.add_argument("--tag", default="message", help="Optional message tag (e.g. critique, proposal)")
+    p_post.set_defaults(func=cmd_post)
+
+    p_read = sub.add_parser("read", help="Read unread messages")
+    p_read.add_argument("--wait", type=float, default=0.0, help="Seconds to wait for new messages")
+    p_read.add_argument("--all", action="store_true", help="Ignore cursor and read all")
+    p_read.add_argument("--include-self", action="store_true", help="Include messages sent by self")
+    p_read.add_argument("--json", action="store_true", help="Output JSON")
+    p_read.set_defaults(func=cmd_read)
+
+    p_hist = sub.add_parser("history", help="Show room transcript")
+    p_hist.add_argument("--limit", type=int, default=0)
+    p_hist.add_argument("--json", action="store_true")
+    p_hist.set_defaults(func=cmd_history)
+
+    p_done = sub.add_parser("done", help="Mark this participant as finished")
+    p_done.add_argument("summary", nargs="*")
+    p_done.set_defaults(func=cmd_done)
+
+    p_status = sub.add_parser("status", help="Show room status")
+    p_status.set_defaults(func=cmd_status)
+
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+class CollabBridge:
+    """Host-coordinated peer messaging bridge for `mode='collab'` and pure `mode='swarm'` rooms."""
+
+    def __init__(
+        self,
+        *,
+        room_id: str,
+        board: BoardConfig,
+        participants: list[CollabParticipant],
+        service_envs: dict[str, ServiceEnvironment],
+    ) -> None:
+        self.room_id = board.room_id or room_id
+        self.board = board
+        self.participants = participants
+        self.service_envs = service_envs
+        self._messages: list[CollabMessage] = []
+        self._done_peers: dict[str, str] = {}
+        self._delivered_seq: dict[str, int] = {p.name: 0 for p in participants}
+        self._last_activity_mono: float = time.monotonic()
+        self._stop_reason: str = "running"
+        self._relay_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
+    @property
+    def container_room_dir(self) -> str:
+        return f"{self.board.mount_path.rstrip('/')}/{self.room_id}"
+
+    @property
+    def messages(self) -> list[CollabMessage]:
+        return list(self._messages)
+
+    @property
+    def done_peers(self) -> dict[str, str]:
+        return dict(self._done_peers)
+
+    @property
+    def stop_reason(self) -> str:
+        return self._stop_reason
+
+    @property
+    def leader_name(self) -> str | None:
+        for p in self.participants:
+            if p.leader:
+                return p.name
+        return self.participants[0].name if self.participants else None
+
+    def env_for_participant(self, participant_name: str) -> dict[str, str]:
+        """Environment variables injected via `scoped_exec_env` into each peer's commands."""
+        return {
+            "FLOTILLA_ROOM_ID": self.room_id,
+            "FLOTILLA_BOARD_PATH": self.board.mount_path,
+            "FLOTILLA_BOARD_TRANSPORT": self.board.transport,
+            "FLOTILLA_PEER_NAME": participant_name,
+            "FLOTILLA_PEERS": ",".join(p.name for p in self.participants),
+            "FLOTILLA_COLLAB_CLI": self.board.cli_path,
+        }
+
+    def prompt_preamble(self, participant: CollabParticipant) -> str:
+        """Concise protocol instructions appended to each participant's prompt."""
+        peers = ", ".join(p.name for p in self.participants if p.name != participant.name)
+        cli = Path(self.board.cli_path).name
+        role_note = " You are the room leader." if participant.leader else ""
+        return (
+            f"\n\n---\n"
+            f"## Collaboration Room (`{self.room_id}`)\n"
+            f"You are `{participant.name}` collaborating with peers: {peers}.{role_note}\n"
+            f"Use `{cli}` to coordinate:\n"
+            f'- `{cli} post "<message>"` (optional `--to <peer>` or `--tag <tag>`)\n'
+            f"- `{cli} read --wait 15` (read unread peer messages)\n"
+            f"- `{cli} history` (view full room transcript)\n"
+            f'- `{cli} done "<summary>"` when your work in this room is complete.\n'
+        )
+
+    async def setup(self) -> None:
+        """Create room directories and inject the standalone `collab` CLI into every container."""
+        seen_services: set[str] = set()
+        room_dir = self.container_room_dir
+        for participant in self.participants:
+            env = self.service_envs[participant.name]
+            if env.service not in seen_services:
+                seen_services.add(env.service)
+                await env.exec(
+                    f"mkdir -p {shlex.quote(room_dir)}/inbox "
+                    f"{shlex.quote(room_dir)}/outbox "
+                    f"{shlex.quote(room_dir)}/done "
+                    f"{shlex.quote(room_dir)}/cursors"
+                )
+                if self.board.inject_cli:
+                    await env.upload_bytes(
+                        COLLAB_CLI_SCRIPT.encode("utf-8"),
+                        self.board.cli_path,
+                        mode="755",
+                    )
+        self._last_activity_mono = time.monotonic()
+
+    def should_stop(self) -> tuple[bool, str | None]:
+        """Evaluate configured room termination policy."""
+        if len(self._messages) >= self.board.max_rounds * len(self.participants):
+            return True, "max_rounds"
+        if self.board.stop_when == "max_rounds":
+            return False, None
+        if self.board.stop_when == "leader_done":
+            leader = self.leader_name
+            if leader and leader in self._done_peers:
+                return True, "leader_done"
+        if self.board.stop_when == "all_done" and all(
+            p.name in self._done_peers for p in self.participants
+        ):
+            return True, "all_done"
+        if self.board.stop_when == "quiescence":
+            idle = time.monotonic() - self._last_activity_mono
+            if self._messages and idle >= self.board.quiescence_sec:
+                return True, "quiescence"
+            if all(p.name in self._done_peers for p in self.participants):
+                return True, "all_done"
+        return False, None
+
+    async def sync_once(self) -> int:
+        """Drain outboxes / done markers from containers and fan out new messages to inboxes.
+
+        Returns the number of newly ingested messages during this sync cycle.
+        """
+        new_count = 0
+        room_dir = self.container_room_dir
+
+        if self.board.transport == "shared_volume":
+            # Poll the first container's shared log and done markers.
+            first_env = self.service_envs[self.participants[0].name]
+            res = await first_env.exec(
+                f"if [ -f {shlex.quote(room_dir)}/messages.jsonl ]; then "
+                f"cat {shlex.quote(room_dir)}/messages.jsonl; fi"
+            )
+            parsed: list[CollabMessage] = []
+            for line in (res.stdout or "").splitlines():
+                line = line.strip()
+                if line:
+                    parsed.append(CollabMessage.model_validate_json(line))
+            if len(parsed) > len(self._messages):
+                new_count = len(parsed) - len(self._messages)
+                self._messages = parsed
+                self._last_activity_mono = time.monotonic()
+            await self._poll_done_markers(first_env, room_dir)
+            return new_count
+
+        # host_relay transport: drain each peer's isolated outbox and fan out to target inboxes.
+        drain_script = (
+            "import glob, json, os, sys\n"
+            "d = sys.argv[1]\n"
+            "out = []\n"
+            "for p in sorted(glob.glob(os.path.join(d, '*.json'))):\n"
+            "    with open(p, encoding='utf-8') as f:\n"
+            "        out.append(json.loads(f.read()))\n"
+            "    os.remove(p)\n"
+            "print(json.dumps(out))\n"
+        )
+        for participant in self.participants:
+            env = self.service_envs[participant.name]
+            drain_cmd = (
+                f"python3 -c {shlex.quote(drain_script)} {shlex.quote(room_dir + '/outbox')}"
+            )
+            res = await env.exec(drain_cmd)
+            raw_list = (res.stdout or "").strip()
+            if res.return_code == 0 and raw_list:
+                try:
+                    items = json.loads(raw_list)
+                except json.JSONDecodeError:
+                    items = []
+                for item in items:
+                    msg = CollabMessage(
+                        seq=len(self._messages) + 1,
+                        ts=item.get("ts") or datetime.now(UTC).isoformat(),
+                        room_id=self.room_id,
+                        sender=item.get("sender") or participant.name,
+                        to=item.get("to") or "all",
+                        tag=item.get("tag") or "message",
+                        body=item.get("body") or "",
+                    )
+                    self._messages.append(msg)
+                    new_count += 1
+                    self._last_activity_mono = time.monotonic()
+
+            await self._poll_done_markers(env, room_dir)
+
+        # Deliver undelivered messages to each participant's isolated inbox.
+        for participant in self.participants:
+            last_seq = self._delivered_seq.get(participant.name, 0)
+            pending = [
+                m
+                for m in self._messages
+                if m.seq > last_seq
+                and (m.to in ("all", participant.name) or m.sender == participant.name)
+            ]
+            if not pending:
+                continue
+            env = self.service_envs[participant.name]
+            for msg in pending:
+                inbox_file = f"{room_dir}/inbox/{msg.seq:06d}.json"
+                await env.upload_bytes(msg.model_dump_json().encode("utf-8"), inbox_file)
+                self._delivered_seq[participant.name] = msg.seq
+
+        return new_count
+
+    async def _poll_done_markers(self, env: ServiceEnvironment, room_dir: str) -> None:
+        done_script = (
+            "import glob, json, os, sys\n"
+            "d = sys.argv[1]\n"
+            "out = {}\n"
+            "for p in sorted(glob.glob(os.path.join(d, '*.json'))):\n"
+            "    with open(p, encoding='utf-8') as f:\n"
+            "        data = json.loads(f.read())\n"
+            "    key = data.get('peer', os.path.splitext(os.path.basename(p))[0])\n"
+            "    out[key] = data.get('summary', 'done')\n"
+            "print(json.dumps(out))\n"
+        )
+        done_cmd = f"python3 -c {shlex.quote(done_script)} {shlex.quote(room_dir + '/done')}"
+        res = await env.exec(done_cmd)
+        raw = (res.stdout or "").strip()
+        if res.return_code == 0 and raw:
+            try:
+                markers: dict[str, Any] = json.loads(raw)
+            except json.JSONDecodeError:
+                return
+            for peer_name, summary in markers.items():
+                if peer_name not in self._done_peers:
+                    self._done_peers[peer_name] = str(summary)
+                    self._last_activity_mono = time.monotonic()
+
+    async def start_relay(self) -> None:
+        """Start background sync loop that stops once `should_stop()` triggers or `stop_relay()` runs."""
+        self._stop_event.clear()
+
+        async def _loop() -> None:
+            while not self._stop_event.is_set():
+                with contextlib.suppress(Exception):
+                    await self.sync_once()
+                stop, reason = self.should_stop()
+                if stop:
+                    self._stop_reason = reason or "stopped"
+                    self._stop_event.set()
+                    return
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(),
+                        timeout=self.board.poll_interval_sec,
+                    )
+                except TimeoutError:
+                    continue
+
+        self._relay_task = asyncio.create_task(_loop())
+
+    async def wait_until_stopped(self, timeout_sec: float | None = None) -> str:
+        """Wait for the stop condition (or timeout) and return the stop reason."""
+        if timeout_sec is None:
+            await self._stop_event.wait()
+            return self._stop_reason
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout_sec)
+        except TimeoutError:
+            self._stop_reason = "timeout"
+            self._stop_event.set()
+        return self._stop_reason
+
+    async def stop_relay(self, reason: str | None = None) -> None:
+        if reason is not None and self._stop_reason == "running":
+            self._stop_reason = reason
+        self._stop_event.set()
+        if self._relay_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._relay_task
+            self._relay_task = None
+        # One final drain so late messages before teardown are captured.
+        with contextlib.suppress(Exception):
+            await self.sync_once()
+
+    def export_transcript(self, output_path: Path) -> CollabTranscript:
+        """Write canonical room transcript JSON and JSONL to disk."""
+        rounds = (
+            (len(self._messages) + len(self.participants) - 1) // len(self.participants)
+            if self.participants
+            else 0
+        )
+        transcript = CollabTranscript(
+            room_id=self.room_id,
+            transport=self.board.transport,
+            participants=[p.name for p in self.participants],
+            stop_reason=self._stop_reason if self._stop_reason != "running" else "completed",
+            rounds=rounds,
+            done_participants=dict(self._done_peers),
+            messages=list(self._messages),
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(transcript.model_dump_json(indent=2), encoding="utf-8")
+        jsonl_path = output_path.with_suffix(".jsonl")
+        jsonl_path.write_text(
+            "\n".join(m.model_dump_json() for m in self._messages)
+            + ("\n" if self._messages else ""),
+            encoding="utf-8",
+        )
+        return transcript

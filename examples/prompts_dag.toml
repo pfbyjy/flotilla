@@ -1,0 +1,100 @@
+# Prompts-only DAG in standard Harbor `task.toml` format.
+# Zero Dockerfile, zero docker-compose.yaml, zero dummy verifier!
+#
+# Validate:  flotilla validate examples/prompts_dag.toml
+# Compile:   flotilla compile examples/prompts_dag.toml --out /tmp/prompts-dag-task
+
+schema_version = "1.4"
+
+[metadata]
+name = "prompts-only-blind-reconcile"
+
+[environment]
+docker_image = "python:3.12-slim"
+
+[verifier]
+disable = true
+
+[execution]
+max_parallel_steps = 2
+max_parallel_setup = 2
+
+[execution.per_provider_concurrency]
+openai = 4
+anthropic = 4
+
+[roles.proposer]
+agent = "codex"
+model = "openai/gpt-6.2-sol"
+reasoning_effort = "high"
+
+[roles.critic]
+agent = "claude-code"
+model = "anthropic/claude-sonnet-5-5"
+
+[[steps]]
+name = "blind_proposer"
+mode = "agent"
+service = "worker-a"
+role = "proposer"
+prompt = """
+Independently design a minimal retry & circuit-breaker spec for an HTTP client.
+Write structured JSON to /outputs/proposer.json.
+"""
+
+[[steps.outputs]]
+path = "/outputs/proposer.json"
+name = "proposer.json"
+required = true
+
+[steps.retry]
+max_attempts = 3
+backoff_sec = 5.0
+
+[[steps]]
+name = "blind_critic"
+mode = "agent"
+service = "worker-b"
+role = "critic"
+prompt = """
+Independently design a minimal retry & circuit-breaker spec for an HTTP client,
+prioritizing failure modes and tail-latency safety.
+Write structured JSON to /outputs/critic.json.
+"""
+
+[[steps.outputs]]
+path = "/outputs/critic.json"
+name = "critic.json"
+required = true
+
+[steps.retry]
+max_attempts = 3
+backoff_sec = 5.0
+
+[[steps]]
+name = "reconcile"
+mode = "agent"
+service = "main"
+role = "proposer"
+depends_on = ["blind_proposer", "blind_critic"]
+prompt = """
+Compare /inputs/proposer.json and /inputs/critic.json (mounted read-only).
+Resolve disagreements and write the final spec to /outputs/final.json.
+"""
+
+[[steps.inputs]]
+from_step = "blind_proposer"
+path = "proposer.json"
+mount_as = "/inputs/proposer.json"
+read_only = true
+
+[[steps.inputs]]
+from_step = "blind_critic"
+path = "critic.json"
+mount_as = "/inputs/critic.json"
+read_only = true
+
+[[steps.outputs]]
+path = "/outputs/final.json"
+name = "final.json"
+required = true
