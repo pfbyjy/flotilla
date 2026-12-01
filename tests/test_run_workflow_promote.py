@@ -9,13 +9,13 @@ from harbor.models.task.task import Task
 from harbor.models.trial.config import AgentConfig as HarborAgentConfig
 
 from flotilla import (
+    AgentSpec,
     Flotilla,
     FlotillaCompiler,
     FlotillaTaskConfig,
     JobSpec,
     ModelUsageRecord,
     Peer,
-    RoleSpec,
     RunManifest,
     SandboxOutcome,
     VerifierSpec,
@@ -172,18 +172,18 @@ def test_all_builtin_pattern_templates_validate():
 async def test_regular_single_harbor_task_exec_and_verify(tmp_path: Path):
     task_dir = _make_standard_harbor_task(tmp_path / "my-harbor-task", with_verifier=True)
     backend = FakeSandboxBackend()
-    sol = RoleSpec(agent="codex", model="openai/gpt-6.2-sol")
+    sol = AgentSpec(harness="codex", model="openai/gpt-6.2-sol")
 
     # 1. Execution mode (default: verify=False)
     async with Flotilla.run("single-exec", run_dir=tmp_path / "run_exec", backend=backend) as r:
-        res_exec = await r.harbor_task(task_dir, role=sol)
+        res_exec = await r.harbor_task(task_dir, agent=sol)
     assert res_exec.ok
     assert res_exec.rewards is None
     assert backend.calls[-1]["disable_verifier"] is True
 
     # 2. Eval mode (verify=True)
     async with Flotilla.run("single-eval", run_dir=tmp_path / "run_eval", backend=backend) as r:
-        res_eval = await r.harbor_task(task_dir, role=sol, verify=True)
+        res_eval = await r.harbor_task(task_dir, agent=sol, verify=True)
     assert res_eval.ok
     assert res_eval.rewards == {"reward": 1.0}
     assert backend.calls[-1]["disable_verifier"] is False
@@ -192,12 +192,16 @@ async def test_regular_single_harbor_task_exec_and_verify(tmp_path: Path):
 async def test_github_actions_workflow_uses_harbor_task_and_promotes(tmp_path: Path):
     harbor_task = _make_standard_harbor_task(tmp_path / "existing-task", with_verifier=False)
     wf = Workflow.from_file(EXAMPLES_DIR / "workflow.yml")
-    # Also wire a regular single Harbor task into the same workflow!
+    # Mix a regular single Harbor task with an inline AgentSpec (harness + model) into the workflow!
     wf = wf.model_copy(
         update={
             "jobs": {
                 **wf.jobs,
-                "legacy_task": JobSpec(uses=harbor_task, role="sol", verify=False),
+                "legacy_task": JobSpec(
+                    uses=harbor_task,
+                    agent=AgentSpec(harness="codex", model="openai/gpt-6.2-sol"),
+                    verify=False,
+                ),
             }
         }
     )
@@ -252,24 +256,27 @@ async def test_github_actions_workflow_uses_harbor_task_and_promotes(tmp_path: P
 
 async def test_python_sdk_map_reduce_pods_pipeline_and_loop(tmp_path: Path):
     backend = FakeSandboxBackend()
-    roles = {
-        "sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol"),
-        "sonnet": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
+    agents = {
+        "sol": AgentSpec(harness="codex", model="openai/gpt-6.2-sol"),
+        "sonnet": AgentSpec(harness="claude-code", model="anthropic/claude-sonnet-5-5"),
     }
 
     async with Flotilla.run(
-        "py-sdk", run_dir=tmp_path / "py_run", backend=backend, roles=roles
+        "py-sdk", run_dir=tmp_path / "py_run", backend=backend, agents=agents
     ) as r:
         # Warm pod map-reduce: 5 shards batched 2-per-pod -> 3 warm 2-container pods
         mapped, reduced = await map_reduce(
             r,
             name="audit",
             items=[{"id": f"s{i}"} for i in range(5)],
-            peers=[Peer(name="sol", role="sol", leader=True), Peer(name="sonnet", role="sonnet")],
+            peers=[
+                Peer(name="lead", agent="sol", leader=True),
+                Peer(name="critic", agent="sonnet"),
+            ],
             shards_per_pod=2,
             blind_wave=True,
             map_prompt="Audit ${{ matrix.id }}.",
-            reduce_role="sol",
+            reduce_agent="sol",
         )
         assert len(mapped.results) == 3
         assert reduced.ok
@@ -278,15 +285,15 @@ async def test_python_sdk_map_reduce_pods_pipeline_and_loop(tmp_path: Path):
         pipe_res = await pipeline(
             r,
             [
-                {"name": "p1", "prompt": "Step 1", "role": "sonnet"},
-                {"name": "p2", "prompt": "Step 2", "role": "sol"},
+                {"name": "p1", "prompt": "Step 1", "agent": "sonnet"},
+                {"name": "p2", "prompt": "Step 2", "agent": "sol"},
             ],
         )
         assert len(pipe_res) == 2
 
         # Bounded loop stopping early at iteration 2
         history = await loop(
-            lambda i, _: r.agent(f"iter_{i}", prompt=f"Iteration {i}", role="sonnet"),
+            lambda i, _: r.agent(f"iter_{i}", prompt=f"Iteration {i}", agent="sonnet"),
             max_iterations=5,
             until=lambda res: res.json("feedback.json")["approved"],
         )

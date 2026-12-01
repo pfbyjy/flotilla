@@ -12,12 +12,12 @@ from harbor.models.trial.config import AgentConfig as HarborAgentConfig
 from harbor.models.trial.result import StepResult
 
 from flotilla.models import (
+    AgentSpec,
     BoardConfig,
     CollabParticipant,
     ExecutionConfig,
     FlotillaStepConfig,
     FlotillaTaskConfig,
-    RoleSpec,
     StepFile,
     StepInput,
     StepJoinConfig,
@@ -110,15 +110,15 @@ async def test_selective_setup_hetero_roles_and_readonly_inputs(tmp_path: Path):
 
     cfg = FlotillaTaskConfig(
         execution=ExecutionConfig(max_parallel_setup=1, max_parallel_steps=2),
-        roles={
-            "sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol", env={"ROLE_TAG": "sol"}),
-            "sonnet": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
+        agents={
+            "sol": AgentSpec(harness="codex", model="openai/gpt-6.2-sol", env={"AGENT_TAG": "sol"}),
+            "sonnet": AgentSpec(harness="claude-code", model="anthropic/claude-sonnet-5-5"),
         },
         steps=[
             FlotillaStepConfig(
                 name="blind_a",
                 service="worker-a",
-                role="sol",
+                agent_name="sol",
                 prompt="Run blind A",
                 files=[StepFile(content="CHECKLIST_A", mount_as="/workspace/rubric.md")],
                 outputs=[
@@ -132,14 +132,14 @@ async def test_selective_setup_hetero_roles_and_readonly_inputs(tmp_path: Path):
             FlotillaStepConfig(
                 name="blind_b",
                 service="worker-b",
-                role="sonnet",
+                agent_name="sonnet",
                 prompt="Run blind B",
                 outputs=[StepOutput(path="/outputs/b.json", name="b.json")],
             ),
             FlotillaStepConfig(
                 name="reconcile",
                 service="main",
-                role="sol",
+                agent_name="sol",
                 depends_on=["blind_a", "blind_b"],
                 prompt="Reconcile",
                 inputs=[

@@ -1,9 +1,4 @@
-"""General workflow helpers (async Python helpers + starter GitHub-Actions-style TOML templates).
-
-- Python helpers: `fanout`, `map_reduce`, `pipeline`, `loop` operating directly on `Run`.
-- TOML templates: `sample_workflow_for_pattern(...)` returning clean `Workflow` specs for
-  `fanout`, `map-reduce`, `pipeline`, `swarm`, and `harbor-task`.
-"""
+"""General workflow helpers (async Python helpers + starter GitHub-Actions-style YAML templates)."""
 
 from __future__ import annotations
 
@@ -12,8 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from flotilla.models.agents import AgentRef, AgentSpec
 from flotilla.models.dag import BoardConfig, CollabParticipant, StepOutput, StepRetryConfig
-from flotilla.models.roles import RoleSpec
 from flotilla.models.run import EnvironmentSpec
 from flotilla.models.workflow import JobSpec, JobSwarmConfig, Workflow
 from flotilla.run import MapResult, NodeResult, Run
@@ -25,7 +20,7 @@ async def fanout(
     name: str = "fanout",
     items: list[dict[str, Any] | str],
     prompt: str | Callable[[Any], str] | None = None,
-    role: RoleSpec | str | None = None,
+    agent: AgentRef | None = None,
     env: EnvironmentSpec | None = None,
     inputs: dict[str, Path | str | NodeResult] | None = None,
     outputs: list[str | StepOutput] | None = None,
@@ -38,7 +33,7 @@ async def fanout(
         name,
         items,
         prompt=prompt,
-        role=role,
+        agent=agent,
         env=env,
         inputs=inputs,
         outputs=outputs,
@@ -54,12 +49,12 @@ async def map_reduce(
     name: str = "map-reduce",
     items: list[dict[str, Any] | str],
     map_prompt: str | Callable[[Any], str] | None = None,
-    map_role: RoleSpec | str | None = None,
+    map_agent: AgentRef | None = None,
     peers: list[CollabParticipant] | None = None,
     shards_per_pod: int = 1,
     blind_wave: bool = True,
     reduce_prompt: str | None = None,
-    reduce_role: RoleSpec | str | None = None,
+    reduce_agent: AgentRef | None = None,
     reduce_fn: Callable[[MapResult], Awaitable[Any] | Any] | None = None,
     map_outputs: list[str | StepOutput] | None = None,
     reduce_outputs: list[str | StepOutput] | None = None,
@@ -80,9 +75,9 @@ async def map_reduce(
             f"{name}__map",
             dict_items,
             peers=peers,
-            prompt=map_prompt
-            if isinstance(map_prompt, str)
-            else "Process item `${{ matrix.id }}`.",
+            prompt=(
+                map_prompt if isinstance(map_prompt, str) else "Process item `${{ matrix.id }}`."
+            ),
             shards_per_pod=shards_per_pod,
             blind_wave=blind_wave,
             board=board,
@@ -97,7 +92,7 @@ async def map_reduce(
             f"{name}__map",
             items,
             prompt=map_prompt,
-            role=map_role,
+            agent=map_agent,
             env=env,
             inputs=inputs,
             outputs=map_outputs,
@@ -122,7 +117,7 @@ async def map_reduce(
         f"{name}__reduce",
         prompt=reduce_prompt
         or "Read all mapped outputs under `/inputs/map`, reconcile them, and write `/outputs/result.json`.",
-        role=reduce_role or map_role,
+        agent=reduce_agent or map_agent,
         env=env,
         inputs={"/inputs/map": mapped.outputs_dir},
         outputs=reduce_outputs or ["/outputs/result.json"],
@@ -147,7 +142,7 @@ async def pipeline(
         res = await run.agent(
             spec.get("name", f"step-{idx}"),
             prompt=spec["prompt"],
-            role=spec.get("role"),
+            agent=spec.get("agent"),
             env=spec.get("env", env),
             inputs=step_inputs,
             outputs=spec.get("outputs"),
@@ -203,24 +198,24 @@ PATTERN_CATALOG: dict[str, PatternInfo] = {
     ),
     "harbor-task": PatternInfo(
         name="harbor-task",
-        summary="Run a regular single Harbor task directory via `uses = './path/to/task'`.",
+        summary="Run a regular single Harbor task directory via `uses: ./path/to/task`.",
     ),
 }
 
 
 def sample_workflow_for_pattern(pattern_name: str) -> Workflow:
     """Return a clean starter GitHub-Actions-style `Workflow` for `flotilla patterns <name>`."""
-    roles = {
-        "sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol", reasoning_effort="high"),
-        "sonnet": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
+    agents = {
+        "sol": AgentSpec(harness="codex", model="openai/gpt-6.2-sol", reasoning_effort="high"),
+        "sonnet": AgentSpec(harness="claude-code", model="anthropic/claude-sonnet-5-5"),
     }
     if pattern_name == "fanout":
         return Workflow(
             name="fanout-example",
-            roles=roles,
+            agents=agents,
             jobs={
                 "analyze": JobSpec(
-                    role="sol",
+                    agent="sol",
                     matrix={"target": ["auth", "billing", "queue"]},
                     max_parallel=3,
                     min_succeeded=2,
@@ -232,10 +227,10 @@ def sample_workflow_for_pattern(pattern_name: str) -> Workflow:
     if pattern_name == "map-reduce":
         return Workflow(
             name="map-reduce-example",
-            roles=roles,
+            agents=agents,
             jobs={
                 "map": JobSpec(
-                    role="sonnet",
+                    agent="sonnet",
                     matrix={"shard": ["part-1", "part-2", "part-3"]},
                     max_parallel=3,
                     prompt="Process ${{ matrix.shard }} and write /outputs/out.json.",
@@ -243,7 +238,7 @@ def sample_workflow_for_pattern(pattern_name: str) -> Workflow:
                 ),
                 "reduce": JobSpec(
                     needs=["map"],
-                    role="sol",
+                    agent="sol",
                     inputs={"/inputs/map": "map:*"},
                     prompt="Reconcile all files under /inputs/map and write /outputs/final.json.",
                     outputs=["/outputs/final.json"],
@@ -253,16 +248,16 @@ def sample_workflow_for_pattern(pattern_name: str) -> Workflow:
     if pattern_name == "pipeline":
         return Workflow(
             name="pipeline-example",
-            roles=roles,
+            agents=agents,
             jobs={
                 "extract": JobSpec(
-                    role="sonnet",
+                    agent="sonnet",
                     prompt="Inspect the workspace and write /outputs/context.md.",
                     outputs=["/outputs/context.md"],
                 ),
                 "solve": JobSpec(
                     needs=["extract"],
-                    role="sol",
+                    agent="sol",
                     inputs={"/inputs/context.md": "extract:context.md"},
                     prompt="Read /inputs/context.md and write /outputs/result.json.",
                     outputs=["/outputs/result.json"],
@@ -272,19 +267,19 @@ def sample_workflow_for_pattern(pattern_name: str) -> Workflow:
     if pattern_name == "swarm":
         return Workflow(
             name="swarm-example",
-            roles=roles,
+            agents=agents,
             jobs={
                 "room": JobSpec(
                     swarm=JobSwarmConfig(
                         prompt="Collaborate freely over `collab` and write /outputs/result.json.",
                         board=BoardConfig(transport="host_relay", stop_when="leader_done"),
                         peers=[
-                            CollabParticipant(name="lead", role="sol", leader=True),
+                            CollabParticipant(name="lead", agent="sol", leader=True),
                             CollabParticipant(
-                                name="peer-a", role="sonnet", on_error="degrade_to_leader"
+                                name="peer-a", agent="sonnet", on_error="degrade_to_leader"
                             ),
                             CollabParticipant(
-                                name="peer-b", role="sonnet", on_error="degrade_to_leader"
+                                name="peer-b", agent="sonnet", on_error="degrade_to_leader"
                             ),
                         ],
                     ),
@@ -295,11 +290,11 @@ def sample_workflow_for_pattern(pattern_name: str) -> Workflow:
     if pattern_name == "harbor-task":
         return Workflow(
             name="single-harbor-task",
-            roles=roles,
+            agents=agents,
             jobs={
                 "run_task": JobSpec(
                     uses=Path("./tasks/my-harbor-task"),
-                    role="sol",
+                    agent="sol",
                     verify=False,
                 )
             },

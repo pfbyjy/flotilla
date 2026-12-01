@@ -8,6 +8,7 @@ import pytest
 from harbor.models.task.config import TaskConfig as HarborTaskConfig
 
 from flotilla.models import (
+    AgentSpec,
     CollabParticipant,
     DagCycleError,
     DagIsolationError,
@@ -16,7 +17,6 @@ from flotilla.models import (
     FlotillaTaskConfig,
     JobSpec,
     PoolConfig,
-    RoleSpec,
     StepInput,
     StepJoinConfig,
     StepOutput,
@@ -35,11 +35,11 @@ def test_prompts_dag_toml_compatible_with_stock_harbor():
     fcfg = FlotillaTaskConfig.model_validate_toml(raw)
     assert fcfg.has_dag_features() is True
     plan = fcfg.plan()
-    assert plan.waves == [["blind_proposer", "blind_critic"], ["reconcile"]]
-    assert plan.service_roles == {
-        "worker-a": {"proposer"},
-        "worker-b": {"critic"},
-        "main": {"proposer"},
+    assert plan.waves == [["blind_sol", "blind_sonnet"], ["reconcile"]]
+    assert plan.service_agents == {
+        "worker-a": {"sol"},
+        "worker-b": {"sonnet"},
+        "main": {"sol"},
     }
     dumped = fcfg.model_dump_toml()
     assert FlotillaTaskConfig.model_validate_toml(dumped).plan().waves == plan.waves
@@ -77,13 +77,13 @@ def test_blind_sibling_isolation_violation_rejected():
 
 def test_resume_from_cross_service_rejected_unless_load_trajectory():
     cfg = FlotillaTaskConfig(
-        roles={"sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol")},
+        agents={"sol": AgentSpec(harness="codex", model="openai/gpt-6.2-sol")},
         steps=[
-            FlotillaStepConfig(name="step1", service="worker-a", role="sol"),
+            FlotillaStepConfig(name="step1", service="worker-a", agent_name="sol"),
             FlotillaStepConfig(
                 name="step2",
                 service="worker-b",
-                role="sol",
+                agent_name="sol",
                 depends_on=["step1"],
                 resume_from="step1",
             ),
@@ -93,9 +93,9 @@ def test_resume_from_cross_service_rejected_unless_load_trajectory():
         cfg.plan()
 
     cfg_ok = FlotillaTaskConfig(
-        roles={
-            "sol": RoleSpec(
-                agent="codex",
+        agents={
+            "sol": AgentSpec(
+                harness="codex",
                 model="openai/gpt-6.2-sol",
                 load_trajectory="atif",
             )

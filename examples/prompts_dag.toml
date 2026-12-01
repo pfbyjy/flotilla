@@ -23,28 +23,28 @@ max_parallel_setup = 2
 openai = 4
 anthropic = 4
 
-[roles.proposer]
-agent = "codex"
+[agents.sol]
+harness = "codex"
 model = "openai/gpt-6.2-sol"
 reasoning_effort = "high"
 
-[roles.critic]
-agent = "claude-code"
+[agents.sonnet]
+harness = "claude-code"
 model = "anthropic/claude-sonnet-5-5"
 
 [[steps]]
-name = "blind_proposer"
+name = "blind_sol"
 mode = "agent"
 service = "worker-a"
-role = "proposer"
+agent_name = "sol"
 prompt = """
 Independently design a minimal retry & circuit-breaker spec for an HTTP client.
-Write structured JSON to /outputs/proposer.json.
+Write structured JSON to /outputs/sol.json.
 """
 
 [[steps.outputs]]
-path = "/outputs/proposer.json"
-name = "proposer.json"
+path = "/outputs/sol.json"
+name = "sol.json"
 required = true
 
 [steps.retry]
@@ -52,19 +52,19 @@ max_attempts = 3
 backoff_sec = 5.0
 
 [[steps]]
-name = "blind_critic"
+name = "blind_sonnet"
 mode = "agent"
 service = "worker-b"
-role = "critic"
+agent_name = "sonnet"
 prompt = """
 Independently design a minimal retry & circuit-breaker spec for an HTTP client,
 prioritizing failure modes and tail-latency safety.
-Write structured JSON to /outputs/critic.json.
+Write structured JSON to /outputs/sonnet.json.
 """
 
 [[steps.outputs]]
-path = "/outputs/critic.json"
-name = "critic.json"
+path = "/outputs/sonnet.json"
+name = "sonnet.json"
 required = true
 
 [steps.retry]
@@ -75,23 +75,23 @@ backoff_sec = 5.0
 name = "reconcile"
 mode = "agent"
 service = "main"
-role = "proposer"
-depends_on = ["blind_proposer", "blind_critic"]
+agent_name = "sol"
+depends_on = ["blind_sol", "blind_sonnet"]
 prompt = """
-Compare /inputs/proposer.json and /inputs/critic.json (mounted read-only).
+Compare /inputs/sol.json and /inputs/sonnet.json (mounted read-only).
 Resolve disagreements and write the final spec to /outputs/final.json.
 """
 
 [[steps.inputs]]
-from_step = "blind_proposer"
-path = "proposer.json"
-mount_as = "/inputs/proposer.json"
+from_step = "blind_sol"
+path = "sol.json"
+mount_as = "/inputs/sol.json"
 read_only = true
 
 [[steps.inputs]]
-from_step = "blind_critic"
-path = "critic.json"
-mount_as = "/inputs/critic.json"
+from_step = "blind_sonnet"
+path = "sonnet.json"
+mount_as = "/inputs/sonnet.json"
 read_only = true
 
 [[steps.outputs]]

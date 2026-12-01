@@ -129,7 +129,7 @@ def validate(
                 )
         console.print(table)
         console.print(
-            f"Roles: {', '.join(f'{k} ({v.agent}/{v.model})' for k, v in loaded.roles.items()) or 'default'}"
+            f"Agents: {', '.join(f'{k} ({v.harness}/{v.model})' for k, v in loaded.agents.items()) or 'default'}"
         )
         return
 
@@ -141,7 +141,7 @@ def validate(
         table.add_column("Step", style="bold")
         table.add_column("Mode")
         table.add_column("Service / Pool")
-        table.add_column("Role")
+        table.add_column("Agent")
         table.add_column("Depends On")
         for w_idx, wave in enumerate(plan.waves):
             for step_name in wave:
@@ -155,12 +155,17 @@ def validate(
                         else (st.service or "main")
                     )
                 )
+                agent_label = (
+                    st.agent_name
+                    or (st.agent_spec.harness if st.agent_spec else None)
+                    or ("multi" if st.participants else "default")
+                )
                 table.add_row(
                     str(w_idx),
                     st.name,
                     st.mode,
                     svc,
-                    st.role or ("multi" if st.participants else "default"),
+                    agent_label,
                     ", ".join(st.depends_on) or "-",
                 )
         console.print(table)
@@ -267,16 +272,19 @@ def inspect_run(
     table.add_column("Node", style="bold")
     table.add_column("Kind", style="cyan")
     table.add_column("Status")
-    table.add_column("Model")
+    table.add_column("Agent")
+    table.add_column("Harness / Model")
     table.add_column("Cost")
     table.add_column("Rewards")
     table.add_column("Outputs")
     for n in manifest.nodes:
+        hm = "/".join(x for x in (n.harness, n.model) if x) or "-"
         table.add_row(
             n.name,
             n.kind,
             n.status,
-            n.model_name or n.agent_name or "-",
+            n.agent_name or "-",
+            hm,
             f"${n.cost_usd:.4f}",
             json.dumps(n.rewards) if n.rewards else "-",
             ", ".join(sorted(set(n.outputs.keys()))) or "-",

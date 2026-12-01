@@ -1,4 +1,4 @@
-"""Typed agent role definitions and Harbor AgentConfig conversion."""
+"""Typed agent configurations separating identity (`name`), runtime (`harness`), and LLM (`model`)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 from harbor.models.trial.config import AgentConfig as HarborAgentConfig
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-_AGENT_PROVIDER_HINTS: dict[str, str] = {
+_HARNESS_PROVIDER_HINTS: dict[str, str] = {
     "codex": "openai",
     "claude-code": "anthropic",
     "glm-claude-code": "zai",
@@ -22,7 +22,7 @@ _AGENT_PROVIDER_HINTS: dict[str, str] = {
 }
 
 
-def infer_provider(model_name: str | None, agent_name: str | None = None) -> str:
+def infer_provider(model_name: str | None, harness: str | None = None) -> str:
     """Infer a coarse provider bucket for concurrency throttling and telemetry."""
     if model_name:
         normalized = model_name.strip().lower()
@@ -39,19 +39,19 @@ def infer_provider(model_name: str | None, agent_name: str | None = None) -> str
             return "anthropic"
         if normalized.startswith("gemini"):
             return "google"
-    if agent_name:
-        key = agent_name.strip().lower()
-        if key in _AGENT_PROVIDER_HINTS:
-            return _AGENT_PROVIDER_HINTS[key]
+    if harness:
+        key = harness.strip().lower()
+        if key in _HARNESS_PROVIDER_HINTS:
+            return _HARNESS_PROVIDER_HINTS[key]
     return "default"
 
 
 class AgentOverride(BaseModel):
-    """Per-step or per-participant override layered on top of a RoleSpec."""
+    """Partial per-step or per-peer override layered on top of an AgentSpec."""
 
     model_config = ConfigDict(extra="forbid")
 
-    agent: str | None = None
+    harness: str | None = None
     import_path: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
@@ -66,22 +66,28 @@ class AgentOverride(BaseModel):
     kwargs: dict[str, Any] = Field(default_factory=dict)
 
 
-class RoleSpec(BaseModel):
-    """Named heterogeneous agent profile (`[roles.<name>]` in task.toml or WorkflowSpec)."""
+class AgentSpec(BaseModel):
+    """Named agent configuration (`agents.<name>` in workflow.yml or `[agents.<name>]` in task.toml).
+
+    Separates three distinct concepts:
+    - `name`: logical identity/key you give this agent (e.g. `sol`, `sonnet`, `lead`)
+    - `harness`: the Harbor agent CLI/runtime (e.g. `codex`, `claude-code`, `gemini-cli`)
+    - `model`: the underlying LLM (e.g. `openai/gpt-6.2-sol`, `anthropic/claude-sonnet-5-5`)
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    agent: str | None = Field(
+    harness: str | None = Field(
         default=None,
-        description="Harbor agent name (e.g. 'codex', 'claude-code', 'gemini-cli', 'nop').",
+        description="Harbor agent harness/CLI (e.g. 'codex', 'claude-code', 'gemini-cli', 'nop').",
     )
     import_path: str | None = Field(
         default=None,
-        description="Custom agent import path ('module.path:ClassName').",
+        description="Custom agent class import path ('module.path:ClassName').",
     )
     model: str | None = Field(
         default=None,
-        description="Model identifier passed to Harbor AgentConfig.model_name.",
+        description="LLM identifier passed to Harbor AgentConfig.model_name.",
     )
     reasoning_effort: str | None = Field(
         default=None,
@@ -101,22 +107,21 @@ class RoleSpec(BaseModel):
     kwargs: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def _validate_agent_or_import_path(self) -> RoleSpec:
-        if not self.agent and not self.import_path:
-            raise ValueError("RoleSpec requires either 'agent' or 'import_path'.")
+    def _validate_harness_or_import_path(self) -> AgentSpec:
+        if not self.harness and not self.import_path:
+            raise ValueError("AgentSpec requires either 'harness' or 'import_path'.")
         return self
 
     @property
     def provider(self) -> str:
-        return infer_provider(self.model, self.agent)
+        return infer_provider(self.model, self.harness)
 
     @property
-    def agent_key(self) -> str:
-        """Stable identifier for deduplicating agent CLI installs per container."""
-        return self.import_path or self.agent or "default"
+    def harness_key(self) -> str:
+        """Stable identifier for deduplicating harness CLI installs per container."""
+        return self.import_path or self.harness or "default"
 
-    def with_override(self, override: AgentOverride | None) -> RoleSpec:
-        """Return a new RoleSpec with an AgentOverride applied."""
+    def with_override(self, override: AgentOverride | None) -> AgentSpec:
         if override is None:
             return self
         merged_env = {**self.env, **override.env}
@@ -124,8 +129,8 @@ class RoleSpec(BaseModel):
         merged_hosts = list(
             dict.fromkeys([*self.extra_allowed_hosts, *override.extra_allowed_hosts])
         )
-        return RoleSpec(
-            agent=override.agent if override.agent is not None else self.agent,
+        return AgentSpec(
+            harness=override.harness if override.harness is not None else self.harness,
             import_path=(
                 override.import_path if override.import_path is not None else self.import_path
             ),
@@ -173,7 +178,7 @@ class RoleSpec(BaseModel):
         override: AgentOverride | None = None,
         fallback: HarborAgentConfig | None = None,
     ) -> HarborAgentConfig:
-        """Materialize a Harbor Trial AgentConfig from this RoleSpec."""
+        """Materialize a Harbor Trial AgentConfig (`name` <- `harness`, `model_name` <- `model`)."""
         effective = self.with_override(override)
         merged_kwargs = dict(effective.kwargs)
         if effective.reasoning_effort is not None:
@@ -192,7 +197,7 @@ class RoleSpec(BaseModel):
             skills = list(fallback.skills)
 
         return HarborAgentConfig(
-            name=effective.agent or (fallback.name if fallback else None),
+            name=effective.harness or (fallback.name if fallback else None),
             import_path=effective.import_path or (fallback.import_path if fallback else None),
             model_name=effective.model or (fallback.model_name if fallback else None),
             base_url=effective.base_url or (fallback.base_url if fallback else None),
@@ -226,12 +231,11 @@ class RoleSpec(BaseModel):
         )
 
     @classmethod
-    def from_harbor_agent_config(cls, config: HarborAgentConfig) -> RoleSpec:
-        """Create a RoleSpec from a Harbor Trial AgentConfig."""
+    def from_harbor_agent_config(cls, config: HarborAgentConfig) -> AgentSpec:
         kwargs = dict(config.kwargs)
         reasoning_effort = kwargs.pop("reasoning_effort", None)
         return cls(
-            agent=config.name,
+            harness=config.name,
             import_path=config.import_path,
             model=config.model_name,
             reasoning_effort=str(reasoning_effort) if reasoning_effort is not None else None,
@@ -248,3 +252,6 @@ class RoleSpec(BaseModel):
             env=dict(config.env),
             kwargs=kwargs,
         )
+
+
+AgentRef = str | AgentSpec

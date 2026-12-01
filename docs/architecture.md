@@ -24,11 +24,11 @@ Instead of two competing DAG frameworks, Flotilla has **one async `Run` engine**
    - `r.harbor_task(...)`, `r.agent(...)`, `r.map(...)`, `r.pod_map(...)`, `r.swarm(...)`, `r.dag(...)`, plus thin helpers `fanout`, `map_reduce`, `pipeline`, `loop`.
    - Full Python `if/else`, dynamic fan-out, and loops with zero shell-escaping glue.
 3. **Self-contained Harbor `task.toml` DAGs (`FlotillaTaskConfig`)**:
-   - Stock Harbor-compatible `task.toml` with `[roles.*]`, `[pools.*]`, `[execution]`, and `[[steps]]` (`agent`, `collab`, `swarm`, `command`, `loop`) executed by `FlotillaDagRunner` / `install_flotilla_runtime()`.
+   - Stock Harbor-compatible `task.toml` with `[agents.*]` (`harness` + `model`), `[pools.*]`, `[execution]`, and `[[steps]]` (`agent`, `collab`, `swarm`, `command`, `loop`) executed by `FlotillaDagRunner` / `install_flotilla_runtime()`.
 
 ## Runtime Guarantees
 
 - **Zero Dockerfile rebuilds during live prod runs:** Inter-job `inputs` are snapshotted to `run_dir/inputs/<node>/` and uploaded read-only into running containers via `ServiceEnvironment.upload_file` + `chmod -R a-w`. Inputs are only baked into `environment/_flotilla_assets/` + `Dockerfile` when freezing an immutable eval via `flotilla promote`.
 - **Zero-leak isolation:** Static validators (`validate_workflow`, `validate_step_dag`) reject non-ancestor `inputs` (`DagIsolationError`). `CollabBridge` defaults to `transport = "host_relay"` (zero shared Docker volumes) and auto-injects `/usr/local/bin/collab`.
-- **Heterogeneous roles & cost attribution:** `[roles.<name>]` scopes credentials via `scoped_exec_env`, selectively installs only the agent CLIs each service needs (`max_parallel_setup`), and aggregates per-model tokens/USD with resumed-prefix deduplication.
+- **Heterogeneous agents & cost attribution:** `agents.<name>` cleanly separates identity (`name`), runtime CLI (`harness`), and LLM (`model`), scopes credentials via `scoped_exec_env`, selectively installs only the harnesses each container needs (`max_parallel_setup`), and aggregates per-model tokens/USD with resumed-prefix deduplication.
 - **Blast-radius & rate-limit resilience:** Per-step retries (`StepRetryConfig`), quorum joins (`StepJoinConfig` + quorum-aware `_is_step_useful`), `degrade_to_leader`, `max_parallel_steps`, and `per_provider_concurrency`.

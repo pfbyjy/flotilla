@@ -1,5 +1,6 @@
-"""Public Pydantic models for Flotilla roles, Harbor task.toml DAGs, workflows, and run manifests."""
+"""Public Pydantic models for Flotilla agents, Harbor task.toml DAGs, workflows, and run manifests."""
 
+from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec, infer_provider
 from flotilla.models.dag import (
     BoardConfig,
     CollabParticipant,
@@ -18,7 +19,6 @@ from flotilla.models.dag import (
     StepRetryConfig,
     validate_step_dag,
 )
-from flotilla.models.roles import AgentOverride, RoleSpec, infer_provider
 from flotilla.models.run import (
     AssetMount,
     EnvironmentSpec,
@@ -41,6 +41,8 @@ from flotilla.models.workflow import (
 
 __all__ = [
     "AgentOverride",
+    "AgentRef",
+    "AgentSpec",
     "AssetMount",
     "BoardConfig",
     "CollabParticipant",
@@ -57,7 +59,6 @@ __all__ = [
     "ModelUsageRecord",
     "NodeRecord",
     "PoolConfig",
-    "RoleSpec",
     "RunManifest",
     "ServiceSpec",
     "StepDagPlan",

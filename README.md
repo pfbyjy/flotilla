@@ -5,9 +5,10 @@
 Flotilla turns Harbor into a general multi-agent **execution environment**:
 
 1. **Skip the verifier by default** — run regular Harbor tasks, multi-job workflows, and pure peer swarms directly in Harbor sandboxes (Docker, Modal, Daytona, Podman, ...) with zero dummy `tests/test.sh`.
-2. **GitHub-Actions-style YAML workflows OR normal async Python** — write `jobs:` with `needs`, `matrix`, `uses`, `steps`, and `swarm` in strictly Pydantic-validated YAML (or TOML), or write normal Python (`async with Flotilla.run(...) as r:`) with real `if/else` and loops. Both run on the same engine.
-3. **Regular single Harbor tasks work natively** — `flotilla run ./tasks/my-task [--verify]`, `uses = "./tasks/my-task"` in a workflow, or `await r.harbor_task("./tasks/my-task")` in Python.
-4. **Runtime artifact staging + trivial prod-to-eval** — in live runs, inter-job inputs are uploaded read-only via `upload_file` (no Docker image rebuilds). Every run saves `run-manifest.json`, and `flotilla promote` freezes any node + its snapshotted inputs + a verifier into a reproducible Harbor eval task.
+2. **GitHub-Actions-style YAML workflows OR normal async Python** — write `jobs:` with `needs`, `matrix`, `uses`, `steps`, and `swarm` in strictly Pydantic-validated YAML (or TOML), or write normal Python (`async with Flotilla.run(...) as r:`) with real `if/else` and loops.
+3. **Clear agent separation (`name` ≠ `harness` ≠ `model`)** — define reusable `agents:` with a `harness` (`codex`, `claude-code`, `gemini-cli`, ...) and `model` (`openai/gpt-6.2-sol`, `anthropic/claude-sonnet-5-5`, ...), or pass an inline `{ harness, model }` directly on any job or peer.
+4. **Regular single Harbor tasks work natively** — `flotilla run ./tasks/my-task [--verify]`, `uses: ./tasks/my-task` in a workflow, or `await r.harbor_task("./tasks/my-task")` in Python.
+5. **Runtime artifact staging + trivial prod-to-eval** — in live runs, inter-job inputs are uploaded read-only via `upload_file` (no Docker image rebuilds). Every run saves `run-manifest.json`, and `flotilla promote` freezes any node + its snapshotted inputs + a verifier into a reproducible Harbor eval task.
 
 ---
 
@@ -41,26 +42,26 @@ flotilla run ./tasks/my-harbor-task --verify
 name: repo-audit
 on: [manual, pr]
 
-roles:
+agents:
   sol:
-    agent: codex
+    harness: codex
     model: openai/gpt-6.2-sol
     reasoning_effort: high
   sonnet:
-    agent: claude-code
+    harness: claude-code
     model: anthropic/claude-sonnet-5-5
 
 jobs:
   # Job 1: single container
   scout:
-    role: sonnet
+    agent: sonnet
     prompt: Map the repository structure and key entrypoints. Write /outputs/map.md.
     outputs: [/outputs/map.md]
 
   # Job 2: matrix fan-out across isolated sandboxes (with quorum & retries)
   analyze:
     needs: [scout]
-    role: sol
+    agent: sol
     matrix:
       section: [auth, billing, queue]
     max_parallel: 3
@@ -80,20 +81,22 @@ jobs:
       prompt: Debate /inputs/analyze over `collab` and agree on /outputs/final.json.
       peers:
         - name: lead
-          role: sol
+          agent: sol
           leader: true
         - name: critic
-          role: sonnet
+          agent: sonnet
           on_error: degrade_to_leader
 ```
 
-You can also mix regular Harbor tasks right into a workflow:
+Mix regular Harbor tasks or inline agent configs right into any workflow:
 
 ```yaml
 jobs:
   existing_task:
     uses: ./tasks/fix-auth-bug
-    role: sol
+    agent:
+      harness: codex
+      model: openai/gpt-6.2-sol
     verify: true
 ```
 
@@ -105,22 +108,22 @@ flotilla run examples/workflow.yml
 ### 3. Or write normal async Python ([examples/python_run.py](examples/python_run.py))
 
 ```python
-from flotilla import Flotilla, Peer, RoleSpec, map_reduce
+from flotilla import AgentSpec, Flotilla, Peer, map_reduce
 
-sol = RoleSpec(agent="codex", model="openai/gpt-6.2-sol", reasoning_effort="high")
-sonnet = RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5")
+sol = AgentSpec(harness="codex", model="openai/gpt-6.2-sol", reasoning_effort="high")
+sonnet = AgentSpec(harness="claude-code", model="anthropic/claude-sonnet-5-5")
 
-async with Flotilla.run("audit", roles={"sol": sol, "sonnet": sonnet}) as r:
+async with Flotilla.run("audit", agents={"sol": sol, "sonnet": sonnet}) as r:
     # Regular Harbor task
-    base = await r.harbor_task("./tasks/my-task", role="sol")
+    base = await r.harbor_task("./tasks/my-task", agent="sol")
 
     # Isolated map-reduce (pass `peers=[...]` + `shards_per_pod=3` for warm multi-container pods)
     mapped, final = await map_reduce(
         r,
         items=[{"id": "auth"}, {"id": "billing"}, {"id": "queue"}],
-        map_role="sonnet",
+        map_agent="sonnet",
         map_prompt="Audit ${{ matrix.id }} and write /outputs/out.json.",
-        reduce_role="sol",
+        reduce_agent="sol",
         inputs={"/inputs/base": base.outputs_dir},
     )
 
@@ -128,7 +131,7 @@ async with Flotilla.run("audit", roles={"sol": sol, "sonnet": sonnet}) as r:
     if final.json("result.json").get("disputed"):
         await r.swarm(
             "tiebreak",
-            peers=[Peer("lead", role="sol", leader=True), Peer("critic", role="sonnet")],
+            peers=[Peer("lead", agent="sol", leader=True), Peer("critic", agent="sonnet")],
             prompt="Resolve the disputed findings and write /outputs/final.json.",
             inputs={"/inputs/result.json": final.output("result.json")},
             outputs=["/outputs/final.json"],
@@ -136,8 +139,6 @@ async with Flotilla.run("audit", roles={"sol": sol, "sonnet": sonnet}) as r:
 ```
 
 ### 4. Prompts-only Harbor `task.toml` DAG ([examples/prompts_dag.toml](examples/prompts_dag.toml))
-
-Need a single self-contained Harbor task directory with parallel steps, strict ancestor isolation, and heterogeneous models? Write a single `task.toml` (zero Dockerfile, zero `test.sh`):
 
 ```bash
 flotilla validate examples/prompts_dag.toml
@@ -163,7 +164,7 @@ The promoted directory freezes all runtime inputs into `environment/_flotilla_as
 
 ## Patterns & Configuration
 
-List built-in patterns or print a starter TOML template:
+List built-in patterns or print a starter YAML template:
 
 ```bash
 flotilla patterns
@@ -178,6 +179,7 @@ Global settings use `pydantic-settings` (`FLOTILLA_*` env vars with `__` nesting
 # flotilla.toml
 default_image = "python:3.12-slim"
 default_environment = "docker"
+default_harness = "codex"
 disable_verifier_by_default = true
 
 [execution]

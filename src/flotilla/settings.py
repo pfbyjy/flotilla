@@ -74,13 +74,13 @@ class FlotillaSettings(BaseSettings):
         default="docker",
         description="Default Harbor environment backend (e.g. docker, modal, daytona, podman).",
     )
-    default_agent: str = Field(
+    default_harness: str = Field(
         default="codex",
-        description="Fallback Harbor agent name when neither a role nor CLI flag specifies one.",
+        description="Fallback Harbor agent harness (e.g. codex, claude-code, gemini-cli).",
     )
     default_model: str | None = Field(
         default=None,
-        description="Optional default model identifier (e.g. openai/gpt-5.2, anthropic/claude-sonnet-4-6).",
+        description="Optional default model identifier (e.g. openai/gpt-6.2-sol, anthropic/claude-sonnet-5-5).",
     )
     disable_verifier_by_default: bool = Field(
         default=True,

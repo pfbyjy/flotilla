@@ -31,6 +31,7 @@ from harbor.models.trial.config import AgentConfig as HarborAgentConfig
 from harbor.models.trial.result import ExceptionInfo, StepResult, TimingInfo
 
 from flotilla.bridges.collab import CollabBridge
+from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec, infer_provider
 from flotilla.models.dag import (
     CollabParticipant,
     FlotillaStepConfig,
@@ -40,7 +41,6 @@ from flotilla.models.dag import (
     StepOutput,
     StepRetryConfig,
 )
-from flotilla.models.roles import AgentOverride, RoleSpec, infer_provider
 from flotilla.models.run import ModelUsageRecord
 from flotilla.runtime.service_env import ServiceEnvironment
 from flotilla.runtime.usage import aggregate_step_usage
@@ -144,7 +144,7 @@ class FlotillaDagRunner:
         self.run_dir = Path(run_dir)
         self.settings = settings or FlotillaSettings()
         self.default_agent_config = default_agent_config or HarborAgentConfig(
-            name=self.settings.default_agent,
+            name=self.settings.default_harness,
             model_name=self.settings.default_model,
         )
         self._agent_builder = agent_builder
@@ -193,26 +193,31 @@ class FlotillaDagRunner:
     def resolve_agent_config(
         self,
         *,
-        role_name: str | None,
+        agent_ref: AgentRef | None,
         override: AgentOverride | None = None,
         resume: bool = False,
-    ) -> tuple[HarborAgentConfig, RoleSpec | None]:
+    ) -> tuple[HarborAgentConfig, AgentSpec | None]:
         """Resolve effective Harbor `AgentConfig` for a step or participant."""
-        role = self.config.roles.get(role_name) if role_name else None
-        if role is not None:
-            cfg = role.to_harbor_agent_config(
+        spec: AgentSpec | None = None
+        if isinstance(agent_ref, AgentSpec):
+            spec = agent_ref
+        elif isinstance(agent_ref, str):
+            spec = self.config.agents.get(agent_ref)
+
+        if spec is not None:
+            cfg = spec.to_harbor_agent_config(
                 override=override,
                 fallback=self.default_agent_config,
             )
         else:
-            base_role = RoleSpec.from_harbor_agent_config(self.default_agent_config)
-            cfg = base_role.to_harbor_agent_config(
+            base_spec = AgentSpec.from_harbor_agent_config(self.default_agent_config)
+            cfg = base_spec.to_harbor_agent_config(
                 override=override,
                 fallback=self.default_agent_config,
             )
         if resume:
             cfg = cfg.model_copy(update={"resume_trajectory": True})
-        return cfg, role
+        return cfg, spec
 
     def _resolve_prompt(
         self,
@@ -261,10 +266,20 @@ class FlotillaDagRunner:
 
         pairs: list[tuple[str, str, HarborAgentConfig]] = []
         seen_keys: set[tuple[str, str]] = set()
-        for service, role_keys in self.plan.service_roles.items():
-            for role_key in sorted(role_keys):
-                role_name = None if role_key == "__default__" else role_key
-                agent_cfg, _ = self.resolve_agent_config(role_name=role_name)
+        for service, agent_keys in self.plan.service_agents.items():
+            for key in sorted(agent_keys):
+                if key == "__default__":
+                    ref: AgentRef | None = None
+                elif key.startswith("__inline__:"):
+                    harness = key.removeprefix("__inline__:")
+                    ref = (
+                        AgentSpec(import_path=harness)
+                        if ":" in harness
+                        else AgentSpec(harness=harness)
+                    )
+                else:
+                    ref = key
+                agent_cfg, _ = self.resolve_agent_config(agent_ref=ref)
                 agent_id = agent_cfg.import_path or agent_cfg.name or "default"
                 pair_key = (service, agent_id)
                 if pair_key not in seen_keys:
@@ -436,20 +451,20 @@ class FlotillaDagRunner:
         step_name: str,
         instruction: str,
         svc_env: ServiceEnvironment,
-        role_name: str | None,
+        agent_ref: AgentRef | None,
         override: AgentOverride | None,
         resume_from: str | None,
         extra_env: dict[str, str] | None = None,
         timeout_sec: float | None = None,
     ) -> tuple[AgentContext, str]:
-        agent_cfg, role = self.resolve_agent_config(
-            role_name=role_name,
+        agent_cfg, spec = self.resolve_agent_config(
+            agent_ref=agent_ref,
             override=override,
             resume=resume_from is not None,
         )
         provider = (
-            role.provider
-            if role is not None
+            spec.provider
+            if spec is not None
             else infer_provider(agent_cfg.model_name, agent_cfg.name)
         )
         logs_dir = self._logs_root / step_name
@@ -479,7 +494,7 @@ class FlotillaDagRunner:
                 step_name=step.name,
                 instruction=instruction,
                 svc_env=svc_env,
-                role_name=step.role,
+                agent_ref=step.effective_agent_ref,
                 override=step.agent_override,
                 resume_from=step.resume_from,
                 timeout_sec=step.retry.attempt_timeout_sec or step.timeout_sec,
@@ -568,7 +583,7 @@ class FlotillaDagRunner:
                         step_name=f"{step.name}__{p.name}",
                         instruction=full_prompt,
                         svc_env=svc_env,
-                        role_name=p.role or step.role,
+                        agent_ref=p.agent if p.agent is not None else step.effective_agent_ref,
                         override=p.agent_override or step.agent_override,
                         resume_from=p.resume_from,
                         extra_env=bridge.env_for_participant(p.name),
@@ -666,7 +681,7 @@ class FlotillaDagRunner:
                         step_name=iter_step_name,
                         instruction=f"[Iteration {iteration}/{step.max_iterations}]\n\n{prompt}",
                         svc_env=svc_env,
-                        role_name=sub_clone.role or step.role,
+                        agent_ref=sub_clone.effective_agent_ref or step.effective_agent_ref,
                         override=sub_clone.agent_override or step.agent_override,
                         resume_from=sub_clone.resume_from,
                         timeout_sec=sub_clone.timeout_sec or step.timeout_sec,

@@ -39,6 +39,7 @@ from harbor.models.trial.config import (
 )
 from harbor.trial.trial import Trial
 
+from flotilla.models.agents import AgentRef, AgentSpec
 from flotilla.models.dag import (
     BoardConfig,
     CollabParticipant,
@@ -51,7 +52,6 @@ from flotilla.models.dag import (
     StepRetryConfig,
     TaskEnvironmentSection,
 )
-from flotilla.models.roles import RoleSpec
 from flotilla.models.run import (
     EnvironmentSpec,
     ModelUsageRecord,
@@ -108,7 +108,6 @@ class NodeResult:
         return Path(self.record.transcript_path) if self.record.transcript_path else None
 
     def output(self, name: str) -> Path:
-        """Resolve a collected output file by logical name or filename."""
         if name in self.record.outputs:
             return Path(self.record.outputs[name])
         candidate = self.outputs_dir / name
@@ -281,10 +280,7 @@ def _normalize_outputs(outputs: list[str | StepOutput] | None) -> list[StepOutpu
 
 
 class Run:
-    """Active Flotilla execution session recording every node into `run-manifest.json`.
-
-    Use via `async with Flotilla.run("name") as r:`.
-    """
+    """Active Flotilla execution session recording every node into `run-manifest.json`."""
 
     def __init__(
         self,
@@ -294,7 +290,7 @@ class Run:
         settings: FlotillaSettings | None = None,
         backend: SandboxBackend | None = None,
         default_env: EnvironmentSpec | None = None,
-        roles: dict[str, RoleSpec] | None = None,
+        agents: dict[str, AgentSpec] | None = None,
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
     ) -> None:
@@ -306,7 +302,7 @@ class Run:
             docker_image=self.settings.default_image,
             provider=self.settings.default_environment,
         )
-        self.roles: dict[str, RoleSpec] = dict(roles or {})
+        self.agents: dict[str, AgentSpec] = dict(agents or {})
         self.execution = execution or ExecutionConfig(
             max_parallel_steps=self.settings.execution.max_parallel_steps,
             max_parallel_setup=self.settings.execution.max_parallel_setup,
@@ -365,19 +361,19 @@ class Run:
         self.manifest = manifest
         return manifest
 
-    def _resolve_role(
-        self, role: RoleSpec | str | None
-    ) -> tuple[HarborAgentConfig, str | None, RoleSpec | None]:
-        if isinstance(role, RoleSpec):
-            return role.to_harbor_agent_config(), None, role
-        if isinstance(role, str):
-            if role not in self.roles:
-                raise KeyError(f"Unknown role '{role}'. Registered roles: {sorted(self.roles)}")
-            spec = self.roles[role]
-            return spec.to_harbor_agent_config(), role, spec
+    def _resolve_agent(
+        self, agent: AgentRef | None
+    ) -> tuple[HarborAgentConfig, str | None, AgentSpec | None]:
+        if isinstance(agent, AgentSpec):
+            return agent.to_harbor_agent_config(), None, agent
+        if isinstance(agent, str):
+            if agent not in self.agents:
+                raise KeyError(f"Unknown agent '{agent}'. Registered agents: {sorted(self.agents)}")
+            spec = self.agents[agent]
+            return spec.to_harbor_agent_config(), agent, spec
         return (
             HarborAgentConfig(
-                name=self.settings.default_agent,
+                name=self.settings.default_harness,
                 model_name=self.settings.default_model,
             ),
             None,
@@ -389,11 +385,6 @@ class Run:
         node_slug: str,
         inputs: dict[str, Path | str | NodeResult] | None,
     ) -> tuple[dict[str, str], list[StepFile]]:
-        """Snapshot runtime inputs under `run_dir/inputs/<node>/` and convert to `StepFile`s.
-
-        Files are uploaded directly into the container at runtime (zero Dockerfile rebuilds!),
-        while the snapshot guarantees `flotilla promote` can freeze them later.
-        """
         if not inputs:
             return {}, []
         snap_root = self.run_dir / "inputs" / node_slug
@@ -407,7 +398,6 @@ class Run:
             elif isinstance(value, Path):
                 src = value
             else:
-                # Could be a filesystem path or raw inline string content
                 as_path = Path(value)
                 if as_path.exists():
                     src = as_path
@@ -461,7 +451,7 @@ class Run:
         task_dir: Path | str,
         *,
         name: str | None = None,
-        role: RoleSpec | str | None = None,
+        agent: AgentRef | None = None,
         environment_provider: str | None = None,
         verify: bool | None = None,
         load_trajectory: Path | str | None = None,
@@ -472,7 +462,7 @@ class Run:
             tdir = tdir.parent
         node_name = name or tdir.name
         node_slug = _slug(node_name)
-        agent_cfg, role_name, _ = self._resolve_role(role)
+        agent_cfg, agent_name, _ = self._resolve_agent(agent)
         disable_verifier = self.default_disable_verifier if verify is None else (not verify)
         provider = environment_provider or self.default_env.provider
 
@@ -496,13 +486,13 @@ class Run:
             started_at=started_at,
             finished_at=finished_at,
             source_task_dir=str(tdir),
-            task_toml=task_toml_path.read_text(encoding="utf-8")
-            if task_toml_path.is_file()
-            else None,
+            task_toml=(
+                task_toml_path.read_text(encoding="utf-8") if task_toml_path.is_file() else None
+            ),
             environment=EnvironmentSpec(provider=provider),
-            role_name=role_name,
-            agent_name=agent_cfg.name,
-            model_name=agent_cfg.model_name,
+            agent_name=agent_name,
+            harness=agent_cfg.name,
+            model=agent_cfg.model_name,
             outputs=recorded_outputs,
             trajectory_paths=[str(p) for p in outcome.trajectory_paths],
             transcript_path=str(outcome.transcript_path) if outcome.transcript_path else None,
@@ -520,7 +510,7 @@ class Run:
         task_config: FlotillaTaskConfig | Path | str,
         *,
         name: str | None = None,
-        role: RoleSpec | str | None = None,
+        agent: AgentRef | None = None,
         env: EnvironmentSpec | None = None,
         verify: bool | None = None,
     ) -> NodeResult:
@@ -528,7 +518,7 @@ class Run:
         if isinstance(task_config, (Path, str)):
             path = Path(task_config).resolve()
             if path.is_dir():
-                return await self.harbor_task(path, name=name, role=role, verify=verify)
+                return await self.harbor_task(path, name=name, agent=agent, verify=verify)
             cfg = FlotillaTaskConfig.from_toml_file(path)
             node_name = name or str(cfg.metadata.get("name", path.stem))
         else:
@@ -537,7 +527,7 @@ class Run:
 
         node_slug = _slug(node_name)
         eff_env = env or self.default_env
-        agent_cfg, role_name, _ = self._resolve_role(role)
+        agent_cfg, agent_name, _ = self._resolve_agent(agent)
         disable_verifier = self.default_disable_verifier if verify is None else (not verify)
 
         started_at = datetime.now(UTC)
@@ -565,9 +555,9 @@ class Run:
             finished_at=finished_at,
             task_toml=cfg.model_dump_toml(),
             environment=eff_env,
-            role_name=role_name,
-            agent_name=agent_cfg.name,
-            model_name=agent_cfg.model_name,
+            agent_name=agent_name,
+            harness=agent_cfg.name,
+            model=agent_cfg.model_name,
             outputs=recorded_outputs,
             trajectory_paths=[str(p) for p in outcome.trajectory_paths],
             transcript_path=str(outcome.transcript_path) if outcome.transcript_path else None,
@@ -586,7 +576,7 @@ class Run:
         *,
         prompt: str | None = None,
         steps: list[JobStep] | None = None,
-        role: RoleSpec | str | None = None,
+        agent: AgentRef | None = None,
         env: EnvironmentSpec | None = None,
         inputs: dict[str, Path | str | NodeResult] | None = None,
         outputs: list[str | StepOutput] | None = None,
@@ -595,26 +585,23 @@ class Run:
         load_trajectory: Path | str | None = None,
         timeout_sec: float | None = None,
     ) -> NodeResult:
-        """Run one agent (or sequential shell/agent steps) in an isolated Harbor sandbox.
-
-        Inputs are uploaded directly into the container at runtime (zero Dockerfile rebuilds).
-        """
+        """Run one agent (or sequential shell/agent steps) in an isolated Harbor sandbox."""
         if prompt is None and not steps:
             raise ValueError(f"agent('{name}') requires either 'prompt' or 'steps'.")
 
         node_slug = _slug(name)
         eff_env = env or self.default_env
-        agent_cfg, role_name, role_spec = self._resolve_role(role)
+        agent_cfg, agent_name, agent_spec = self._resolve_agent(agent)
         staged_map, step_files = self._snapshot_inputs(node_slug, inputs)
         out_specs = _normalize_outputs(outputs)
         step_retry = retry or StepRetryConfig(max_attempts=1)
         disable_verifier = self.default_disable_verifier if verify is None else (not verify)
 
-        roles_dict: dict[str, RoleSpec] = dict(self.roles)
-        effective_role_key: str | None = role_name
-        if role_spec is not None and effective_role_key is None:
-            effective_role_key = "_role"
-            roles_dict[effective_role_key] = role_spec
+        agents_dict: dict[str, AgentSpec] = dict(self.agents)
+        effective_agent_key: str | None = agent_name
+        if agent_spec is not None and effective_agent_key is None:
+            effective_agent_key = "_agent"
+            agents_dict[effective_agent_key] = agent_spec
 
         dag_steps: list[FlotillaStepConfig] = []
         if steps:
@@ -640,12 +627,21 @@ class Run:
                         )
                     )
                 else:
+                    step_agent_name: str | None = effective_agent_key
+                    step_agent_spec: AgentSpec | None = None
+                    if isinstance(js.agent, str):
+                        step_agent_name = js.agent
+                    elif isinstance(js.agent, AgentSpec):
+                        step_agent_name = None
+                        step_agent_spec = js.agent
+
                     dag_steps.append(
                         FlotillaStepConfig(
                             name=sname,
                             mode="agent",
                             service="main",
-                            role=js.role or effective_role_key,
+                            agent_name=step_agent_name,
+                            agent_spec=step_agent_spec,
                             depends_on=[prev_step_name] if prev_step_name else [],
                             resume_from=last_agent_step if js.resume else None,
                             prompt=js.prompt,
@@ -663,7 +659,7 @@ class Run:
                     name=node_slug,
                     mode="agent",
                     service="main",
-                    role=effective_role_key,
+                    agent_name=effective_agent_key,
                     prompt=prompt,
                     files=step_files,
                     outputs=out_specs,
@@ -683,7 +679,7 @@ class Run:
                 env=dict(eff_env.env),
             ),
             execution=self.execution,
-            roles=roles_dict,
+            agents=agents_dict,
             steps=dag_steps,
         )
 
@@ -714,9 +710,9 @@ class Run:
             prompt=prompt,
             task_toml=cfg.model_dump_toml(),
             environment=eff_env,
-            role_name=role_name,
-            agent_name=agent_cfg.name,
-            model_name=agent_cfg.model_name,
+            agent_name=agent_name,
+            harness=agent_cfg.name,
+            model=agent_cfg.model_name,
             staged_inputs=staged_map,
             outputs=recorded_outputs,
             trajectory_paths=[str(p) for p in outcome.trajectory_paths],
@@ -768,7 +764,8 @@ class Run:
                         name=b_name,
                         mode="agent",
                         service=svc,
-                        role=p.role,
+                        agent_name=p.agent if isinstance(p.agent, str) else None,
+                        agent_spec=p.agent if isinstance(p.agent, AgentSpec) else None,
                         agent_override=p.agent_override,
                         prompt=(
                             f"{prompt or ''}\n\n{p.prompt or ''}\n"
@@ -852,13 +849,12 @@ class Run:
                 env=dict(eff_env.env),
             ),
             execution=self.execution,
-            roles=dict(self.roles),
+            agents=dict(self.agents),
             steps=steps,
         )
 
-        # Fallback agent config for Trial initialization
-        default_role = peers[0].role if peers else None
-        agent_cfg, role_name, _ = self._resolve_role(default_role)
+        default_agent_ref = peers[0].agent if peers else None
+        agent_cfg, agent_name, _ = self._resolve_agent(default_agent_ref)
 
         started_at = datetime.now(UTC)
         with tempfile.TemporaryDirectory(prefix=f"flotilla_{node_slug}_") as tmp:
@@ -886,9 +882,9 @@ class Run:
             prompt=prompt,
             task_toml=cfg.model_dump_toml(),
             environment=eff_env,
-            role_name=role_name,
-            agent_name=agent_cfg.name,
-            model_name=agent_cfg.model_name,
+            agent_name=agent_name,
+            harness=agent_cfg.name,
+            model=agent_cfg.model_name,
             staged_inputs=staged_map,
             outputs=recorded_outputs,
             trajectory_paths=[str(p) for p in outcome.trajectory_paths],
@@ -907,7 +903,7 @@ class Run:
         items: list[dict[str, Any] | str],
         *,
         prompt: str | Callable[[Any], str] | None = None,
-        role: RoleSpec | str | None = None,
+        agent: AgentRef | None = None,
         env: EnvironmentSpec | None = None,
         inputs: dict[str, Path | str | NodeResult] | None = None,
         outputs: list[str | StepOutput] | None = None,
@@ -926,7 +922,7 @@ class Run:
             if isinstance(item, str):
                 item_id = f"{idx:03d}"
                 item_prompt = prompt(item) if callable(prompt) else (prompt or item)
-                item_role = role
+                item_agent: AgentRef | None = agent
                 item_inputs = dict(inputs or {})
             else:
                 item_id = str(item.get("id", f"{idx:03d}"))
@@ -936,7 +932,7 @@ class Run:
                     item_prompt = render_matrix_template(prompt, item)
                 else:
                     item_prompt = str(item.get("prompt", f"Process item {item_id}"))
-                item_role = item.get("role", role)
+                item_agent = item.get("agent", agent)
                 item_inputs = {**(inputs or {}), **item.get("inputs", {})}
 
             node_name = f"{name}__{item_id}"
@@ -944,14 +940,13 @@ class Run:
                 res = await self.agent(
                     node_name,
                     prompt=item_prompt,
-                    role=item_role,
+                    agent=item_agent,
                     env=env,
                     inputs=item_inputs,
                     outputs=outputs,
                     retry=retry,
                     timeout_sec=timeout_sec,
                 )
-            # Mirror succeeded item outputs into shared map output directory under `<item_id>/`
             if res.ok:
                 dst = map_out_dir / _slug(item_id)
                 shutil.copytree(res.outputs_dir, dst, dirs_exist_ok=True)
@@ -1017,7 +1012,8 @@ class Run:
                                 name=b_name,
                                 mode="agent",
                                 service=svc,
-                                role=p.role,
+                                agent_name=p.agent if isinstance(p.agent, str) else None,
+                                agent_spec=p.agent if isinstance(p.agent, AgentSpec) else None,
                                 depends_on=[prev] if prev else [],
                                 resume_from=prev,
                                 prompt=f"{rendered_prompt}\n\nWork independently and write `{out_path}`.",
@@ -1098,12 +1094,12 @@ class Run:
                     env=dict(eff_env.env),
                 ),
                 execution=self.execution,
-                roles=dict(self.roles),
+                agents=dict(self.agents),
                 steps=steps,
             )
 
-            default_role = peers[0].role if peers else None
-            agent_cfg, role_name, _ = self._resolve_role(default_role)
+            default_agent_ref = peers[0].agent if peers else None
+            agent_cfg, agent_name, _ = self._resolve_agent(default_agent_ref)
 
             async with sem:
                 started_at = datetime.now(UTC)
@@ -1135,9 +1131,9 @@ class Run:
                 prompt=prompt,
                 task_toml=cfg.model_dump_toml(),
                 environment=eff_env,
-                role_name=role_name,
-                agent_name=agent_cfg.name,
-                model_name=agent_cfg.model_name,
+                agent_name=agent_name,
+                harness=agent_cfg.name,
+                model=agent_cfg.model_name,
                 staged_inputs=staged_map,
                 outputs=recorded_outputs,
                 trajectory_paths=[str(p) for p in outcome.trajectory_paths],
@@ -1163,7 +1159,7 @@ class Run:
     ) -> dict[str, NodeResult | MapResult]:
         """Execute a GitHub-Actions-style `Workflow` through this `Run` session."""
         plan = wf.validate_workflow()
-        self.roles.update(wf.roles)
+        self.agents.update(wf.agents)
         (self.run_dir / "workflow.yml").write_text(wf.model_dump_yaml(), encoding="utf-8")
 
         job_results: dict[str, NodeResult | MapResult] = {}
@@ -1204,7 +1200,6 @@ class Run:
             job_inputs = _resolve_job_inputs(job)
             job_outputs = job.normalized_outputs()
 
-            # 1. Existing Harbor task (`uses = "./path/to/task"`)
             if job.uses is not None:
                 tpath = job.uses
                 if not tpath.is_absolute() and base_dir is not None:
@@ -1212,12 +1207,11 @@ class Run:
                 return await self.harbor_task(
                     tpath,
                     name=jid,
-                    role=job.role,
+                    agent=job.agent,
                     environment_provider=eff_env.provider,
                     verify=job.verify,
                 )
 
-            # 2. Deterministic host shell command (`run = "..."`)
             if job.run is not None:
                 out_dir = self.run_dir / "outputs" / _slug(jid)
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -1260,7 +1254,6 @@ class Run:
 
             combos = expand_matrix(job.matrix)
 
-            # 3. Swarm job (single room or matrix of warm pods!)
             if job.swarm is not None:
                 if job.matrix:
                     items = [{**c, "id": "-".join(str(v) for v in c.values())} for c in combos]
@@ -1293,7 +1286,6 @@ class Run:
                     timeout_sec=job.timeout_sec,
                 )
 
-            # 4. Matrix fan-out over isolated agent sandboxes
             if job.matrix:
                 prompt_tmpl = job.prompt
                 if prompt_tmpl is None and job.prompt_file is not None:
@@ -1305,7 +1297,7 @@ class Run:
                     {
                         **c,
                         "id": "-".join(str(v) for v in c.values()),
-                        "role": c.get("role", job.role),
+                        "agent": c.get("agent", job.agent),
                     }
                     for c in combos
                 ]
@@ -1313,7 +1305,7 @@ class Run:
                     jid,
                     items,
                     prompt=prompt_tmpl,
-                    role=job.role,
+                    agent=job.agent,
                     env=eff_env,
                     inputs=job_inputs,
                     outputs=job_outputs,
@@ -1323,7 +1315,6 @@ class Run:
                     timeout_sec=job.timeout_sec,
                 )
 
-            # 5. Single sandbox job (single prompt or sequential `steps`)
             prompt_text = job.prompt
             if prompt_text is None and job.prompt_file is not None:
                 pf = job.prompt_file
@@ -1334,7 +1325,7 @@ class Run:
                 jid,
                 prompt=prompt_text,
                 steps=job.steps or None,
-                role=job.role,
+                agent=job.agent,
                 env=eff_env,
                 inputs=job_inputs,
                 outputs=job_outputs,
@@ -1385,7 +1376,7 @@ class Flotilla:
         settings: FlotillaSettings | None = None,
         backend: SandboxBackend | None = None,
         env: EnvironmentSpec | None = None,
-        roles: dict[str, RoleSpec] | None = None,
+        agents: dict[str, AgentSpec] | None = None,
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
     ) -> Run:
@@ -1395,7 +1386,7 @@ class Flotilla:
             settings=settings,
             backend=backend,
             default_env=env,
-            roles=roles,
+            agents=agents,
             execution=execution,
             verify=verify,
         )

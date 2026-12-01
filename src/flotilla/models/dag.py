@@ -11,7 +11,7 @@ from typing import Any, Literal
 import tomli_w
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from flotilla.models.roles import AgentOverride, RoleSpec
+from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec
 
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 
@@ -58,10 +58,7 @@ class StepInput(BaseModel):
 
 
 class StepFile(BaseModel):
-    """Host file or inline text staged specifically into one step's container before execution.
-
-    Avoids baking check rubrics or step-only secrets into shared Docker images.
-    """
+    """Host file or inline text staged specifically into one step's container before execution."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -163,9 +160,9 @@ class CollabParticipant(BaseModel):
         description="Compose service name; defaults to participant name in compiled swarms or 'main'.",
     )
     pool: str | None = None
-    role: str | None = Field(
+    agent: AgentRef | None = Field(
         default=None,
-        description="Role key from [roles.<name>] enabling heterogeneous models per participant.",
+        description="Named agent key from `agents.<name>` or an inline `AgentSpec`.",
     )
     agent_override: AgentOverride | None = None
     resume_from: str | None = Field(
@@ -213,26 +210,14 @@ class BoardConfig(BaseModel):
         default=None,
         description="Unique room identifier (defaults to step name) preventing cross-pod leaks.",
     )
-    mount_path: str = Field(
-        default="/run/flotilla/board",
-        description="Room directory inside participant containers.",
-    )
-    cli_path: str = Field(
-        default="/usr/local/bin/collab",
-        description="Path where Flotilla injects the standalone collab CLI binary.",
-    )
+    mount_path: str = Field(default="/run/flotilla/board")
+    cli_path: str = Field(default="/usr/local/bin/collab")
     max_rounds: int = Field(default=12, ge=1)
     quiescence_sec: float = Field(default=30.0, gt=0.0)
     poll_interval_sec: float = Field(default=0.5, gt=0.0)
     stop_when: Literal["leader_done", "all_done", "quiescence", "max_rounds"] = "all_done"
-    inject_cli: bool = Field(
-        default=True,
-        description="Automatically inject the standalone collab CLI so Dockerfiles stay clean.",
-    )
-    allow_shared_service: bool = Field(
-        default=False,
-        description="Allow multiple participants to execute in the same container service.",
-    )
+    inject_cli: bool = Field(default=True)
+    allow_shared_service: bool = Field(default=False)
 
 
 class PoolConfig(BaseModel):
@@ -241,10 +226,7 @@ class PoolConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     services: list[str] = Field(min_length=1)
-    reset_paths: list[str] = Field(
-        default_factory=list,
-        description="Paths wiped before a leased pool service is reused by a non-resuming step.",
-    )
+    reset_paths: list[str] = Field(default_factory=list)
 
 
 class ExecutionConfig(BaseModel):
@@ -252,35 +234,14 @@ class ExecutionConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max_parallel_steps: int | None = Field(
-        default=None,
-        ge=1,
-        description="Max simultaneously executing DAG steps inside one trial.",
-    )
-    max_parallel_setup: int = Field(
-        default=4,
-        ge=1,
-        description="Max concurrent per-container agent CLI installations during _prepare().",
-    )
-    n_concurrent_trials: int = Field(
-        default=4,
-        ge=1,
-        description="Max concurrent sandboxes in outer-plane multi-sandbox jobs.",
-    )
-    per_provider_concurrency: dict[str, int] = Field(
-        default_factory=dict,
-        description="Per-provider caps, e.g. {'openai': 8, 'anthropic': 6, 'google': 6}.",
-    )
+    max_parallel_steps: int | None = Field(default=None, ge=1)
+    max_parallel_setup: int = Field(default=4, ge=1)
+    n_concurrent_trials: int = Field(default=4, ge=1)
+    per_provider_concurrency: dict[str, int] = Field(default_factory=dict)
     setup_stagger_ms: int = Field(default=0, ge=0)
     step_stagger_ms: int = Field(default=0, ge=0)
-    agent_tools_cache_dir: str | None = Field(
-        default=None,
-        description="Optional container mount path containing pre-baked agent CLI binaries.",
-    )
-    disable_verifier: bool = Field(
-        default=True,
-        description="Skip verification by default to run Harbor as an execution environment.",
-    )
+    agent_tools_cache_dir: str | None = None
+    disable_verifier: bool = True
 
     @field_validator("per_provider_concurrency")
     @classmethod
@@ -292,7 +253,12 @@ class ExecutionConfig(BaseModel):
 
 
 class FlotillaStepConfig(BaseModel):
-    """One node in a `task.toml` `[[steps]]` DAG (or pure peer swarm room)."""
+    """One node in a `task.toml` `[[steps]]` DAG (or pure peer swarm room).
+
+    Note: Harbor's stock `StepConfig.agent` expects a table (`timeout_sec`, `user`), so in
+    `task.toml` a step references a named `[agents.<name>]` via `agent_name = "..."` to stay
+    100% compatible with stock `harbor.models.task.config.TaskConfig`.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
@@ -301,19 +267,20 @@ class FlotillaStepConfig(BaseModel):
     description: str | None = None
     service: str | None = None
     pool: str | None = None
-    role: str | None = None
+    agent_name: str | None = Field(
+        default=None,
+        description="Key in `[agents.<name>]` selecting harness/model for this step.",
+    )
+    agent_spec: AgentSpec | None = Field(
+        default=None,
+        description="Optional inline `AgentSpec` (harness + model) for this step.",
+    )
     agent_override: AgentOverride | None = None
     depends_on: list[str] = Field(default_factory=list)
     resume_from: str | None = None
-    prompt: str | None = Field(
-        default=None,
-        description="Inline prompt text (enables prompts-only DAGs without separate files).",
-    )
+    prompt: str | None = None
     prompt_file: str | None = None
-    command: str | None = Field(
-        default=None,
-        description="Shell command executed when mode='command' (0 LLM tokens).",
-    )
+    command: str | None = None
     cwd: str | None = None
     timeout_sec: float | None = Field(default=None, gt=0)
     skip_verifier: bool = True
@@ -324,15 +291,9 @@ class FlotillaStepConfig(BaseModel):
     join: StepJoinConfig = Field(default_factory=StepJoinConfig)
     participants: list[CollabParticipant] = Field(default_factory=list)
     board: BoardConfig = Field(default_factory=BoardConfig)
-    loop_steps: list[FlotillaStepConfig] = Field(
-        default_factory=list,
-        description="Ordered sub-steps repeated when mode='loop' (keeps outer DAG acyclic).",
-    )
+    loop_steps: list[FlotillaStepConfig] = Field(default_factory=list)
     max_iterations: int = Field(default=3, ge=1)
-    stop_command: str | None = Field(
-        default=None,
-        description="Optional command checked after each loop iteration; exit 0 stops the loop.",
-    )
+    stop_command: str | None = None
     stop_exit_code: int = 0
 
     @field_validator("name")
@@ -346,6 +307,10 @@ class FlotillaStepConfig(BaseModel):
     def _validate_mode_fields(self) -> FlotillaStepConfig:
         if self.service is not None and self.pool is not None:
             raise ValueError(f"Step '{self.name}' cannot set both 'service' and 'pool'.")
+        if self.agent_name is not None and self.agent_spec is not None:
+            raise ValueError(
+                f"Step '{self.name}' cannot set both 'agent_name' and inline 'agent_spec'."
+            )
         if self.mode == "command" and not self.command:
             raise ValueError(f"Step '{self.name}' with mode='command' requires 'command'.")
         if self.mode in ("collab", "swarm") and len(self.participants) < 2:
@@ -358,13 +323,15 @@ class FlotillaStepConfig(BaseModel):
             )
         return self
 
+    @property
+    def effective_agent_ref(self) -> AgentRef | None:
+        return self.agent_spec if self.agent_spec is not None else self.agent_name
+
 
 FlotillaStepConfig.model_rebuild()
 
 
 class TaskEnvironmentSection(BaseModel):
-    """Subset of Harbor `[environment]` parsed alongside Flotilla extensions in `task.toml`."""
-
     model_config = ConfigDict(extra="allow")
 
     docker_image: str | None = None
@@ -379,8 +346,6 @@ class TaskEnvironmentSection(BaseModel):
 
 
 class TaskAgentSection(BaseModel):
-    """Subset of Harbor `[agent]` parsed alongside Flotilla extensions in `task.toml`."""
-
     model_config = ConfigDict(extra="allow")
 
     timeout_sec: float = 600.0
@@ -389,8 +354,6 @@ class TaskAgentSection(BaseModel):
 
 
 class TaskVerifierSection(BaseModel):
-    """Subset of Harbor `[verifier]` parsed alongside Flotilla extensions in `task.toml`."""
-
     model_config = ConfigDict(extra="allow")
 
     timeout_sec: float = 600.0
@@ -398,11 +361,7 @@ class TaskVerifierSection(BaseModel):
 
 
 class FlotillaTaskConfig(BaseModel):
-    """Harbor-compatible `task.toml` model extended with Flotilla DAG, roles, pools, and swarm specs.
-
-    Stock Harbor reads this exact `task.toml` cleanly because Harbor's `TaskConfig` ignores
-    unknown top-level and per-step keys, while Flotilla validates every extension strictly.
-    """
+    """Harbor-compatible `task.toml` model extended with `[agents.*]`, `[pools.*]`, and DAG steps."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -412,14 +371,13 @@ class FlotillaTaskConfig(BaseModel):
     agent: TaskAgentSection = Field(default_factory=TaskAgentSection)
     verifier: TaskVerifierSection = Field(default_factory=TaskVerifierSection)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
-    roles: dict[str, RoleSpec] = Field(default_factory=dict)
+    agents: dict[str, AgentSpec] = Field(default_factory=dict)
     pools: dict[str, PoolConfig] = Field(default_factory=dict)
     steps: list[FlotillaStepConfig] = Field(default_factory=list)
 
     @classmethod
     def model_validate_toml(cls, text: str) -> FlotillaTaskConfig:
-        data = tomllib.loads(text)
-        return cls.model_validate(data)
+        return cls.model_validate(tomllib.loads(text))
 
     @classmethod
     def from_toml_file(cls, path: Path | str) -> FlotillaTaskConfig:
@@ -430,8 +388,7 @@ class FlotillaTaskConfig(BaseModel):
         return tomli_w.dumps(strip_none(raw))
 
     def has_dag_features(self) -> bool:
-        """True when this task uses any Flotilla DAG, isolation, role, or swarm primitive."""
-        if self.roles or self.pools:
+        if self.agents or self.pools:
             return True
         if self.execution.max_parallel_steps is not None or self.execution.per_provider_concurrency:
             return True
@@ -441,7 +398,8 @@ class FlotillaTaskConfig(BaseModel):
                 or step.depends_on
                 or step.service is not None
                 or step.pool is not None
-                or step.role is not None
+                or step.agent_name is not None
+                or step.agent_spec is not None
                 or step.agent_override is not None
                 or step.resume_from is not None
                 or step.inputs
@@ -467,7 +425,7 @@ class StepDagPlan(BaseModel):
     steps_by_name: dict[str, FlotillaStepConfig]
     ancestors: dict[str, set[str]]
     descendants: dict[str, set[str]]
-    service_roles: dict[str, set[str]]
+    service_agents: dict[str, set[str]]
     all_services: set[str]
 
     def can_reach_quorum(
@@ -477,14 +435,12 @@ class StepDagPlan(BaseModel):
         succeeded: set[str],
         failed: set[str],
     ) -> bool:
-        """Return True if `step_name` can still satisfy its join policy given current failures."""
         step = self.steps_by_name[step_name]
         deps = step.depends_on
         if not deps:
             return True
         if step.join.mode == "all":
             return not any(d in failed for d in deps)
-        # Quorum mode: check if (remaining non-failed deps) >= min_succeeded
         min_req = step.join.min_succeeded or len(deps)
         possible = sum(1 for d in deps if d not in failed)
         return possible >= min_req
@@ -497,7 +453,6 @@ class StepDagPlan(BaseModel):
         failed: set[str],
         terminal: set[str],
     ) -> bool:
-        """Return True once all upstream dependencies are terminal and join condition holds."""
         step = self.steps_by_name[step_name]
         deps = step.depends_on
         if not deps:
@@ -510,48 +465,58 @@ class StepDagPlan(BaseModel):
         return sum(1 for d in deps if d in succeeded) >= min_req
 
 
-def _collect_service_roles(
+def _agent_install_token(ref: AgentRef | None) -> str:
+    if ref is None:
+        return "__default__"
+    if isinstance(ref, AgentSpec):
+        return f"__inline__:{ref.harness_key}"
+    return ref
+
+
+def _collect_service_agents(
     step: FlotillaStepConfig,
     pools: dict[str, PoolConfig],
-    service_roles: dict[str, set[str]],
+    service_agents: dict[str, set[str]],
     all_services: set[str],
 ) -> None:
-    def _record(service: str | None, pool: str | None, role: str | None) -> None:
-        role_key = role or "__default__"
+    def _record(service: str | None, pool: str | None, ref: AgentRef | None) -> None:
+        key = _agent_install_token(ref)
         if pool is not None:
             for svc in pools[pool].services:
                 all_services.add(svc)
-                service_roles.setdefault(svc, set()).add(role_key)
+                service_agents.setdefault(svc, set()).add(key)
         else:
             svc = service or "main"
             all_services.add(svc)
-            service_roles.setdefault(svc, set()).add(role_key)
+            service_agents.setdefault(svc, set()).add(key)
 
     if step.mode == "agent":
-        _record(step.service, step.pool, step.role)
+        _record(step.service, step.pool, step.effective_agent_ref)
     elif step.mode in ("collab", "swarm"):
         for participant in step.participants:
-            _record(participant.service, participant.pool, participant.role or step.role)
+            _record(
+                participant.service,
+                participant.pool,
+                participant.agent if participant.agent is not None else step.effective_agent_ref,
+            )
     elif step.mode == "command":
-        svc = step.service or "main"
         if step.pool is not None:
             all_services.update(pools[step.pool].services)
         else:
-            all_services.add(svc)
+            all_services.add(step.service or "main")
     elif step.mode == "loop":
         for sub in step.loop_steps:
-            _collect_service_roles(sub, pools, service_roles, all_services)
+            _collect_service_agents(sub, pools, service_agents, all_services)
 
 
 def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
-    """Validate DAG acyclicity, isolation, roles, pools, resumes, and join policies."""
+    """Validate DAG acyclicity, isolation, agent refs, pools, resumes, and join policies."""
     steps_by_name: dict[str, FlotillaStepConfig] = {}
     for step in config.steps:
         if step.name in steps_by_name:
             raise DagValidationError(f"Duplicate step name '{step.name}'.")
         steps_by_name[step.name] = step
 
-    # 1. Validate references (depends_on, roles, pools, participants, join)
     for step in config.steps:
         for dep in step.depends_on:
             if dep == step.name:
@@ -559,8 +524,10 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
             if dep not in steps_by_name:
                 raise DagValidationError(f"Step '{step.name}' depends_on unknown step '{dep}'.")
 
-        if step.role is not None and step.role not in config.roles:
-            raise DagValidationError(f"Step '{step.name}' references unknown role '{step.role}'.")
+        if step.agent_name is not None and step.agent_name not in config.agents:
+            raise DagValidationError(
+                f"Step '{step.name}' references unknown agent '{step.agent_name}'."
+            )
         if step.pool is not None and step.pool not in config.pools:
             raise DagValidationError(f"Step '{step.name}' references unknown pool '{step.pool}'.")
 
@@ -586,10 +553,10 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                         f"Step '{step.name}' has duplicate participant '{p.name}'."
                     )
                 seen_participants.add(p.name)
-                if p.role is not None and p.role not in config.roles:
+                if isinstance(p.agent, str) and p.agent not in config.agents:
                     raise DagValidationError(
                         f"Participant '{p.name}' in step '{step.name}' references "
-                        f"unknown role '{p.role}'."
+                        f"unknown agent '{p.agent}'."
                     )
                 if p.pool is not None:
                     if p.pool not in config.pools:
@@ -603,7 +570,7 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                         raise DagValidationError(
                             f"Step '{step.name}' assigns multiple participants to service "
                             f"'{p.service}'. Use distinct services or set "
-                            f"board.allow_shared_service=true."
+                            "board.allow_shared_service=true."
                         )
                     used_services.add(p.service)
 
@@ -617,10 +584,10 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
 
         if step.mode == "loop":
             for sub in step.loop_steps:
-                if sub.role is not None and sub.role not in config.roles:
+                if sub.agent_name is not None and sub.agent_name not in config.agents:
                     raise DagValidationError(
                         f"Loop sub-step '{sub.name}' in '{step.name}' references "
-                        f"unknown role '{sub.role}'."
+                        f"unknown agent '{sub.agent_name}'."
                     )
                 if sub.pool is not None and sub.pool not in config.pools:
                     raise DagValidationError(
@@ -628,7 +595,6 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                         f"unknown pool '{sub.pool}'."
                     )
 
-    # 2. Topological sort (Kahn's algorithm) + wave layering
     in_degree: dict[str, int] = {s.name: len(s.depends_on) for s in config.steps}
     children: dict[str, list[str]] = {s.name: [] for s in config.steps}
     for step in config.steps:
@@ -638,7 +604,6 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
     ready = deque([s.name for s in config.steps if in_degree[s.name] == 0])
     order: list[str] = []
     waves: list[list[str]] = []
-
     while ready:
         wave = list(ready)
         ready.clear()
@@ -654,12 +619,10 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
         stuck = sorted(name for name, deg in in_degree.items() if deg > 0)
         raise DagCycleError(f"Dependency cycle detected among steps: {', '.join(stuck)}.")
 
-    # 3. Transitive ancestors & descendants
     ancestors: dict[str, set[str]] = {name: set() for name in order}
     for name in order:
-        step = steps_by_name[name]
         anc: set[str] = set()
-        for dep in step.depends_on:
+        for dep in steps_by_name[name].depends_on:
             anc.add(dep)
             anc.update(ancestors[dep])
         ancestors[name] = anc
@@ -672,7 +635,6 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
             desc.update(descendants[child])
         descendants[name] = desc
 
-    # 4. Strict isolation checks (from_step MUST be a strict ancestor!) + resume_from checks
     for name in order:
         step = steps_by_name[name]
         for inp in step.inputs:
@@ -685,7 +647,7 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                 raise DagIsolationError(
                     f"Isolation violation in step '{name}': input from '{inp.from_step}' "
                     f"is not in transitive depends_on ancestors ({sorted(ancestors[name])}). "
-                    f"Blind siblings cannot read each other's outputs."
+                    "Blind siblings cannot read each other's outputs."
                 )
             producer = steps_by_name[inp.from_step]
             if producer.outputs:
@@ -704,7 +666,7 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
             resume_from: str | None,
             service: str | None,
             pool: str | None,
-            role_name: str | None,
+            agent_ref: AgentRef | None,
         ) -> None:
             if resume_from is None:
                 return
@@ -718,8 +680,12 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                     f"must be an ancestor of '{step_name}'."
                 )
             prev = steps_by_name[resume_from]
-            role = config.roles.get(role_name) if role_name else None
-            uses_load_traj = role is not None and role.load_trajectory is not None
+            spec = (
+                agent_ref
+                if isinstance(agent_ref, AgentSpec)
+                else (config.agents.get(agent_ref) if isinstance(agent_ref, str) else None)
+            )
+            uses_load_traj = spec is not None and spec.load_trajectory is not None
             if not uses_load_traj:
                 curr_svc = service or "main"
                 if prev.mode in ("collab", "swarm"):
@@ -733,10 +699,17 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                     raise DagValidationError(
                         f"{target_label} sets resume_from='{resume_from}' across different "
                         f"services ({sorted(prev_services)} -> '{curr_svc}'). Run on the same "
-                        f"service or configure role.load_trajectory."
+                        "service or configure agent.load_trajectory."
                     )
 
-        _check_resume(name, f"Step '{name}'", step.resume_from, step.service, step.pool, step.role)
+        _check_resume(
+            name,
+            f"Step '{name}'",
+            step.resume_from,
+            step.service,
+            step.pool,
+            step.effective_agent_ref,
+        )
         for p in step.participants:
             _check_resume(
                 name,
@@ -744,14 +717,13 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                 p.resume_from,
                 p.service,
                 p.pool,
-                p.role or step.role,
+                p.agent if p.agent is not None else step.effective_agent_ref,
             )
 
-    # 5. Compute per-service agent/role installation map
-    service_roles: dict[str, set[str]] = {}
+    service_agents: dict[str, set[str]] = {}
     all_services: set[str] = set()
     for name in order:
-        _collect_service_roles(steps_by_name[name], config.pools, service_roles, all_services)
+        _collect_service_agents(steps_by_name[name], config.pools, service_agents, all_services)
     if not all_services:
         all_services.add("main")
 
@@ -761,6 +733,6 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
         steps_by_name=steps_by_name,
         ancestors=ancestors,
         descendants=descendants,
-        service_roles=service_roles,
+        service_agents=service_agents,
         all_services=all_services,
     )

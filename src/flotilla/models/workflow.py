@@ -1,14 +1,4 @@
-"""GitHub-Actions-style declarative workflow schema (`[jobs.<id>]`, `needs`, `matrix`, `uses`, `swarm`).
-
-One flat job graph replaces nested stage/step hierarchies:
-- Each `[jobs.<id>]` runs in an isolated Harbor sandbox (or multi-container swarm/pod).
-- `needs = [...]` defines the DAG; jobs run in parallel by default.
-- `matrix = { key = [...] }` fans out a job across isolated sandboxes (map / fanout).
-- `uses = "./path/to/harbor-task"` runs any regular Harbor task directory directly.
-- `steps = [...]` runs sequential shell (`run`) or agent (`prompt`) steps inside one sandbox.
-- `[jobs.<id>.swarm]` runs N peer containers talking freely over `CollabBridge`.
-- `inputs = { "/inputs/x" = "upstream_job:artifact" }` stages upstream outputs read-only at runtime.
-"""
+"""GitHub-Actions-style declarative workflow schema (`jobs:`, `needs:`, `matrix:`, `uses:`, `swarm:`)."""
 
 from __future__ import annotations
 
@@ -23,6 +13,7 @@ import tomli_w
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from flotilla.models.agents import AgentRef, AgentSpec
 from flotilla.models.dag import (
     BoardConfig,
     CollabParticipant,
@@ -35,7 +26,6 @@ from flotilla.models.dag import (
     StepRetryConfig,
     strip_none,
 )
-from flotilla.models.roles import RoleSpec
 from flotilla.models.run import EnvironmentSpec, VerifierSpec
 
 _MATRIX_VAR_RE = re.compile(r"\$\{\{\s*matrix\.([a-zA-Z0-9_-]+)\s*\}\}")
@@ -77,7 +67,10 @@ class JobStep(BaseModel):
     prompt: str | None = Field(
         default=None, description="Agent prompt executed in the job sandbox."
     )
-    role: str | None = Field(default=None, description="Optional role override for this step.")
+    agent: AgentRef | None = Field(
+        default=None,
+        description="Optional named agent from `agents:` or inline `AgentSpec` for this step.",
+    )
     resume: bool = Field(
         default=False,
         description="Resume the previous agent session inside this job's sandbox.",
@@ -93,7 +86,7 @@ class JobStep(BaseModel):
 
 
 class JobSwarmConfig(BaseModel):
-    """Pure peer swarm configuration embedded in `[jobs.<id>.swarm]`."""
+    """Pure peer swarm configuration embedded under `jobs.<id>.swarm`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -111,70 +104,38 @@ class JobSwarmConfig(BaseModel):
 
 
 class JobSpec(BaseModel):
-    """One job in a GitHub-Actions-style Flotilla workflow (`[jobs.<id>]`)."""
+    """One job in a GitHub-Actions-style Flotilla workflow (`jobs.<id>`)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    needs: list[str] = Field(
-        default_factory=list,
-        description="Upstream job IDs that must finish before this job runs.",
-    )
+    needs: list[str] = Field(default_factory=list)
     uses: Path | None = Field(
         default=None,
         description="Run an existing Harbor task directory (or Flotilla task.toml) directly.",
     )
-    prompt: str | None = Field(default=None, description="Single agent prompt for this job.")
+    prompt: str | None = None
     prompt_file: Path | None = None
     run: str | None = Field(
         default=None,
         description="Single deterministic shell command on the host (0 LLM tokens).",
     )
-    steps: list[JobStep] = Field(
-        default_factory=list,
-        description="Sequential steps inside this job's sandbox (mix shell `run` and agent `prompt`).",
-    )
-    swarm: JobSwarmConfig | None = Field(
+    steps: list[JobStep] = Field(default_factory=list)
+    swarm: JobSwarmConfig | None = None
+    agent: AgentRef | None = Field(
         default=None,
-        description="Run this job as a peer swarm of isolated containers talking via `collab`.",
+        description="Named agent key from `agents:` or an inline `AgentSpec` (harness + model).",
     )
-    role: str | None = Field(default=None, description="Role key from `[roles.<name>]`.")
-    image: str | None = Field(
-        default=None,
-        description="Shorthand container image override for this job.",
-    )
+    image: str | None = Field(default=None)
     environment: EnvironmentSpec | None = None
-    matrix: dict[str, list[Any]] = Field(
-        default_factory=dict,
-        description="Fan-out axes (Cartesian product), e.g. `{ shard = ['a', 'b'] }`.",
-    )
-    shards_per_pod: int = Field(
-        default=1,
-        ge=1,
-        description="When combining `matrix` + `swarm`, batch K matrix items per warm pod.",
-    )
+    matrix: dict[str, list[Any]] = Field(default_factory=dict)
+    shards_per_pod: int = Field(default=1, ge=1)
     max_parallel: int | None = Field(default=None, ge=1)
-    min_succeeded: int | None = Field(
-        default=None,
-        ge=1,
-        description="Matrix quorum: minimum matrix items that must succeed.",
-    )
-    inputs: dict[str, str] = Field(
-        default_factory=dict,
-        description=(
-            "Read-only inputs staged at runtime: `{ '/inputs/map.md': 'scout:map.md' }` "
-            "or `{ '/inputs/all': 'analyze:*' }`."
-        ),
-    )
-    outputs: list[str | StepOutput] = Field(
-        default_factory=list,
-        description="Container paths collected after the job finishes (e.g. `['/outputs/out.json']`).",
-    )
+    min_succeeded: int | None = Field(default=None, ge=1)
+    inputs: dict[str, str] = Field(default_factory=dict)
+    outputs: list[str | StepOutput] = Field(default_factory=list)
     retry: StepRetryConfig = Field(default_factory=StepRetryConfig)
     join: StepJoinConfig = Field(default_factory=StepJoinConfig)
-    verify: bool | None = Field(
-        default=None,
-        description="Override verifier behavior for this job (None inherits workflow default).",
-    )
+    verify: bool | None = None
     timeout_sec: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
@@ -200,18 +161,13 @@ class JobSpec(BaseModel):
         return self
 
     def normalized_outputs(self) -> list[StepOutput]:
-        result: list[StepOutput] = []
-        for item in self.outputs:
-            if isinstance(item, StepOutput):
-                result.append(item)
-            else:
-                result.append(StepOutput(path=item, required=True))
-        return result
+        return [
+            item if isinstance(item, StepOutput) else StepOutput(path=item, required=True)
+            for item in self.outputs
+        ]
 
 
 class WorkflowPlan(BaseModel):
-    """Validated topological execution plan for a GitHub-Actions-style `Workflow`."""
-
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     order: list[str]
@@ -220,24 +176,18 @@ class WorkflowPlan(BaseModel):
 
 
 class Workflow(BaseModel):
-    """GitHub-Actions-style multi-agent workflow (`workflow.toml` or typed Python)."""
+    """GitHub-Actions-style multi-agent workflow (`workflow.yml`, `workflow.toml`, or Python)."""
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
     description: str = ""
-    on: list[str] = Field(
-        default_factory=lambda: ["manual"],
-        description="Declarative trigger metadata (e.g. manual, schedule, webhook, pr).",
-    )
+    on: list[str] = Field(default_factory=lambda: ["manual"])
     environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
-    roles: dict[str, RoleSpec] = Field(default_factory=dict)
+    agents: dict[str, AgentSpec] = Field(default_factory=dict)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     jobs: dict[str, JobSpec] = Field(min_length=1)
-    verifier: VerifierSpec | None = Field(
-        default=None,
-        description="None = production execution mode (verifier skipped). Attach for evals.",
-    )
+    verifier: VerifierSpec | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("on", mode="before")
@@ -271,7 +221,6 @@ class Workflow(BaseModel):
 
     @classmethod
     def from_file(cls, path: Path | str) -> Workflow:
-        """Load a Workflow from `.yml`/`.yaml` or `.toml`."""
         p = Path(path)
         if p.suffix.lower() in {".yml", ".yaml"}:
             return cls.from_yaml_file(p)
@@ -279,7 +228,6 @@ class Workflow(BaseModel):
 
     def model_dump_yaml(self) -> str:
         raw = strip_none(self.model_dump(mode="json", exclude_none=True, exclude_defaults=True))
-        # Always keep name + jobs visible even if defaults match
         ordered: dict[str, Any] = {"name": self.name}
         if "on" in raw:
             ordered["on"] = raw.pop("on")
@@ -287,7 +235,7 @@ class Workflow(BaseModel):
             "description",
             "environment",
             "execution",
-            "roles",
+            "agents",
             "jobs",
             "verifier",
             "metadata",
@@ -306,7 +254,6 @@ class Workflow(BaseModel):
 
 
 def parse_input_ref(ref: str) -> tuple[str, str]:
-    """Parse `'job_id:artifact'` (or `'job_id'` -> `('job_id', '*')`)."""
     if ":" in ref:
         job_id, artifact = ref.split(":", 1)
         return job_id.strip(), artifact.strip() or "*"
@@ -314,23 +261,23 @@ def parse_input_ref(ref: str) -> tuple[str, str]:
 
 
 def validate_workflow(wf: Workflow) -> WorkflowPlan:
-    """Validate job DAG acyclicity, strict ancestor input isolation, roles, matrices, and quorum."""
+    """Validate job DAG acyclicity, strict ancestor input isolation, agent refs, matrices, quorum."""
     in_degree: dict[str, int] = {}
     children: dict[str, list[str]] = {jid: [] for jid in wf.jobs}
 
     for jid, job in wf.jobs.items():
-        if job.role is not None and job.role not in wf.roles:
-            raise DagValidationError(f"Job '{jid}' references unknown role '{job.role}'.")
+        if isinstance(job.agent, str) and job.agent not in wf.agents:
+            raise DagValidationError(f"Job '{jid}' references unknown agent '{job.agent}'.")
         for step in job.steps:
-            if step.role is not None and step.role not in wf.roles:
+            if isinstance(step.agent, str) and step.agent not in wf.agents:
                 raise DagValidationError(
-                    f"Step in job '{jid}' references unknown role '{step.role}'."
+                    f"Step in job '{jid}' references unknown agent '{step.agent}'."
                 )
         if job.swarm is not None:
             for p in job.swarm.peers:
-                if p.role is not None and p.role not in wf.roles:
+                if isinstance(p.agent, str) and p.agent not in wf.agents:
                     raise DagValidationError(
-                        f"Swarm peer '{p.name}' in job '{jid}' references unknown role '{p.role}'."
+                        f"Swarm peer '{p.name}' in job '{jid}' references unknown agent '{p.agent}'."
                     )
 
         combos = expand_matrix(job.matrix)
@@ -383,11 +330,9 @@ def validate_workflow(wf: Workflow) -> WorkflowPlan:
             anc.update(ancestors[dep])
         ancestors[jid] = anc
 
-    # Strict isolation: inputs MUST come from transitive `needs` ancestors (or be an existing local path)
     for jid in order:
         job = wf.jobs[jid]
         for mount_as, ref in job.inputs.items():
-            # Allow explicit local paths prefixed with `file:`
             if ref.startswith("file:"):
                 continue
             src_job, _ = parse_input_ref(ref)

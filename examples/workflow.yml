@@ -1,4 +1,5 @@
 # GitHub-Actions-style multi-agent workflow in YAML (validated strictly by Pydantic v2).
+# - `agents:` separates agent identity (key), runtime `harness`, and LLM `model`.
 # - Each job under `jobs:` runs in an isolated Harbor sandbox (or multi-container swarm/pod).
 # - `needs` defines the DAG; jobs run in parallel by default.
 # - `matrix` fans out across isolated sandboxes (`max_parallel`, `min_succeeded`).
@@ -20,19 +21,19 @@ execution:
     openai: 8
     anthropic: 6
 
-roles:
+agents:
   sol:
-    agent: codex
+    harness: codex
     model: openai/gpt-6.2-sol
     reasoning_effort: high
   sonnet:
-    agent: claude-code
+    harness: claude-code
     model: anthropic/claude-sonnet-5-5
 
 jobs:
   # Job 1: single container mapping the repo once for downstream jobs
   scout:
-    role: sonnet
+    agent: sonnet
     prompt: Map the repository structure and key entrypoints. Write /outputs/map.md.
     outputs:
       - /outputs/map.md
@@ -40,7 +41,7 @@ jobs:
   # Job 2: matrix fan-out across isolated sandboxes (with quorum & step retries)
   analyze:
     needs: [scout]
-    role: sol
+    agent: sol
     matrix:
       section: [auth, billing, queue]
     max_parallel: 3
@@ -70,8 +71,8 @@ jobs:
         stop_when: leader_done
       peers:
         - name: lead
-          role: sol
+          agent: sol
           leader: true
         - name: critic
-          role: sonnet
+          agent: sonnet
           on_error: degrade_to_leader

@@ -115,9 +115,9 @@ class NodeRecord(BaseModel):
     source_task_dir: str | None = None
     task_toml: str | None = None
     environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
-    role_name: str | None = None
     agent_name: str | None = None
-    model_name: str | None = None
+    harness: str | None = None
+    model: str | None = None
     # Snapshotted runtime inputs: {container_mount_path: host_snapshot_path}
     staged_inputs: dict[str, str] = Field(default_factory=dict)
     # Collected outputs: {logical_name: host_output_path}

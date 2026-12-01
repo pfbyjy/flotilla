@@ -3,6 +3,8 @@
 from flotilla.bridges import CollabBridge, CollabMessage, CollabTranscript
 from flotilla.models import (
     AgentOverride,
+    AgentRef,
+    AgentSpec,
     AssetMount,
     BoardConfig,
     CollabParticipant,
@@ -19,7 +21,6 @@ from flotilla.models import (
     ModelUsageRecord,
     NodeRecord,
     PoolConfig,
-    RoleSpec,
     RunManifest,
     ServiceSpec,
     StepDagPlan,
@@ -67,6 +68,8 @@ __version__ = "0.2.0"
 __all__ = [
     "PATTERN_CATALOG",
     "AgentOverride",
+    "AgentRef",
+    "AgentSpec",
     "AssetMount",
     "BoardConfig",
     "CollabBridge",
@@ -95,7 +98,6 @@ __all__ = [
     "NodeResult",
     "Peer",
     "PoolConfig",
-    "RoleSpec",
     "Run",
     "RunManifest",
     "SandboxBackend",
