@@ -26,7 +26,7 @@ from flotilla.models.dag import (
     StepRetryConfig,
     strip_none,
 )
-from flotilla.models.run import EnvironmentSpec, VerifierSpec
+from flotilla.models.run import EnvironmentSpec, EnvRef, VerifierSpec
 
 _MATRIX_VAR_RE = re.compile(r"\$\{\{\s*matrix\.([a-zA-Z0-9_-]+)\s*\}\}")
 
@@ -126,7 +126,10 @@ class JobSpec(BaseModel):
         description="Named agent key from `agents:` or an inline `AgentSpec` (harness + model).",
     )
     image: str | None = Field(default=None)
-    environment: EnvironmentSpec | None = None
+    environment: EnvRef | None = Field(
+        default=None,
+        description="Named key in `environments:` or inline `EnvironmentSpec` for this job.",
+    )
     matrix: dict[str, list[Any]] = Field(default_factory=dict)
     shards_per_pod: int = Field(default=1, ge=1)
     max_parallel: int | None = Field(default=None, ge=1)
@@ -184,6 +187,10 @@ class Workflow(BaseModel):
     description: str = ""
     on: list[str] = Field(default_factory=lambda: ["manual"])
     environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
+    environments: dict[str, EnvironmentSpec] = Field(
+        default_factory=dict,
+        description="Named reusable environments referenced by jobs, agents, or swarm peers.",
+    )
     agents: dict[str, AgentSpec] = Field(default_factory=dict)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     jobs: dict[str, JobSpec] = Field(min_length=1)
@@ -234,6 +241,7 @@ class Workflow(BaseModel):
         for key in (
             "description",
             "environment",
+            "environments",
             "execution",
             "agents",
             "jobs",
@@ -265,9 +273,28 @@ def validate_workflow(wf: Workflow) -> WorkflowPlan:
     in_degree: dict[str, int] = {}
     children: dict[str, list[str]] = {jid: [] for jid in wf.jobs}
 
+    for agent_id, spec in wf.agents.items():
+        if isinstance(spec.environment, str) and spec.environment not in wf.environments:
+            raise DagValidationError(
+                f"Agent '{agent_id}' references unknown environment '{spec.environment}'."
+            )
+
     for jid, job in wf.jobs.items():
+        if isinstance(job.environment, str) and job.environment not in wf.environments:
+            raise DagValidationError(
+                f"Job '{jid}' references unknown environment '{job.environment}'."
+            )
         if isinstance(job.agent, str) and job.agent not in wf.agents:
             raise DagValidationError(f"Job '{jid}' references unknown agent '{job.agent}'.")
+        if (
+            isinstance(job.agent, AgentSpec)
+            and isinstance(job.agent.environment, str)
+            and job.agent.environment not in wf.environments
+        ):
+            raise DagValidationError(
+                f"Inline agent on job '{jid}' references unknown environment "
+                f"'{job.agent.environment}'."
+            )
         for step in job.steps:
             if isinstance(step.agent, str) and step.agent not in wf.agents:
                 raise DagValidationError(
@@ -278,6 +305,11 @@ def validate_workflow(wf: Workflow) -> WorkflowPlan:
                 if isinstance(p.agent, str) and p.agent not in wf.agents:
                     raise DagValidationError(
                         f"Swarm peer '{p.name}' in job '{jid}' references unknown agent '{p.agent}'."
+                    )
+                if isinstance(p.environment, str) and p.environment not in wf.environments:
+                    raise DagValidationError(
+                        f"Swarm peer '{p.name}' in job '{jid}' references unknown environment "
+                        f"'{p.environment}'."
                     )
 
         combos = expand_matrix(job.matrix)

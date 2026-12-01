@@ -12,6 +12,7 @@ import tomli_w
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec
+from flotilla.models.run import EnvRef
 
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 
@@ -163,6 +164,13 @@ class CollabParticipant(BaseModel):
     agent: AgentRef | None = Field(
         default=None,
         description="Named agent key from `agents.<name>` or an inline `AgentSpec`.",
+    )
+    environment: EnvRef | None = Field(
+        default=None,
+        description=(
+            "Optional per-peer container environment (named key in `environments:` or inline "
+            "`EnvironmentSpec`), allowing heterogeneous containers inside one swarm."
+        ),
     )
     agent_override: AgentOverride | None = None
     resume_from: str | None = Field(

@@ -87,10 +87,17 @@ class FakeSandboxBackend:
                 "kind": kind,
                 "agent": agent_config.name,
                 "model": agent_config.model_name,
+                "docker_image": cfg.environment.docker_image,
+                "provider": environment_provider,
                 "disable_verifier": disable_verifier,
                 "step_files": [f.mount_as for s in cfg.steps for f in s.files],
                 "steps_count": len(cfg.steps),
                 "has_compose": (task_dir / "environment" / "docker-compose.yaml").is_file(),
+                "compose_text": (
+                    (task_dir / "environment" / "docker-compose.yaml").read_text(encoding="utf-8")
+                    if (task_dir / "environment" / "docker-compose.yaml").is_file()
+                    else ""
+                ),
             }
         )
 
@@ -298,3 +305,88 @@ async def test_python_sdk_map_reduce_pods_pipeline_and_loop(tmp_path: Path):
             until=lambda res: res.json("feedback.json")["approved"],
         )
         assert len(history) == 2
+
+
+async def test_per_agent_per_job_and_per_peer_environments(tmp_path: Path):
+    import pytest
+    import yaml
+
+    from flotilla import DagValidationError
+
+    # Create a custom Dockerfile referenced relative to the workflow file
+    env_dir = tmp_path / "envs"
+    env_dir.mkdir()
+    (env_dir / "frontend.Dockerfile").write_text("FROM node:22-slim\n", encoding="utf-8")
+
+    wf_yaml = """
+name: multi-env-workflow
+environments:
+  py_prebaked:
+    docker_image: ghcr.io/acme/codex-python:3.12
+    provider: modal
+  node_ui:
+    dockerfile: ./envs/frontend.Dockerfile
+    provider: docker
+
+agents:
+  sol:
+    harness: codex
+    model: openai/gpt-6.2-sol
+    environment: py_prebaked
+  sonnet:
+    harness: claude-code
+    model: anthropic/claude-sonnet-5-5
+
+jobs:
+  # Inherits agent `sol`'s default environment (`py_prebaked`, provider=modal)
+  backend_job:
+    agent: sol
+    prompt: Audit backend.
+
+  # Explicitly overrides environment inline on the job
+  override_job:
+    agent: sol
+    environment:
+      docker_image: rust:1.85-slim
+      provider: daytona
+    prompt: Audit rust crate.
+
+  # Heterogeneous swarm: peer `be` inherits `sol`'s py_prebaked image, peer `fe` uses node_ui Dockerfile!
+  fullstack_swarm:
+    swarm:
+      prompt: Coordinate API contract between backend and frontend.
+      peers:
+        - name: be
+          agent: sol
+          leader: true
+        - name: fe
+          agent: sonnet
+          environment: node_ui
+"""
+    wf = Workflow.model_validate_yaml(wf_yaml)
+    backend = FakeSandboxBackend()
+
+    async with Flotilla.run("multi-env", run_dir=tmp_path / "run", backend=backend) as r:
+        await r.workflow(wf, base_dir=tmp_path)
+
+    by_node = {c["node"]: c for c in backend.calls}
+    assert by_node["backend_job"]["docker_image"] == "ghcr.io/acme/codex-python:3.12"
+    assert by_node["backend_job"]["provider"] == "modal"
+
+    assert by_node["override_job"]["docker_image"] == "rust:1.85-slim"
+    assert by_node["override_job"]["provider"] == "daytona"
+
+    compose = yaml.safe_load(by_node["fullstack_swarm"]["compose_text"])
+    assert compose["services"]["be"]["image"] == "ghcr.io/acme/codex-python:3.12"
+    assert compose["services"]["fe"]["build"]["dockerfile"] == "frontend.Dockerfile"
+
+    # Static validation rejects unknown environment references immediately
+    bad_yaml = """
+name: bad-env
+jobs:
+  j1:
+    environment: does_not_exist
+    prompt: hi
+"""
+    with pytest.raises(DagValidationError, match="unknown environment"):
+        Workflow.model_validate_yaml(bad_yaml).validate_workflow()

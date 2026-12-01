@@ -128,6 +128,10 @@ def validate(
                     ", ".join(f"{ref}->{dst}" for dst, ref in job.inputs.items()) or "-",
                 )
         console.print(table)
+        if loaded.environments:
+            console.print(
+                f"Environments: {', '.join(f'{k} ({v.dockerfile.name if v.dockerfile else v.docker_image})' for k, v in loaded.environments.items())}"
+            )
         console.print(
             f"Agents: {', '.join(f'{k} ({v.harness}/{v.model})' for k, v in loaded.agents.items()) or 'default'}"
         )

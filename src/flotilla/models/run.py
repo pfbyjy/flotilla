@@ -71,6 +71,47 @@ class EnvironmentSpec(BaseModel):
     assets: list[AssetMount] = Field(default_factory=list)
     services: dict[str, ServiceSpec] = Field(default_factory=dict)
 
+    def resolve_paths(self, base_dir: Path | None) -> EnvironmentSpec:
+        """Resolve relative Dockerfile, context, compose, and asset paths against `base_dir`."""
+        if base_dir is None:
+            return self
+
+        def _abs(p: Path | None) -> Path | None:
+            if p is None or p.is_absolute():
+                return p
+            return (base_dir / p).resolve()
+
+        resolved_assets = [
+            a.model_copy(update={"source": _abs(a.source) or a.source}) for a in self.assets
+        ]
+        resolved_services = {
+            k: v.model_copy(update={"dockerfile": _abs(v.dockerfile)})
+            for k, v in self.services.items()
+        }
+        return self.model_copy(
+            update={
+                "dockerfile": _abs(self.dockerfile),
+                "context_dir": _abs(self.context_dir),
+                "compose_file": _abs(self.compose_file),
+                "assets": resolved_assets,
+                "services": resolved_services,
+            }
+        )
+
+    def to_service_spec(self) -> ServiceSpec:
+        """Convert this single-container EnvironmentSpec into a Compose ServiceSpec."""
+        return ServiceSpec(
+            image=None if self.dockerfile is not None else self.docker_image,
+            dockerfile=self.dockerfile,
+            cpus=self.cpus,
+            memory_mb=self.memory_mb,
+            env=dict(self.env),
+            workdir=self.workdir,
+        )
+
+
+EnvRef = str | EnvironmentSpec
+
 
 class VerifierSpec(BaseModel):
     """Optional verifier configuration. Omitted in prod execution; attached for evals."""

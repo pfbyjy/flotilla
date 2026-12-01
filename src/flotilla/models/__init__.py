@@ -22,6 +22,7 @@ from flotilla.models.dag import (
 from flotilla.models.run import (
     AssetMount,
     EnvironmentSpec,
+    EnvRef,
     ModelUsageRecord,
     NodeRecord,
     RunManifest,
@@ -50,6 +51,7 @@ __all__ = [
     "DagIsolationError",
     "DagValidationError",
     "EnvironmentSpec",
+    "EnvRef",
     "ExecutionConfig",
     "FlotillaStepConfig",
     "FlotillaTaskConfig",

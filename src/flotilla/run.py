@@ -54,9 +54,11 @@ from flotilla.models.dag import (
 )
 from flotilla.models.run import (
     EnvironmentSpec,
+    EnvRef,
     ModelUsageRecord,
     NodeRecord,
     RunManifest,
+    ServiceSpec,
 )
 from flotilla.models.workflow import (
     JobSpec,
@@ -290,6 +292,7 @@ class Run:
         settings: FlotillaSettings | None = None,
         backend: SandboxBackend | None = None,
         default_env: EnvironmentSpec | None = None,
+        environments: dict[str, EnvironmentSpec] | None = None,
         agents: dict[str, AgentSpec] | None = None,
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
@@ -302,6 +305,7 @@ class Run:
             docker_image=self.settings.default_image,
             provider=self.settings.default_environment,
         )
+        self.environments: dict[str, EnvironmentSpec] = dict(environments or {})
         self.agents: dict[str, AgentSpec] = dict(agents or {})
         self.execution = execution or ExecutionConfig(
             max_parallel_steps=self.settings.execution.max_parallel_steps,
@@ -360,6 +364,62 @@ class Run:
         manifest.save(self.run_dir / "run-manifest.json")
         self.manifest = manifest
         return manifest
+
+    def _resolve_env(
+        self,
+        env: EnvRef | None = None,
+        *,
+        agent_spec: AgentSpec | None = None,
+        fallback: EnvironmentSpec | None = None,
+        image: str | None = None,
+        base_dir: Path | None = None,
+    ) -> EnvironmentSpec:
+        """Resolve environment with precedence: explicit env -> agent.environment -> fallback -> default."""
+        chosen_ref: EnvRef | None = env
+        if chosen_ref is None and agent_spec is not None:
+            chosen_ref = agent_spec.environment
+
+        if isinstance(chosen_ref, EnvironmentSpec):
+            spec = chosen_ref
+        elif isinstance(chosen_ref, str):
+            if chosen_ref not in self.environments:
+                raise KeyError(
+                    f"Unknown environment '{chosen_ref}'. "
+                    f"Registered environments: {sorted(self.environments)}"
+                )
+            spec = self.environments[chosen_ref]
+        else:
+            spec = fallback or self.default_env
+
+        if image is not None:
+            spec = spec.model_copy(update={"docker_image": image})
+        return spec.resolve_paths(base_dir)
+
+    def _apply_peer_environments(
+        self,
+        base_env: EnvironmentSpec,
+        peers: list[CollabParticipant],
+        *,
+        base_dir: Path | None = None,
+    ) -> EnvironmentSpec:
+        """Build per-peer Compose `ServiceSpec`s when peers or their agents specify custom environments."""
+        services: dict[str, ServiceSpec] = dict(base_env.services)
+        any_custom = False
+        for p in peers:
+            svc = p.service or p.name
+            _, _, peer_agent = self._resolve_agent(p.agent)
+            peer_env_ref = (
+                p.environment
+                if p.environment is not None
+                else (peer_agent.environment if peer_agent is not None else None)
+            )
+            if peer_env_ref is not None:
+                peer_env = self._resolve_env(peer_env_ref, fallback=base_env, base_dir=base_dir)
+                services[svc] = peer_env.to_service_spec()
+                any_custom = True
+        if not any_custom:
+            return base_env
+        return base_env.model_copy(update={"services": services})
 
     def _resolve_agent(
         self, agent: AgentRef | None
@@ -577,7 +637,7 @@ class Run:
         prompt: str | None = None,
         steps: list[JobStep] | None = None,
         agent: AgentRef | None = None,
-        env: EnvironmentSpec | None = None,
+        env: EnvRef | None = None,
         inputs: dict[str, Path | str | NodeResult] | None = None,
         outputs: list[str | StepOutput] | None = None,
         retry: StepRetryConfig | None = None,
@@ -590,8 +650,8 @@ class Run:
             raise ValueError(f"agent('{name}') requires either 'prompt' or 'steps'.")
 
         node_slug = _slug(name)
-        eff_env = env or self.default_env
         agent_cfg, agent_name, agent_spec = self._resolve_agent(agent)
+        eff_env = self._resolve_env(env, agent_spec=agent_spec)
         staged_map, step_files = self._snapshot_inputs(node_slug, inputs)
         out_specs = _normalize_outputs(outputs)
         step_retry = retry or StepRetryConfig(max_attempts=1)
@@ -734,7 +794,7 @@ class Run:
         board: BoardConfig | None = None,
         blind_wave: bool = False,
         debate_prompt: str | None = None,
-        env: EnvironmentSpec | None = None,
+        env: EnvRef | None = None,
         inputs: dict[str, Path | str | NodeResult] | None = None,
         outputs: list[str | StepOutput] | None = None,
         retry: StepRetryConfig | None = None,
@@ -742,7 +802,8 @@ class Run:
     ) -> NodeResult:
         """Run N isolated peer containers talking freely over a scoped `CollabBridge` room."""
         node_slug = _slug(name)
-        eff_env = env or self.default_env
+        base_env = self._resolve_env(env)
+        eff_env = self._apply_peer_environments(base_env, peers)
         staged_map, step_files = self._snapshot_inputs(node_slug, inputs)
         out_specs = _normalize_outputs(outputs)
         eff_board = (board or BoardConfig()).model_copy(
@@ -904,7 +965,7 @@ class Run:
         *,
         prompt: str | Callable[[Any], str] | None = None,
         agent: AgentRef | None = None,
-        env: EnvironmentSpec | None = None,
+        env: EnvRef | None = None,
         inputs: dict[str, Path | str | NodeResult] | None = None,
         outputs: list[str | StepOutput] | None = None,
         concurrency: int | None = None,
@@ -971,14 +1032,14 @@ class Run:
         blind_wave: bool = True,
         debate_prompt: str | None = None,
         board: BoardConfig | None = None,
-        env: EnvironmentSpec | None = None,
+        env: EnvRef | None = None,
         inputs: dict[str, Path | str | NodeResult] | None = None,
         concurrency: int | None = None,
         min_succeeded: int | None = None,
         retry: StepRetryConfig | None = None,
     ) -> MapResult:
         """Fan-out M warm multi-container pods batching `shards_per_pod` items each w/ `resume_from`."""
-        eff_env = env or self.default_env
+        eff_env = self._apply_peer_environments(self._resolve_env(env), peers)
         conc = concurrency or self.execution.n_concurrent_trials
         sem = asyncio.Semaphore(conc)
         map_out_dir = self.run_dir / "outputs" / _slug(name)
@@ -1160,6 +1221,11 @@ class Run:
         """Execute a GitHub-Actions-style `Workflow` through this `Run` session."""
         plan = wf.validate_workflow()
         self.agents.update(wf.agents)
+        for env_name, env_spec in wf.environments.items():
+            self.environments[env_name] = env_spec.resolve_paths(base_dir)
+        wf_default_env = wf.environment.resolve_paths(base_dir)
+        prev_default_env = self.default_env
+        self.default_env = wf_default_env
         (self.run_dir / "workflow.yml").write_text(wf.model_dump_yaml(), encoding="utf-8")
 
         job_results: dict[str, NodeResult | MapResult] = {}
@@ -1194,9 +1260,14 @@ class Run:
             return resolved
 
         async def _execute_job(jid: str, job: JobSpec) -> NodeResult | MapResult:
-            eff_env = job.environment or wf.environment
-            if job.image is not None:
-                eff_env = eff_env.model_copy(update={"docker_image": job.image})
+            _, _, job_agent_spec = self._resolve_agent(job.agent)
+            eff_env = self._resolve_env(
+                job.environment,
+                agent_spec=job_agent_spec,
+                fallback=wf_default_env,
+                image=job.image,
+                base_dir=base_dir,
+            )
             job_inputs = _resolve_job_inputs(job)
             job_outputs = job.normalized_outputs()
 
@@ -1306,7 +1377,7 @@ class Run:
                     items,
                     prompt=prompt_tmpl,
                     agent=job.agent,
-                    env=eff_env,
+                    env=eff_env if (job.environment is not None or job.image is not None) else None,
                     inputs=job_inputs,
                     outputs=job_outputs,
                     concurrency=job.max_parallel,
@@ -1362,6 +1433,7 @@ class Run:
                 else:
                     failed.add(jid)
 
+        self.default_env = prev_default_env
         return job_results
 
 
@@ -1376,6 +1448,7 @@ class Flotilla:
         settings: FlotillaSettings | None = None,
         backend: SandboxBackend | None = None,
         env: EnvironmentSpec | None = None,
+        environments: dict[str, EnvironmentSpec] | None = None,
         agents: dict[str, AgentSpec] | None = None,
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
@@ -1386,6 +1459,7 @@ class Flotilla:
             settings=settings,
             backend=backend,
             default_env=env,
+            environments=environments,
             agents=agents,
             execution=execution,
             verify=verify,

@@ -9,7 +9,7 @@ from typing import Any
 
 from flotilla.models.agents import AgentRef, AgentSpec
 from flotilla.models.dag import BoardConfig, CollabParticipant, StepOutput, StepRetryConfig
-from flotilla.models.run import EnvironmentSpec
+from flotilla.models.run import EnvRef
 from flotilla.models.workflow import JobSpec, JobSwarmConfig, Workflow
 from flotilla.run import MapResult, NodeResult, Run
 
@@ -21,7 +21,7 @@ async def fanout(
     items: list[dict[str, Any] | str],
     prompt: str | Callable[[Any], str] | None = None,
     agent: AgentRef | None = None,
-    env: EnvironmentSpec | None = None,
+    env: EnvRef | None = None,
     inputs: dict[str, Path | str | NodeResult] | None = None,
     outputs: list[str | StepOutput] | None = None,
     concurrency: int | None = None,
@@ -59,7 +59,7 @@ async def map_reduce(
     map_outputs: list[str | StepOutput] | None = None,
     reduce_outputs: list[str | StepOutput] | None = None,
     inputs: dict[str, Path | str | NodeResult] | None = None,
-    env: EnvironmentSpec | None = None,
+    env: EnvRef | None = None,
     board: BoardConfig | None = None,
     concurrency: int | None = None,
     min_succeeded: int | None = None,
@@ -130,7 +130,7 @@ async def pipeline(
     run: Run,
     steps: list[dict[str, Any]],
     *,
-    env: EnvironmentSpec | None = None,
+    env: EnvRef | None = None,
 ) -> list[NodeResult]:
     """Run sequential agent steps, forwarding each step's outputs read-only to the next."""
     results: list[NodeResult] = []

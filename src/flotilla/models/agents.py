@@ -8,6 +8,8 @@ from typing import Any
 from harbor.models.trial.config import AgentConfig as HarborAgentConfig
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from flotilla.models.run import EnvRef
+
 _HARNESS_PROVIDER_HINTS: dict[str, str] = {
     "codex": "openai",
     "claude-code": "anthropic",
@@ -105,6 +107,13 @@ class AgentSpec(BaseModel):
     extra_allowed_hosts: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     kwargs: dict[str, Any] = Field(default_factory=dict)
+    environment: EnvRef | None = Field(
+        default=None,
+        description=(
+            "Optional default container environment for this agent (named key in `environments:` "
+            "or inline `EnvironmentSpec`, e.g. a pre-baked harness image)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_harness_or_import_path(self) -> AgentSpec:
@@ -170,6 +179,7 @@ class AgentSpec(BaseModel):
             extra_allowed_hosts=merged_hosts,
             env=merged_env,
             kwargs=merged_kwargs,
+            environment=self.environment,
         )
 
     def to_harbor_agent_config(

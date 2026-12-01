@@ -88,9 +88,22 @@ jobs:
           on_error: degrade_to_leader
 ```
 
-Mix regular Harbor tasks or inline agent configs right into any workflow:
+Mix regular Harbor tasks, named `environments:`, or inline agent/environment specs right into any workflow (precedence: `peer.environment` → `job.environment`/`image` → `agent.environment` → `workflow.environment`):
 
 ```yaml
+environments:
+  py_prebaked:
+    docker_image: ghcr.io/acme/codex-py:3.12
+    provider: modal
+  frontend:
+    dockerfile: ./environments/frontend.Dockerfile
+
+agents:
+  sol:
+    harness: codex
+    model: openai/gpt-6.2-sol
+    environment: py_prebaked   # default container for this agent
+
 jobs:
   existing_task:
     uses: ./tasks/fix-auth-bug
@@ -98,6 +111,17 @@ jobs:
       harness: codex
       model: openai/gpt-6.2-sol
     verify: true
+
+  fullstack_room:
+    swarm:
+      prompt: Coordinate the API contract between backend and frontend.
+      peers:
+        - name: backend
+          agent: sol           # inherits py_prebaked
+          leader: true
+        - name: web
+          agent: sonnet
+          environment: frontend # runs in frontend.Dockerfile!
 ```
 
 ```bash
