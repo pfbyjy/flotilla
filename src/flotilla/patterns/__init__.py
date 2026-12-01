@@ -1,29 +1,23 @@
-"""Built-in named swarm and DAG pattern builders."""
+"""General built-in workflow pattern builders."""
 
 from flotilla.patterns.builders import (
     PATTERN_CATALOG,
     PatternInfo,
-    blind_reconcile,
-    critique_revise,
-    fanout_reduce,
-    hierarchical_pods,
-    live_debate,
-    live_split,
-    pure_swarm,
+    fanout,
+    loop,
+    map_reduce,
+    pipeline,
     sample_workflow_for_pattern,
-    sharded_debate,
+    swarm,
 )
 
 __all__ = [
     "PATTERN_CATALOG",
     "PatternInfo",
-    "blind_reconcile",
-    "critique_revise",
-    "fanout_reduce",
-    "hierarchical_pods",
-    "live_debate",
-    "live_split",
-    "pure_swarm",
+    "fanout",
+    "loop",
+    "map_reduce",
+    "pipeline",
     "sample_workflow_for_pattern",
-    "sharded_debate",
+    "swarm",
 ]

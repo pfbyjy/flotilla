@@ -277,12 +277,11 @@ def patterns(
         typer.echo(wf.model_dump_toml())
         return
 
-    table = Table(title="Built-in Flotilla Swarm & DAG Patterns")
+    table = Table(title="Built-in Flotilla Patterns")
     table.add_column("Pattern", style="cyan bold")
-    table.add_column("Kind", style="magenta")
     table.add_column("Description")
     for info in PATTERN_CATALOG.values():
-        table.add_row(info.name, info.kind, info.summary)
+        table.add_row(info.name, info.summary)
     console.print(table)
     console.print("Run `flotilla patterns <name>` to emit a starter workflow.toml.")
 

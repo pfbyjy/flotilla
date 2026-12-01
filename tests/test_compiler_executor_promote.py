@@ -1,4 +1,4 @@
-"""Tests for Harbor compilation, all 8 patterns, WorkflowExecutor, and Prod -> Eval promotion."""
+"""Tests for Harbor compilation, all general patterns, WorkflowExecutor, and Prod -> Eval promotion."""
 
 from __future__ import annotations
 
@@ -9,15 +9,25 @@ from harbor.models.task.task import Task
 from harbor.models.trial.config import AgentConfig as HarborAgentConfig
 
 from flotilla.models import (
+    CommandStage,
     ExecutionConfig,
     FlotillaTaskConfig,
     ModelUsageRecord,
+    PodMapStage,
     RoleSpec,
     ShardItem,
+    StageInput,
+    StepOutput,
+    TrialStage,
     VerifierSpec,
     WorkflowRunManifest,
 )
-from flotilla.patterns import PATTERN_CATALOG, sample_workflow_for_pattern, sharded_debate
+from flotilla.patterns import (
+    PATTERN_CATALOG,
+    map_reduce,
+    pipeline,
+    sample_workflow_for_pattern,
+)
 from flotilla.runtime import (
     FlotillaCompiler,
     TaskExecutionOutcome,
@@ -30,7 +40,6 @@ EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 
 def test_compile_prompts_only_dag_without_dockerfile_or_verifier(tmp_path: Path):
     cfg = FlotillaTaskConfig.from_toml_file(EXAMPLES_DIR / "prompts_dag.toml")
-    # Single-container prompts-only variant
     single = cfg.model_copy(
         update={"steps": [s.model_copy(update={"service": "main"}) for s in cfg.steps]}
     )
@@ -45,6 +54,7 @@ def test_compile_prompts_only_dag_without_dockerfile_or_verifier(tmp_path: Path)
 
 def test_compile_all_builtin_patterns_valid_in_harbor(tmp_path: Path):
     compiler = FlotillaCompiler()
+    assert set(PATTERN_CATALOG.keys()) == {"fanout", "map-reduce", "pipeline", "swarm", "loop"}
     for name in PATTERN_CATALOG:
         wf = sample_workflow_for_pattern(name)
         compiled = compiler.compile_workflow(wf, tmp_path / name)
@@ -57,25 +67,24 @@ def test_compile_all_builtin_patterns_valid_in_harbor(tmp_path: Path):
                     )
 
 
-def test_sharded_debate_batches_into_warm_pods(tmp_path: Path):
-    wf = sharded_debate(
-        name="swarm8",
-        shards=[ShardItem(id=f"sec-{i}", prompt=f"Audit {i}") for i in range(11)],
+def test_pod_map_reduce_batches_into_warm_pods(tmp_path: Path):
+    wf = map_reduce(
+        name="warm-pods",
+        items=[ShardItem(id=f"sec-{i}", prompt=f"Audit {i}") for i in range(11)],
         roles={
             "sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol"),
             "sonnet": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
         },
-        participant_roles=["sol", "sonnet"],
-        editor_role="sol",
+        pod_roles=["sol", "sonnet"],
         shards_per_pod=3,
-        include_scout=True,
+        reduce_role="sol",
     )
     compiler = FlotillaCompiler()
-    compiled = compiler.compile_workflow(wf, tmp_path / "swarm8")
+    compiled = compiler.compile_workflow(wf, tmp_path / "warm-pods")
     # 11 shards / 3 per pod = 4 warm pods!
-    pod_dirs = compiled["specialist_pods"]
+    pod_dirs = compiled["map"]
     assert len(pod_dirs) == 4
-    # First pod has 3 shards x (2 blind + 1 debate) = 9 steps with resume_from links
+    # First pod has 3 shards x (2 blind + 1 collab) = 9 steps with resume_from links
     pod0_cfg = FlotillaTaskConfig.from_toml_file(pod_dirs[0] / "task.toml")
     assert len(pod0_cfg.steps) == 9
     assert pod0_cfg.steps[2].mode == "collab"
@@ -118,30 +127,31 @@ class FakeTrialRunner:
         out_dir.mkdir(parents=True, exist_ok=True)
         outputs: dict[str, Path] = {}
 
-        if stage == "scout":
-            p = out_dir / "task-map.md"
-            p.write_text("# Task Map\nKey files: app.py\n", encoding="utf-8")
-            outputs["task-map.md"] = p
-        elif stage == "specialist_pods":
+        if stage == "prep":
+            p = out_dir / "context.md"
+            p.write_text("# Context\nKey files: app.py\n", encoding="utf-8")
+            outputs["context.md"] = p
+        elif stage == "map":
             pod_idx = cfg.metadata.get("pod_index", 0)
             p = out_dir / f"pod_{pod_idx}.json"
             p.write_text(
-                json.dumps({"pod": pod_idx, "findings": [f"bug-{pod_idx}"]}), encoding="utf-8"
+                json.dumps({"pod": pod_idx, "items": [f"finding-{pod_idx}"]}),
+                encoding="utf-8",
             )
             outputs[p.name] = p
-        elif stage == "chief_editor":
-            # Verify deterministic CommandStage output was bundled into environment/_flotilla_assets!
+        elif stage == "reduce":
+            # Verify deterministic CommandStage output was bundled into environment/_flotilla_assets
             assets_dir = task_dir / "environment" / "_flotilla_assets"
-            merged_files = list(assets_dir.glob("*merged_shards.json"))
+            merged_files = list(assets_dir.glob("*merged.json"))
             assert len(merged_files) == 1
             merged_data = json.loads(merged_files[0].read_text(encoding="utf-8"))
             assert len(merged_data) == 2
-            p = out_dir / "final_report.json"
+            p = out_dir / "result.json"
             p.write_text(
-                json.dumps({"verified_bugs": ["bug-0", "bug-1"], "source_count": len(merged_data)}),
+                json.dumps({"items": ["finding-0", "finding-1"], "source_count": len(merged_data)}),
                 encoding="utf-8",
             )
-            outputs["final_report.json"] = p
+            outputs["result.json"] = p
 
         traj = trial_dir / "trajectory.json"
         traj.write_text(json.dumps({"schema_version": "ATIF-v1.7", "steps": []}), encoding="utf-8")
@@ -160,23 +170,60 @@ class FakeTrialRunner:
 
 
 async def test_executor_end_to_end_and_promote_prod_to_eval(tmp_path: Path):
-    wf = sharded_debate(
-        name="qa-prod-run",
-        shards=[
-            ShardItem(id="auth", prompt="Audit auth"),
-            ShardItem(id="queue", prompt="Audit queue"),
-            ShardItem(id="storage", prompt="Audit storage"),
-            ShardItem(id="cli", prompt="Audit cli"),
-        ],
+    merge_cmd = (
+        "python3 - <<'PYEOF'\n"
+        "import glob, json, os\n"
+        "src = os.environ['FLOTILLA_INPUT_MAP']\n"
+        "dst = os.path.join(os.environ['FLOTILLA_STAGE_OUTPUT_DIR'], 'merged.json')\n"
+        "merged = {}\n"
+        "for p in sorted(glob.glob(os.path.join(src, '**', '*.json'), recursive=True)):\n"
+        "    with open(p, encoding='utf-8') as f:\n"
+        "        merged[os.path.relpath(p, src)] = json.loads(f.read())\n"
+        "with open(dst, 'w', encoding='utf-8') as f:\n"
+        "    json.dump(merged, f, indent=2)\n"
+        "PYEOF"
+    )
+    wf = pipeline(
+        name="prod-pipeline",
         roles={
             "sol": RoleSpec(agent="codex", model="openai/gpt-6.2-sol"),
             "sonnet": RoleSpec(agent="claude-code", model="anthropic/claude-sonnet-5-5"),
         },
-        participant_roles=["sol", "sonnet"],
-        editor_role="sol",
-        shards_per_pod=2,
-        include_scout=True,
         execution=ExecutionConfig(disable_verifier=True),
+        stages=[
+            TrialStage(
+                name="prep",
+                role="sonnet",
+                prompt="Build context map.",
+                outputs=[StepOutput(path="/outputs/context.md", required=True)],
+            ),
+            PodMapStage(
+                name="map",
+                items=[
+                    ShardItem(id="s1", prompt="Analyze s1"),
+                    ShardItem(id="s2", prompt="Analyze s2"),
+                    ShardItem(id="s3", prompt="Analyze s3"),
+                    ShardItem(id="s4", prompt="Analyze s4"),
+                ],
+                shards_per_pod=2,
+                participant_roles=["sol", "sonnet"],
+            ),
+            CommandStage(name="merge", command=merge_cmd),
+            TrialStage(
+                name="reduce",
+                role="sol",
+                depends_on=["merge"],
+                inputs=[
+                    StageInput(
+                        from_stage="merge",
+                        artifact="merged.json",
+                        mount_as="/inputs/merged.json",
+                    )
+                ],
+                outputs=[StepOutput(path="/outputs/result.json", required=True)],
+                prompt="Reduce `/inputs/merged.json` to `/outputs/result.json`.",
+            ),
+        ],
     )
 
     fake_runner = FakeTrialRunner()
@@ -187,27 +234,22 @@ async def test_executor_end_to_end_and_promote_prod_to_eval(tmp_path: Path):
     assert manifest.status == "succeeded"
     assert manifest.verifier_skipped is True
     assert all(c["disable_verifier"] is True for c in fake_runner.calls)
-    assert set(manifest.stages.keys()) == {
-        "scout",
-        "specialist_pods",
-        "merge_shards",
-        "chief_editor",
-    }
-    assert manifest.stages["merge_shards"].kind == "command"
-    assert manifest.stages["merge_shards"].cost_usd == 0.0
+    assert set(manifest.stages.keys()) == {"prep", "map", "merge", "reduce"}
+    assert manifest.stages["merge"].kind == "command"
+    assert manifest.stages["merge"].cost_usd == 0.0
     assert (run_dir / "run-manifest.json").is_file()
     assert WorkflowRunManifest.load(run_dir / "run-manifest.json").total_cost_usd > 0
 
-    # Now promote this production run to a Harbor eval task!
+    # Promote this production run to a Harbor eval task
     eval_dir = promote_run_to_eval(
         run_dir=run_dir,
         output_dir=tmp_path / "promoted_eval",
         verifier=VerifierSpec(
-            required_artifacts=["/outputs/final_report.json"],
+            required_artifacts=["/outputs/result.json"],
             json_schemas={
-                "/outputs/final_report.json": {
+                "/outputs/result.json": {
                     "type": "object",
-                    "required": ["verified_bugs"],
+                    "required": ["items"],
                 }
             },
         ),
@@ -216,8 +258,7 @@ async def test_executor_end_to_end_and_promote_prod_to_eval(tmp_path: Path):
     assert Task.is_valid_dir(eval_dir, disable_verification=False) is True
     assert (eval_dir / "tests" / "test.sh").is_file()
     assert (eval_dir / "provenance.json").is_file()
-    # Frozen merged_shards.json from the prod run is baked into the eval environment!
-    frozen = list((eval_dir / "environment" / "_flotilla_assets").glob("*merged_shards.json"))
+    frozen = list((eval_dir / "environment" / "_flotilla_assets").glob("*merged.json"))
     assert len(frozen) == 1
     eval_cfg = FlotillaTaskConfig.from_toml_file(eval_dir / "task.toml")
     assert eval_cfg.verifier.disable is False
