@@ -1,12 +1,13 @@
 """Focused Harbor task materializer for `flotilla compile` and `flotilla promote`.
 
-- Prompts-only DAGs emit zero Dockerfile and zero docker-compose.yaml (uses `docker_image`).
-- Multi-container pods & pure swarms emit a minimal `environment/docker-compose.yaml` with
-  isolated containers (zero global shared volumes when `transport='host_relay'`).
-- Live prod execution does NOT bake inter-step inputs into Dockerfiles (they are uploaded at
-  runtime via `ServiceEnvironment.upload_file`).
-- Eval promotion (`extra_staged_dirs`) freezes snapshotted inputs read-only into
-  `environment/_flotilla_assets/` + `Dockerfile` + `tests/test.sh`.
+- Prompts-only single-container tasks emit zero Dockerfile and zero docker-compose.yaml.
+- Image-only multi-container swarms/pods KEEP `environment.docker_image` set so Harbor
+  selects `docker-compose-prebuilt.yaml` + our `docker-compose.yaml` (never triggers
+  `docker compose build` on a nonexistent Dockerfile).
+- Sensitive env vars are templatized via Harbor's `templatize_sensitive_env` before
+  serializing `task.toml`.
+- Auto-generated schema verifiers explicitly FAIL if `jsonschema` is unavailable rather
+  than silently passing unvalidated outputs.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Any
 
 import yaml
 from harbor.models.task.task import Task
+from harbor.models.trial.config import templatize_sensitive_env
 
 from flotilla.models.dag import (
     FlotillaTaskConfig,
@@ -29,8 +31,51 @@ from flotilla.models.run import EnvironmentSpec, ServiceSpec, VerifierSpec
 from flotilla.settings import FlotillaSettings
 
 
-def _slug(value: str) -> str:
+def slugify(value: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in value).strip("-") or "task"
+
+
+def sanitize_task_config_secrets(config: FlotillaTaskConfig) -> FlotillaTaskConfig:
+    """Return a copy of `config` with sensitive env values templatized/redacted for disk."""
+    safe_env = templatize_sensitive_env(config.environment.env)
+    safe_agents = {
+        name: spec.model_copy(update={"env": templatize_sensitive_env(spec.env)})
+        for name, spec in config.agents.items()
+    }
+    safe_steps = []
+    for step in config.steps:
+        step_upd: dict[str, Any] = {}
+        if step.agent_spec is not None:
+            step_upd["agent_spec"] = step.agent_spec.model_copy(
+                update={"env": templatize_sensitive_env(step.agent_spec.env)}
+            )
+        if step.agent_override is not None:
+            step_upd["agent_override"] = step.agent_override.model_copy(
+                update={"env": templatize_sensitive_env(step.agent_override.env)}
+            )
+        if step.participants:
+            safe_peers = []
+            for p in step.participants:
+                p_upd: dict[str, Any] = {}
+                if p.agent_override is not None:
+                    p_upd["agent_override"] = p.agent_override.model_copy(
+                        update={"env": templatize_sensitive_env(p.agent_override.env)}
+                    )
+                if hasattr(p.agent, "env"):
+                    p_upd["agent"] = p.agent.model_copy(  # type: ignore[union-attr]
+                        update={"env": templatize_sensitive_env(p.agent.env)}  # type: ignore[union-attr]
+                    )
+                safe_peers.append(p.model_copy(update=p_upd) if p_upd else p)
+            step_upd["participants"] = safe_peers
+        safe_steps.append(step.model_copy(update=step_upd) if step_upd else step)
+
+    return config.model_copy(
+        update={
+            "environment": config.environment.model_copy(update={"env": safe_env}),
+            "agents": safe_agents,
+            "steps": safe_steps,
+        }
+    )
 
 
 def render_auto_verifier_script(verifier: VerifierSpec) -> str:
@@ -65,27 +110,27 @@ if schemas:
     try:
         import jsonschema
     except ImportError:
+        errors.append(
+            "Schema verification requires the 'jsonschema' Python package in the container; "
+            "refusing to silently pass unvalidated JSON."
+        )
         jsonschema = None
 
-    for rel, schema in schemas.items():
-        p = Path(rel)
-        if not p.exists():
-            errors.append(f"Missing schema-checked artifact: {{rel}}")
-            continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception as exc:
-            errors.append(f"Invalid JSON in {{rel}}: {{exc}}")
-            continue
-        if jsonschema is not None:
+    if jsonschema is not None:
+        for rel, schema in schemas.items():
+            p = Path(rel)
+            if not p.exists():
+                errors.append(f"Missing schema-checked artifact: {{rel}}")
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"Invalid JSON in {{rel}}: {{exc}}")
+                continue
             try:
                 jsonschema.validate(instance=data, schema=schema)
             except jsonschema.ValidationError as exc:
                 errors.append(f"Schema validation failed for {{rel}}: {{exc.message}}")
-        elif isinstance(data, dict):
-            for req in schema.get("required", []):
-                if req not in data:
-                    errors.append(f"Missing required key '{{req}}' in {{rel}}")
 
 reward_path = Path("/logs/verifier/reward.txt")
 if errors:
@@ -138,14 +183,14 @@ def _generate_compose_dict(
 
         entry["command"] = svc.command or ["sh", "-c", "sleep infinity"]
         entry["working_dir"] = svc.workdir or env_spec.workdir or "/workspace"
-        merged_env = {**env_spec.env, **svc.env}
+        merged_env = templatize_sensitive_env({**env_spec.env, **svc.env})
         if merged_env:
             entry["environment"] = merged_env
 
         if shared_board_rooms:
             entry["volumes"] = []
             for room_id, mount_path in shared_board_rooms:
-                vol_name = f"flotilla_board_{_slug(room_id).replace('-', '_').replace('.', '_')}"
+                vol_name = f"flotilla_board_{slugify(room_id).replace('-', '_').replace('.', '_')}"
                 volumes[vol_name] = {}
                 entry["volumes"].append(f"{vol_name}:{mount_path.rstrip('/')}/{room_id}")
 
@@ -176,15 +221,18 @@ def _materialize_environment(
     needs_dockerfile = env_spec.dockerfile is not None or needs_assets
     needs_env_dir = needs_compose or needs_dockerfile or env_spec.context_dir is not None
 
+    # Critical Harbor 0.27.0 invariant: keep `docker_image` populated when there is NO local
+    # Dockerfile (even with `docker-compose.yaml`), so Harbor picks `docker-compose-prebuilt.yaml`
+    # instead of `docker-compose-build.yaml` (which requires `environment/Dockerfile`).
     env_section = TaskEnvironmentSection(
-        docker_image=None if (needs_dockerfile or needs_compose) else env_spec.docker_image,
+        docker_image=None if needs_dockerfile else (env_spec.docker_image or "python:3.12-slim"),
         cpus=env_spec.cpus,
         memory_mb=env_spec.memory_mb,
         storage_mb=env_spec.storage_mb,
         gpus=env_spec.gpus,
         network_mode=env_spec.network_mode,
         allowed_hosts=env_spec.allowed_hosts,
-        env=dict(env_spec.env),
+        env=templatize_sensitive_env(dict(env_spec.env)),
         workdir=env_spec.workdir,
     )
 
@@ -249,6 +297,7 @@ def _materialize_environment(
         for svc_name in sorted(required_services):
             services.setdefault(svc_name, ServiceSpec())
         if "main" not in services:
+            # Harbor's compose overlay always expects a `main` service.
             services = {"main": ServiceSpec(), **services}
         for svc in services.values():
             if svc.dockerfile is not None:
@@ -281,6 +330,7 @@ class FlotillaCompiler:
         env_spec: EnvironmentSpec | None = None,
         verifier: VerifierSpec | None = None,
         extra_staged_dirs: list[tuple[Path, str]] | None = None,
+        mark_flotilla_engine: bool = True,
     ) -> Path:
         """Materialize a `FlotillaTaskConfig` into a Harbor-valid task directory."""
         plan = config.plan()
@@ -313,14 +363,23 @@ class FlotillaCompiler:
         )
 
         disable_verifier = verifier is None or not verifier.enabled
-        compiled_cfg = config.model_copy(
-            update={
-                "environment": env_section,
-                "verifier": TaskVerifierSection(
-                    timeout_sec=verifier.timeout_sec if verifier else config.verifier.timeout_sec,
-                    disable=disable_verifier,
-                ),
-            }
+        meta = dict(config.metadata)
+        if mark_flotilla_engine:
+            meta["flotilla_engine"] = True
+
+        compiled_cfg = sanitize_task_config_secrets(
+            config.model_copy(
+                update={
+                    "metadata": meta,
+                    "environment": env_section,
+                    "verifier": TaskVerifierSection(
+                        timeout_sec=verifier.timeout_sec
+                        if verifier
+                        else config.verifier.timeout_sec,
+                        disable=disable_verifier,
+                    ),
+                }
+            )
         )
 
         if compiled_cfg.steps:

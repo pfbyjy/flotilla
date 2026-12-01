@@ -1,8 +1,12 @@
 """Standalone per-service environment adapter wrapping Harbor's BaseEnvironment.
 
-Provides container-scoped exec, portable upload/download across Compose services
-(including remote backends like Modal and Daytona), and ContextVar-isolated
-default_user / exec env overlays so concurrent steps never clobber each other.
+Fixes two critical real-Harbor issues:
+1. Harbor's `service_exec()` intentionally does NOT apply `BaseEnvironment._exec_env_overlays`
+   on non-main containers. `ServiceEnvironment` maintains its own per-task `ContextVar` overlay
+   and merges it explicitly into the `env=` dict passed to `service_exec()` so sidecar swarm
+   peers reliably receive credentials and `FLOTILLA_*` room identity.
+2. Uses pure POSIX `sh` + `base64 -d` (not `python3`) for container uploads so non-Python
+   images like `node:22-slim`, `rust:1.85-slim`, and `alpine` work out of the box.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ import contextlib
 import io
 import shlex
 import tarfile
+import uuid
 from collections.abc import Generator
 from contextvars import ContextVar
 from pathlib import Path
@@ -20,7 +25,7 @@ from typing import Any
 
 from harbor.environments.base import BaseEnvironment, ExecResult
 
-_MAX_INLINE_B64_BYTES = 48_000
+_MAX_INLINE_B64_CHARS = 32_000
 
 
 class ServiceEnvironment:
@@ -36,6 +41,10 @@ class ServiceEnvironment:
         self._default_user_var: ContextVar[str | int | None] = ContextVar(
             f"flotilla_default_user_{self._service}_{id(self)}",
             default=None,
+        )
+        self._env_overlays: ContextVar[tuple[dict[str, str], ...]] = ContextVar(
+            f"flotilla_exec_env_{self._service}_{id(self)}",
+            default=(),
         )
 
     @property
@@ -68,12 +77,26 @@ class ServiceEnvironment:
 
     @contextlib.contextmanager
     def scoped_exec_env(self, env: dict[str, str]) -> Generator[None, None, None]:
-        """Delegate per-task env overlay to Harbor's ContextVar-backed scoped_exec_env."""
+        """Per-task env overlay forwarded explicitly to BOTH `exec()` and `service_exec()`."""
         if not env:
             yield
             return
-        with self._base.scoped_exec_env(env):
+        token = self._env_overlays.set((*self._env_overlays.get(), dict(env)))
+        try:
             yield
+        finally:
+            self._env_overlays.reset(token)
+
+    def _merge_scoped_env(self, env: dict[str, str] | None) -> dict[str, str] | None:
+        overlays = self._env_overlays.get()
+        if not overlays and not env:
+            return env
+        merged: dict[str, str] = {}
+        for ov in overlays:
+            merged.update(ov)
+        if env:
+            merged.update(env)
+        return merged
 
     async def exec(
         self,
@@ -85,11 +108,12 @@ class ServiceEnvironment:
         user: str | int | None = None,
     ) -> ExecResult:
         effective_user = user if user is not None else self.default_user
+        merged_env = self._merge_scoped_env(env)
         if self.is_main:
             return await self._base.exec(
                 command,
                 cwd=cwd,
-                env=env,
+                env=merged_env,
                 timeout_sec=timeout_sec,
                 user=effective_user,
             )
@@ -97,7 +121,7 @@ class ServiceEnvironment:
             command,
             service=self._service,
             cwd=cwd,
-            env=env,
+            env=merged_env,
             timeout_sec=timeout_sec,
             user=effective_user,
         )
@@ -109,21 +133,14 @@ class ServiceEnvironment:
         *,
         mode: str | None = None,
     ) -> None:
-        """Upload raw bytes to `target_path` inside this service container."""
+        """Upload raw bytes to `target_path` using pure POSIX `sh` + `base64 -d` (no python3)."""
         parent = str(Path(target_path).parent)
         await self.exec(f"mkdir -p {shlex.quote(parent)}")
 
         encoded = base64.b64encode(data).decode("ascii")
         quoted_target = shlex.quote(target_path)
-        if len(encoded) <= _MAX_INLINE_B64_BYTES:
-            cmd = (
-                "python3 -c "
-                + shlex.quote(
-                    "import base64, sys; "
-                    "open(sys.argv[1], 'wb').write(base64.b64decode(sys.argv[2]))"
-                )
-                + f" {quoted_target} {shlex.quote(encoded)}"
-            )
+        if len(encoded) <= _MAX_INLINE_B64_CHARS:
+            cmd = f"printf '%s' {shlex.quote(encoded)} | base64 -d > {quoted_target}"
             res = await self.exec(cmd)
             if res.return_code != 0:
                 raise RuntimeError(
@@ -131,29 +148,20 @@ class ServiceEnvironment:
                     f"{res.stderr or res.stdout}"
                 )
         else:
-            # Chunked base64 write so large files never exceed ARG_MAX on any backend.
-            tmp_b64 = f"{target_path}.flotilla.b64"
+            tmp_b64 = f"{target_path}.flotilla.{uuid.uuid4().hex[:8]}.b64"
             quoted_tmp = shlex.quote(tmp_b64)
             await self.exec(f": > {quoted_tmp}")
-            for i in range(0, len(encoded), _MAX_INLINE_B64_BYTES):
-                chunk = encoded[i : i + _MAX_INLINE_B64_BYTES]
-                res = await self.exec(f"printf %s {shlex.quote(chunk)} >> {quoted_tmp}")
+            for i in range(0, len(encoded), _MAX_INLINE_B64_CHARS):
+                chunk = encoded[i : i + _MAX_INLINE_B64_CHARS]
+                res = await self.exec(f"printf '%s' {shlex.quote(chunk)} >> {quoted_tmp}")
                 if res.return_code != 0:
                     raise RuntimeError(
                         f"Chunked upload failed for {target_path} on '{self._service}': "
                         f"{res.stderr or res.stdout}"
                     )
-            decode_cmd = (
-                "python3 -c "
-                + shlex.quote(
-                    "import base64, os, sys; "
-                    "raw = open(sys.argv[1], 'rb').read(); "
-                    "open(sys.argv[2], 'wb').write(base64.b64decode(raw)); "
-                    "os.remove(sys.argv[1])"
-                )
-                + f" {quoted_tmp} {quoted_target}"
+            res = await self.exec(
+                f"base64 -d < {quoted_tmp} > {quoted_target} && rm -f {quoted_tmp}"
             )
-            res = await self.exec(decode_cmd)
             if res.return_code != 0:
                 raise RuntimeError(
                     f"Decode failed for {target_path} on '{self._service}': "
@@ -161,7 +169,11 @@ class ServiceEnvironment:
                 )
 
         if mode:
-            await self.exec(f"chmod {shlex.quote(mode)} {quoted_target}")
+            res = await self.exec(f"chmod {shlex.quote(mode)} {quoted_target}")
+            if res.return_code != 0:
+                raise RuntimeError(
+                    f"chmod failed for {target_path} on '{self._service}': {res.stderr or res.stdout}"
+                )
 
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         src = Path(source_path)
@@ -182,8 +194,8 @@ class ServiceEnvironment:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             for item in sorted(src.rglob("*")):
-                tar.add(item, arcname=str(item.relative_to(src)))
-        tmp_tar = f"/tmp/flotilla_upload_{abs(hash((self._service, target_dir)))}.tar.gz"
+                tar.add(item, arcname=str(item.relative_to(src)), recursive=False)
+        tmp_tar = f"/tmp/flotilla_upload_{uuid.uuid4().hex[:12]}.tar.gz"
         await self.upload_bytes(buf.getvalue(), tmp_tar)
         res = await self.exec(
             f"mkdir -p {shlex.quote(target_dir)} && "
@@ -253,5 +265,4 @@ class ServiceEnvironment:
         )
 
     def __getattr__(self, name: str) -> Any:
-        """Forward read-only Harbor environment attributes (os, capabilities, etc.)."""
         return getattr(self._base, name)

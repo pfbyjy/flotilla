@@ -6,7 +6,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from harbor.models.environment_type import EnvironmentType
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ModelUsageRecord(BaseModel):
@@ -70,6 +71,16 @@ class EnvironmentSpec(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     assets: list[AssetMount] = Field(default_factory=list)
     services: dict[str, ServiceSpec] = Field(default_factory=dict)
+
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, v: str) -> str:
+        valid = {e.value for e in EnvironmentType}
+        if v not in valid:
+            raise ValueError(
+                f"Unknown Harbor environment provider '{v}'. Valid examples: docker, modal, daytona, podman."
+            )
+        return v
 
     def resolve_paths(self, base_dir: Path | None) -> EnvironmentSpec:
         """Resolve relative Dockerfile, context, compose, and asset paths against `base_dir`."""
@@ -149,11 +160,16 @@ class NodeRecord(BaseModel):
 
     name: str
     kind: Literal["agent", "swarm", "dag", "harbor_task", "pod"]
-    status: Literal["succeeded", "failed"]
+    status: Literal["succeeded", "failed", "skipped"]
+    quorum_tolerated: bool = Field(
+        default=False,
+        description="True when a failed child node belonged to a map/pod_map that still met quorum.",
+    )
     started_at: datetime
     finished_at: datetime
     prompt: str | None = None
     source_task_dir: str | None = None
+    snapshot_task_dir: str | None = None
     task_toml: str | None = None
     environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
     agent_name: str | None = None

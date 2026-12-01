@@ -64,6 +64,7 @@ class FakeSandboxBackend:
         *,
         task_dir: Path,
         trial_dir: Path,
+        trial_name: str,
         agent_config: HarborAgentConfig,
         environment_provider: str,
         disable_verifier: bool,
@@ -74,7 +75,6 @@ class FakeSandboxBackend:
         node_name = cfg.metadata.get("flotilla_node", task_dir.name)
         kind = cfg.metadata.get("kind", "harbor_task")
 
-        # Crucial check: single-container live prod agent runs NEVER build a Dockerfile just to pass inputs!
         if kind == "agent":
             assert not (task_dir / "environment" / "Dockerfile").exists(), (
                 f"Live prod agent '{node_name}' should stage inputs at runtime via StepFile, "
@@ -84,10 +84,13 @@ class FakeSandboxBackend:
         self.calls.append(
             {
                 "node": node_name,
+                "trial_name": trial_name,
                 "kind": kind,
                 "agent": agent_config.name,
                 "model": agent_config.model_name,
                 "docker_image": cfg.environment.docker_image,
+                "network_mode": cfg.environment.network_mode,
+                "allowed_hosts": cfg.environment.allowed_hosts,
                 "provider": environment_provider,
                 "disable_verifier": disable_verifier,
                 "step_files": [f.mount_as for s in cfg.steps for f in s.files],
@@ -390,3 +393,90 @@ jobs:
 """
     with pytest.raises(DagValidationError, match="unknown environment"):
         Workflow.model_validate_yaml(bad_yaml).validate_workflow()
+
+
+async def test_p0_regressions_trial_names_dag_env_secrets_quorum_and_safe_promote(tmp_path: Path):
+    import pytest
+
+    # 1. Two separate runs with identical job name produce distinct Harbor trial names
+    b1 = FakeSandboxBackend()
+    async with Flotilla.run("run-a", run_dir=tmp_path / "r1", backend=b1) as r1:
+        await r1.agent("scout", prompt="hi")
+    async with Flotilla.run("run-b", run_dir=tmp_path / "r2", backend=b1) as r2:
+        await r2.agent("scout", prompt="hi")
+    assert b1.calls[0]["trial_name"] != b1.calls[1]["trial_name"]
+
+    # 2. Run.dag() preserves task.toml's own docker_image, network_mode, and allowed_hosts
+    dag_file = tmp_path / "restricted.toml"
+    dag_file.write_text(
+        """
+schema_version = "1.4"
+[environment]
+docker_image = "alpine:3.20"
+network_mode = "allowlist"
+allowed_hosts = ["api.openai.com"]
+
+[[steps]]
+name = "s1"
+prompt = "do work"
+""",
+        encoding="utf-8",
+    )
+    b2 = FakeSandboxBackend()
+    async with Flotilla.run("dag-env", run_dir=tmp_path / "r_dag", backend=b2) as r:
+        await r.dag(dag_file)
+    assert b2.calls[0]["docker_image"] == "alpine:3.20"
+    assert b2.calls[0]["network_mode"] == "allowlist"
+    assert b2.calls[0]["allowed_hosts"] == ["api.openai.com"]
+
+    # 3. Secrets in AgentSpec.env are scrubbed in run-manifest.json and never copied across nodes
+    secret_val = "sk-super-secret-value-12345"
+    agents = {
+        "secret_agent": AgentSpec(
+            harness="codex",
+            model="openai/gpt-6.2-sol",
+            env={"OPENAI_API_KEY": secret_val},
+        ),
+        "clean_agent": AgentSpec(harness="claude-code", model="anthropic/claude-sonnet-5-5"),
+    }
+    b3 = FakeSandboxBackend()
+    sec_run_dir = tmp_path / "r_sec"
+    async with Flotilla.run("sec", run_dir=sec_run_dir, backend=b3, agents=agents) as r:
+        await r.agent("uses_secret", prompt="hi", agent="secret_agent")
+        await r.agent("uses_clean", prompt="hi", agent="clean_agent")
+    raw_manifest = (sec_run_dir / "run-manifest.json").read_text(encoding="utf-8")
+    assert secret_val not in raw_manifest
+    loaded_manifest = RunManifest.load(sec_run_dir / "run-manifest.json")
+    clean_toml = loaded_manifest.get_node("uses_clean").task_toml or ""
+    assert "secret_agent" not in clean_toml
+
+    # 4. promote_run_to_eval rejects overlapping --out before deleting anything!
+    with pytest.raises(ValueError, match="overlaps"):
+        promote_run_to_eval(
+            run_dir=sec_run_dir,
+            output_dir=sec_run_dir,
+            verifier=VerifierSpec(required_artifacts=["/outputs/summary.json"]),
+        )
+    assert (sec_run_dir / "run-manifest.json").is_file()
+
+    # 5. Matrix quorum satisfied (2 of 3) yields manifest.status == "succeeded" (CLI exit 0)
+    class FlakyItemBackend(FakeSandboxBackend):
+        async def execute_trial(self, **kwargs):
+            out = await super().execute_trial(**kwargs)
+            if "fail-me" in kwargs["trial_name"]:
+                out.status = "failed"
+                out.error = "simulated 429"
+            return out
+
+    b4 = FlakyItemBackend()
+    q_run_dir = tmp_path / "r_quorum"
+    async with Flotilla.run("quorum-run", run_dir=q_run_dir, backend=b4) as r:
+        mres = await r.map(
+            "shards",
+            [{"id": "ok-1"}, {"id": "fail-me"}, {"id": "ok-2"}],
+            prompt="Run ${{ matrix.id }}",
+            min_succeeded=2,
+        )
+        assert mres.ok
+    q_manifest = RunManifest.load(q_run_dir / "run-manifest.json")
+    assert q_manifest.status == "succeeded"

@@ -396,6 +396,8 @@ class FlotillaTaskConfig(BaseModel):
         return tomli_w.dumps(strip_none(raw))
 
     def has_dag_features(self) -> bool:
+        if self.metadata.get("flotilla_engine"):
+            return True
         if self.agents or self.pools:
             return True
         if self.execution.max_parallel_steps is not None or self.execution.per_provider_concurrency:

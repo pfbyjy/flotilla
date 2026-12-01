@@ -64,8 +64,10 @@ def validate(
     ),
 ) -> None:
     """Validate a workflow.yml/.toml, task.toml DAG, or standard Harbor task directory."""
+    base_dir: Path | None = None
     if ":" in target and not Path(target).exists():
         loaded: Any = _load_python_attr(target)
+        base_dir = Path(target.rsplit(":", 1)[0]).resolve().parent
         if callable(loaded) and not isinstance(loaded, (Workflow, FlotillaTaskConfig)):
             loaded = loaded()
     else:
@@ -75,6 +77,7 @@ def validate(
             if not cfg_path.is_file():
                 raise typer.BadParameter(f"Directory '{p}' does not contain task.toml")
             loaded = _load_spec_file(cfg_path)
+            base_dir = p.resolve()
             if isinstance(loaded, FlotillaTaskConfig) and not loaded.has_dag_features():
                 ok_exec = Task.is_valid_dir(p, disable_verification=True)
                 ok_eval = Task.is_valid_dir(p, disable_verification=False)
@@ -87,11 +90,32 @@ def validate(
                 return
         elif p.is_file():
             loaded = _load_spec_file(p)
+            base_dir = p.resolve().parent
         else:
             raise typer.BadParameter(f"Target not found: {target}")
 
     if isinstance(loaded, Workflow):
         plan = loaded.validate_workflow()
+        if base_dir is not None:
+            for env_name, espec in loaded.environments.items():
+                resolved_e = espec.resolve_paths(base_dir)
+                if resolved_e.dockerfile and not resolved_e.dockerfile.is_file():
+                    raise typer.BadParameter(
+                        f"Environment '{env_name}' dockerfile not found: {resolved_e.dockerfile}"
+                    )
+            for jid, job in loaded.jobs.items():
+                if job.uses is not None and "${{" not in str(job.uses):
+                    up = job.uses if job.uses.is_absolute() else (base_dir / job.uses).resolve()
+                    if not up.exists():
+                        raise typer.BadParameter(f"Job '{jid}' uses path not found: {up}")
+                if job.prompt_file is not None:
+                    pf = (
+                        job.prompt_file
+                        if job.prompt_file.is_absolute()
+                        else (base_dir / job.prompt_file).resolve()
+                    )
+                    if not pf.is_file():
+                        raise typer.BadParameter(f"Job '{jid}' prompt_file not found: {pf}")
         console.print(f"[bold green]Valid Workflow:[/bold green] {loaded.name}")
         table = Table(title="Job Execution Waves")
         table.add_column("Wave", style="cyan")

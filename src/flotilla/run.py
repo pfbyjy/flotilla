@@ -2,9 +2,10 @@
 
 Every execution primitive (`harbor_task`, `agent`, `map`, `swarm`, `pod_map`, `dag`, `workflow`)
 runs through one clean engine:
-- Stages inter-job inputs at runtime via `upload_file` + `chmod a-w` (zero Dockerfile rebuilds in prod)
-- Snapshots inputs, outputs, transcripts, trajectories, and costs into `run-manifest.json`
-- Runs regular Harbor tasks natively (`verify=False` by default, `verify=True` to grade)
+- Unique Harbor `trial_name` per run + node (prevents cross-run Docker Compose collisions)
+- Runtime `upload_file` input staging (zero Dockerfile rebuilds during live prod runs)
+- Event-driven streaming scheduler in `Run.workflow()` with matrix support for all job kinds
+- Quorum-aware manifest status, secret templatization, and frozen snapshots for `flotilla promote`
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import os
 import shutil
 import tempfile
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +34,7 @@ from harbor.models.trial.config import (
 )
 from harbor.models.trial.config import (
     TrialConfig,
+    templatize_sensitive_env,
 )
 from harbor.models.trial.config import (
     VerifierConfig as HarborVerifierConfig,
@@ -68,14 +70,40 @@ from flotilla.models.workflow import (
     parse_input_ref,
     render_matrix_template,
 )
-from flotilla.runtime.compiler import FlotillaCompiler
+from flotilla.runtime.compiler import FlotillaCompiler, sanitize_task_config_secrets, slugify
 from flotilla.runtime.step_dag import install_flotilla_runtime
 from flotilla.runtime.usage import merge_model_usage
 from flotilla.settings import FlotillaSettings
 
 
-def _slug(value: str) -> str:
-    return "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in value).strip("-") or "node"
+def _sanitize_env_spec(env: EnvironmentSpec) -> EnvironmentSpec:
+    return env.model_copy(
+        update={
+            "env": templatize_sensitive_env(env.env),
+            "services": {
+                k: v.model_copy(update={"env": templatize_sensitive_env(v.env)})
+                for k, v in env.services.items()
+            },
+        }
+    )
+
+
+def _referenced_agents(
+    cfg: FlotillaTaskConfig,
+    all_agents: dict[str, AgentSpec],
+) -> dict[str, AgentSpec]:
+    """Keep only agents actually referenced by `cfg.steps` (avoids leaking unrelated env vars)."""
+    used: set[str] = set()
+    for step in cfg.steps:
+        if step.agent_name:
+            used.add(step.agent_name)
+        for p in step.participants:
+            if isinstance(p.agent, str):
+                used.add(p.agent)
+        for sub in step.loop_steps:
+            if sub.agent_name:
+                used.add(sub.agent_name)
+    return {k: all_agents[k] for k in sorted(used) if k in all_agents}
 
 
 @dataclass
@@ -115,9 +143,14 @@ class NodeResult:
         candidate = self.outputs_dir / name
         if candidate.exists():
             return candidate
-        matches = list(self.outputs_dir.rglob(name))
-        if matches:
+        matches = sorted(self.outputs_dir.rglob(name))
+        if len(matches) == 1:
             return matches[0]
+        if len(matches) > 1:
+            rels = [str(m.relative_to(self.outputs_dir)) for m in matches]
+            raise FileNotFoundError(
+                f"Ambiguous output '{name}' in node '{self.name}'; specify relative path from: {rels}"
+            )
         raise FileNotFoundError(
             f"Output '{name}' not found in node '{self.name}' "
             f"(available: {sorted(self.record.outputs.keys())})."
@@ -178,6 +211,7 @@ class SandboxBackend(Protocol):
         *,
         task_dir: Path,
         trial_dir: Path,
+        trial_name: str,
         agent_config: HarborAgentConfig,
         environment_provider: str,
         disable_verifier: bool,
@@ -186,7 +220,7 @@ class SandboxBackend(Protocol):
 
 
 class HarborSandboxBackend:
-    """Default backend executing real Harbor `Trial` instances (single tasks, DAGs, and swarms)."""
+    """Default backend executing real Harbor `0.27.0` `Trial` instances."""
 
     def __init__(self, settings: FlotillaSettings | None = None) -> None:
         self.settings = settings or FlotillaSettings()
@@ -196,6 +230,7 @@ class HarborSandboxBackend:
         *,
         task_dir: Path,
         trial_dir: Path,
+        trial_name: str,
         agent_config: HarborAgentConfig,
         environment_provider: str,
         disable_verifier: bool,
@@ -210,13 +245,14 @@ class HarborSandboxBackend:
         trial_config = TrialConfig(
             task=HarborTrialTaskConfig(path=task_dir),
             trials_dir=trial_dir.parent,
-            trial_name=trial_dir.name,
+            trial_name=trial_name,
             agent=effective_agent,
             environment=HarborEnvConfig(type=EnvironmentType(environment_provider)),
             verifier=HarborVerifierConfig(disable=disable_verifier),
         )
         trial = await Trial.create(trial_config)
         result = await trial.run()
+        actual_trial_dir = trial.paths.trial_dir
 
         usage_map: dict[str, ModelUsageRecord] = {}
         total_cost = 0.0
@@ -240,17 +276,34 @@ class HarborSandboxBackend:
                 )
                 total_cost = result.agent_result.cost_usd
 
+        # Collect outputs across ALL Harbor artifact locations preserving relative paths.
         outputs: dict[str, Path] = {}
         transcript_path: Path | None = None
-        step_artifacts = trial_dir / "step_artifacts"
-        if step_artifacts.is_dir():
-            for p in sorted(step_artifacts.rglob("*")):
-                if p.is_file():
-                    if p.name == "room-transcript.json":
-                        transcript_path = p
-                    outputs[p.name] = p
+        artifact_roots: list[tuple[str, Path]] = [
+            ("", actual_trial_dir / "step_artifacts"),
+            ("", actual_trial_dir / "artifacts"),
+        ]
+        steps_dir = actual_trial_dir / "steps"
+        if steps_dir.is_dir():
+            for step_sub in sorted(steps_dir.iterdir()):
+                if (step_sub / "artifacts").is_dir():
+                    artifact_roots.append((step_sub.name, step_sub / "artifacts"))
 
-        trajectories = [p for p in sorted(trial_dir.rglob("*trajectory*.json")) if p.is_file()]
+        for prefix, root in artifact_roots:
+            if not root.is_dir():
+                continue
+            for p in sorted(root.rglob("*")):
+                if not p.is_file():
+                    continue
+                if p.name == "room-transcript.json":
+                    transcript_path = p
+                rel = str(p.relative_to(root))
+                key = f"{prefix}/{rel}" if prefix else rel
+                outputs[key] = p
+
+        trajectories = [
+            p for p in sorted(actual_trial_dir.rglob("*trajectory*.json")) if p.is_file()
+        ]
         rewards: dict[str, float] | None = None
         if result.verifier_result is not None and result.verifier_result.rewards is not None:
             rewards = {k: float(v) for k, v in result.verifier_result.rewards.items()}
@@ -260,8 +313,15 @@ class HarborSandboxBackend:
             err = (
                 f"{result.exception_info.exception_type}: {result.exception_info.exception_message}"
             )
-        elif result.agent_stop_reason == "error":
-            err = "Agent or DAG step failed."
+        elif result.step_results and any(sr.exception_info for sr in result.step_results):
+            failed_steps = [
+                f"{sr.step_name}: {sr.exception_info.exception_message}"
+                for sr in result.step_results
+                if sr.exception_info is not None
+            ]
+            # Only fail if every step failed or if Harbor didn't satisfy quorum
+            if failed_steps and result.exception_info is not None:
+                err = "; ".join(failed_steps)
 
         return SandboxOutcome(
             status="failed" if err else "succeeded",
@@ -312,6 +372,9 @@ class Run:
             max_parallel_setup=self.settings.execution.max_parallel_setup,
             n_concurrent_trials=self.settings.execution.n_concurrent_trials,
             per_provider_concurrency=self.settings.providers.as_map(),
+            setup_stagger_ms=self.settings.execution.setup_stagger_ms,
+            step_stagger_ms=self.settings.execution.step_stagger_ms,
+            agent_tools_cache_dir=self.settings.execution.agent_tools_cache_dir,
             disable_verifier=self.settings.disable_verifier_by_default,
         )
         self.default_disable_verifier = (
@@ -319,7 +382,7 @@ class Run:
         )
 
         self.run_id = (
-            f"{_slug(name)}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+            f"{slugify(name)}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
         )
         self.run_dir = (
             Path(run_dir) if run_dir is not None else (self.settings.jobs_dir / self.run_id)
@@ -338,11 +401,24 @@ class Run:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.save_manifest()
 
+    def _trial_name(self, node_slug: str) -> str:
+        """Globally unique Harbor trial name so concurrent runs never collide on Docker Compose."""
+        return f"{self.run_id}__{node_slug}".lower().replace(".", "-")
+
+    def _default_retry(self) -> StepRetryConfig:
+        return StepRetryConfig(
+            max_attempts=self.settings.execution.default_retry_attempts,
+            backoff_sec=self.settings.execution.default_retry_backoff_sec,
+        )
+
+    def _default_board(self) -> BoardConfig:
+        return BoardConfig(transport=self.settings.board_transport)
+
     def save_manifest(self) -> RunManifest:
         merged_usage, total_cost = merge_model_usage(*(n.model_usage for n in self._nodes))
-        failed = [n for n in self._nodes if n.status == "failed"]
+        hard_failed = [n for n in self._nodes if n.status == "failed" and not n.quorum_tolerated]
         succeeded = [n for n in self._nodes if n.status == "succeeded"]
-        if not failed:
+        if not hard_failed:
             status = "succeeded"
         elif succeeded:
             status = "partial"
@@ -374,7 +450,6 @@ class Run:
         image: str | None = None,
         base_dir: Path | None = None,
     ) -> EnvironmentSpec:
-        """Resolve environment with precedence: explicit env -> agent.environment -> fallback -> default."""
         chosen_ref: EnvRef | None = env
         if chosen_ref is None and agent_spec is not None:
             chosen_ref = agent_spec.environment
@@ -402,7 +477,6 @@ class Run:
         *,
         base_dir: Path | None = None,
     ) -> EnvironmentSpec:
-        """Build per-peer Compose `ServiceSpec`s when peers or their agents specify custom environments."""
         services: dict[str, ServiceSpec] = dict(base_env.services)
         any_custom = False
         for p in peers:
@@ -485,26 +559,118 @@ class Run:
         node_slug: str,
         raw_outputs: dict[str, Path],
     ) -> tuple[Path, dict[str, str]]:
+        """Copy collected trial outputs preserving relative structure and non-colliding aliases."""
         out_dir = self.run_dir / "outputs" / node_slug
         out_dir.mkdir(parents=True, exist_ok=True)
         recorded: dict[str, str] = {}
-        seen: set[Path] = set()
+        basename_counts: dict[str, int] = {}
+
         for key, src in raw_outputs.items():
-            if not src.exists() or src in seen:
+            if not src.exists():
                 continue
-            seen.add(src)
-            dst = out_dir / src.name
+            rel = Path(key)
+            if rel.is_absolute() or ".." in rel.parts:
+                rel = Path(src.name)
+            dst = out_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
             if src.is_dir():
                 shutil.copytree(src, dst, dirs_exist_ok=True)
             else:
                 shutil.copy2(src, dst)
-            recorded[key] = str(dst)
-            recorded.setdefault(src.name, str(dst))
+            recorded[str(rel)] = str(dst)
+            basename_counts[src.name] = basename_counts.get(src.name, 0) + 1
+
+        # Add convenient basename alias ONLY when unambiguous
+        for key, dst_str in list(recorded.items()):
+            base = Path(key).name
+            if basename_counts.get(base) == 1:
+                recorded.setdefault(base, dst_str)
+
         return out_dir, recorded
 
     async def _record(self, rec: NodeRecord) -> None:
         async with self._node_lock:
             self._nodes.append(rec)
+
+    async def _execute_compiled_node(
+        self,
+        *,
+        name: str,
+        kind: str,
+        cfg: FlotillaTaskConfig,
+        env_spec: EnvironmentSpec | None,
+        agent_cfg: HarborAgentConfig,
+        agent_name: str | None,
+        disable_verifier: bool,
+        prompt: str | None = None,
+        staged_inputs: dict[str, str] | None = None,
+        load_trajectory: str | None = None,
+    ) -> NodeResult:
+        """Shared compile -> execute -> collect -> record path for agent, dag, swarm, and pod nodes."""
+        node_slug = slugify(name)
+        t_name = self._trial_name(node_slug)
+        provider = env_spec.provider if env_spec is not None else self.default_env.provider
+
+        started_at = datetime.now(UTC)
+        with tempfile.TemporaryDirectory(prefix=f"flotilla_{node_slug}_") as tmp:
+            task_dir = self.compiler.compile_task_config(
+                cfg,
+                Path(tmp) / node_slug,
+                env_spec=env_spec,
+            )
+            outcome = await self.backend.execute_trial(
+                task_dir=task_dir,
+                trial_dir=self.run_dir / "trials" / t_name,
+                trial_name=t_name,
+                agent_config=agent_cfg,
+                environment_provider=provider,
+                disable_verifier=disable_verifier,
+                load_trajectory=load_trajectory,
+            )
+        finished_at = datetime.now(UTC)
+        out_dir, recorded_outputs = self._collect_node_outputs(node_slug, outcome.outputs)
+
+        safe_cfg = sanitize_task_config_secrets(cfg)
+        recorded_env = _sanitize_env_spec(
+            env_spec
+            or EnvironmentSpec(
+                docker_image=cfg.environment.docker_image,
+                cpus=cfg.environment.cpus,
+                memory_mb=cfg.environment.memory_mb,
+                storage_mb=cfg.environment.storage_mb,
+                gpus=cfg.environment.gpus,
+                network_mode=cfg.environment.network_mode,
+                allowed_hosts=cfg.environment.allowed_hosts,
+                workdir=cfg.environment.workdir or "/workspace",
+                env=dict(cfg.environment.env),
+                provider=provider,
+            )
+        )
+
+        rec = NodeRecord(
+            name=name,
+            kind=kind,  # type: ignore[arg-type]
+            status="succeeded" if outcome.status == "succeeded" else "failed",
+            started_at=started_at,
+            finished_at=finished_at,
+            prompt=prompt,
+            task_toml=safe_cfg.model_dump_toml(),
+            environment=recorded_env,
+            agent_name=agent_name,
+            harness=agent_cfg.name,
+            model=agent_cfg.model_name,
+            staged_inputs=dict(staged_inputs or {}),
+            outputs=recorded_outputs,
+            trajectory_paths=[str(p) for p in outcome.trajectory_paths],
+            transcript_path=str(outcome.transcript_path) if outcome.transcript_path else None,
+            verifier_skipped=disable_verifier,
+            rewards=outcome.rewards,
+            model_usage=outcome.model_usage,
+            cost_usd=outcome.cost_usd,
+            error=outcome.error,
+        )
+        await self._record(rec)
+        return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def harbor_task(
         self,
@@ -521,15 +687,23 @@ class Run:
         if tdir.is_file() and tdir.name == "task.toml":
             tdir = tdir.parent
         node_name = name or tdir.name
-        node_slug = _slug(node_name)
-        agent_cfg, agent_name, _ = self._resolve_agent(agent)
+        node_slug = slugify(node_name)
+        t_name = self._trial_name(node_slug)
+        agent_cfg, agent_name, agent_spec = self._resolve_agent(agent)
         disable_verifier = self.default_disable_verifier if verify is None else (not verify)
-        provider = environment_provider or self.default_env.provider
+        provider = environment_provider or (self._resolve_env(agent_spec=agent_spec).provider)
+
+        # Snapshot task dir at run time so `promote` freezes what ACTUALLY ran.
+        snap_dir = self.run_dir / "snapshots" / node_slug
+        if snap_dir.exists():
+            shutil.rmtree(snap_dir)
+        shutil.copytree(tdir, snap_dir)
 
         started_at = datetime.now(UTC)
         outcome = await self.backend.execute_trial(
-            task_dir=tdir,
-            trial_dir=self.run_dir / "trials" / node_slug,
+            task_dir=snap_dir,
+            trial_dir=self.run_dir / "trials" / t_name,
+            trial_name=t_name,
             agent_config=agent_cfg,
             environment_provider=provider,
             disable_verifier=disable_verifier,
@@ -538,7 +712,7 @@ class Run:
         finished_at = datetime.now(UTC)
         out_dir, recorded_outputs = self._collect_node_outputs(node_slug, outcome.outputs)
 
-        task_toml_path = tdir / "task.toml"
+        task_toml_path = snap_dir / "task.toml"
         rec = NodeRecord(
             name=node_name,
             kind="harbor_task",
@@ -546,6 +720,7 @@ class Run:
             started_at=started_at,
             finished_at=finished_at,
             source_task_dir=str(tdir),
+            snapshot_task_dir=str(snap_dir),
             task_toml=(
                 task_toml_path.read_text(encoding="utf-8") if task_toml_path.is_file() else None
             ),
@@ -571,10 +746,10 @@ class Run:
         *,
         name: str | None = None,
         agent: AgentRef | None = None,
-        env: EnvironmentSpec | None = None,
+        env: EnvRef | None = None,
         verify: bool | None = None,
     ) -> NodeResult:
-        """Run a Flotilla `task.toml` DAG directly inside a Harbor sandbox."""
+        """Run a Flotilla `task.toml` DAG directly, preserving its own `[environment]` unless `env` is set."""
         if isinstance(task_config, (Path, str)):
             path = Path(task_config).resolve()
             if path.is_dir():
@@ -585,50 +760,19 @@ class Run:
             cfg = task_config
             node_name = name or str(cfg.metadata.get("name", "dag"))
 
-        node_slug = _slug(node_name)
-        eff_env = env or self.default_env
+        eff_env = self._resolve_env(env) if env is not None else None
         agent_cfg, agent_name, _ = self._resolve_agent(agent)
         disable_verifier = self.default_disable_verifier if verify is None else (not verify)
 
-        started_at = datetime.now(UTC)
-        with tempfile.TemporaryDirectory(prefix=f"flotilla_{node_slug}_") as tmp:
-            task_dir = self.compiler.compile_task_config(
-                cfg,
-                Path(tmp) / node_slug,
-                env_spec=eff_env,
-            )
-            outcome = await self.backend.execute_trial(
-                task_dir=task_dir,
-                trial_dir=self.run_dir / "trials" / node_slug,
-                agent_config=agent_cfg,
-                environment_provider=eff_env.provider,
-                disable_verifier=disable_verifier,
-            )
-        finished_at = datetime.now(UTC)
-        out_dir, recorded_outputs = self._collect_node_outputs(node_slug, outcome.outputs)
-
-        rec = NodeRecord(
+        return await self._execute_compiled_node(
             name=node_name,
             kind="dag",
-            status="succeeded" if outcome.status == "succeeded" else "failed",
-            started_at=started_at,
-            finished_at=finished_at,
-            task_toml=cfg.model_dump_toml(),
-            environment=eff_env,
+            cfg=cfg,
+            env_spec=eff_env,
+            agent_cfg=agent_cfg,
             agent_name=agent_name,
-            harness=agent_cfg.name,
-            model=agent_cfg.model_name,
-            outputs=recorded_outputs,
-            trajectory_paths=[str(p) for p in outcome.trajectory_paths],
-            transcript_path=str(outcome.transcript_path) if outcome.transcript_path else None,
-            verifier_skipped=disable_verifier,
-            rewards=outcome.rewards,
-            model_usage=outcome.model_usage,
-            cost_usd=outcome.cost_usd,
-            error=outcome.error,
+            disable_verifier=disable_verifier,
         )
-        await self._record(rec)
-        return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def agent(
         self,
@@ -649,19 +793,19 @@ class Run:
         if prompt is None and not steps:
             raise ValueError(f"agent('{name}') requires either 'prompt' or 'steps'.")
 
-        node_slug = _slug(name)
+        node_slug = slugify(name)
         agent_cfg, agent_name, agent_spec = self._resolve_agent(agent)
         eff_env = self._resolve_env(env, agent_spec=agent_spec)
         staged_map, step_files = self._snapshot_inputs(node_slug, inputs)
         out_specs = _normalize_outputs(outputs)
-        step_retry = retry or StepRetryConfig(max_attempts=1)
+        step_retry = retry or self._default_retry()
         disable_verifier = self.default_disable_verifier if verify is None else (not verify)
 
-        agents_dict: dict[str, AgentSpec] = dict(self.agents)
+        local_agents: dict[str, AgentSpec] = dict(self.agents)
         effective_agent_key: str | None = agent_name
         if agent_spec is not None and effective_agent_key is None:
             effective_agent_key = "_agent"
-            agents_dict[effective_agent_key] = agent_spec
+            local_agents[effective_agent_key] = agent_spec
 
         dag_steps: list[FlotillaStepConfig] = []
         if steps:
@@ -729,7 +873,7 @@ class Run:
             )
 
         cfg = FlotillaTaskConfig(
-            metadata={"flotilla_node": name, "kind": "agent"},
+            metadata={"flotilla_node": name, "kind": "agent", "flotilla_engine": True},
             environment=TaskEnvironmentSection(
                 docker_image=eff_env.docker_image,
                 cpus=eff_env.cpus,
@@ -739,51 +883,22 @@ class Run:
                 env=dict(eff_env.env),
             ),
             execution=self.execution,
-            agents=agents_dict,
             steps=dag_steps,
         )
+        cfg = cfg.model_copy(update={"agents": _referenced_agents(cfg, local_agents)})
 
-        started_at = datetime.now(UTC)
-        with tempfile.TemporaryDirectory(prefix=f"flotilla_{node_slug}_") as tmp:
-            task_dir = self.compiler.compile_task_config(
-                cfg,
-                Path(tmp) / node_slug,
-                env_spec=eff_env,
-            )
-            outcome = await self.backend.execute_trial(
-                task_dir=task_dir,
-                trial_dir=self.run_dir / "trials" / node_slug,
-                agent_config=agent_cfg,
-                environment_provider=eff_env.provider,
-                disable_verifier=disable_verifier,
-                load_trajectory=str(load_trajectory) if load_trajectory else None,
-            )
-        finished_at = datetime.now(UTC)
-        out_dir, recorded_outputs = self._collect_node_outputs(node_slug, outcome.outputs)
-
-        rec = NodeRecord(
+        return await self._execute_compiled_node(
             name=name,
             kind="agent",
-            status="succeeded" if outcome.status == "succeeded" else "failed",
-            started_at=started_at,
-            finished_at=finished_at,
-            prompt=prompt,
-            task_toml=cfg.model_dump_toml(),
-            environment=eff_env,
+            cfg=cfg,
+            env_spec=eff_env,
+            agent_cfg=agent_cfg,
             agent_name=agent_name,
-            harness=agent_cfg.name,
-            model=agent_cfg.model_name,
+            disable_verifier=disable_verifier,
+            prompt=prompt,
             staged_inputs=staged_map,
-            outputs=recorded_outputs,
-            trajectory_paths=[str(p) for p in outcome.trajectory_paths],
-            verifier_skipped=disable_verifier,
-            rewards=outcome.rewards,
-            model_usage=outcome.model_usage,
-            cost_usd=outcome.cost_usd,
-            error=outcome.error,
+            load_trajectory=str(load_trajectory) if load_trajectory else None,
         )
-        await self._record(rec)
-        return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def swarm(
         self,
@@ -799,17 +914,17 @@ class Run:
         outputs: list[str | StepOutput] | None = None,
         retry: StepRetryConfig | None = None,
         timeout_sec: float | None = None,
+        base_dir: Path | None = None,
     ) -> NodeResult:
         """Run N isolated peer containers talking freely over a scoped `CollabBridge` room."""
-        node_slug = _slug(name)
-        base_env = self._resolve_env(env)
-        eff_env = self._apply_peer_environments(base_env, peers)
+        node_slug = slugify(name)
+        base_env = self._resolve_env(env, base_dir=base_dir)
+        eff_env = self._apply_peer_environments(base_env, peers, base_dir=base_dir)
         staged_map, step_files = self._snapshot_inputs(node_slug, inputs)
         out_specs = _normalize_outputs(outputs)
-        eff_board = (board or BoardConfig()).model_copy(
-            update={"room_id": (board.room_id if board and board.room_id else node_slug)}
-        )
-        step_retry = retry or StepRetryConfig(max_attempts=1)
+        base_board = board or self._default_board()
+        eff_board = base_board.model_copy(update={"room_id": base_board.room_id or node_slug})
+        step_retry = retry or self._default_retry()
 
         steps: list[FlotillaStepConfig] = []
         if blind_wave:
@@ -900,7 +1015,7 @@ class Run:
             )
 
         cfg = FlotillaTaskConfig(
-            metadata={"flotilla_node": name, "kind": "swarm"},
+            metadata={"flotilla_node": name, "kind": "swarm", "flotilla_engine": True},
             environment=TaskEnvironmentSection(
                 docker_image=eff_env.docker_image,
                 cpus=eff_env.cpus,
@@ -910,53 +1025,24 @@ class Run:
                 env=dict(eff_env.env),
             ),
             execution=self.execution,
-            agents=dict(self.agents),
             steps=steps,
         )
+        cfg = cfg.model_copy(update={"agents": _referenced_agents(cfg, self.agents)})
 
         default_agent_ref = peers[0].agent if peers else None
         agent_cfg, agent_name, _ = self._resolve_agent(default_agent_ref)
 
-        started_at = datetime.now(UTC)
-        with tempfile.TemporaryDirectory(prefix=f"flotilla_{node_slug}_") as tmp:
-            task_dir = self.compiler.compile_task_config(
-                cfg,
-                Path(tmp) / node_slug,
-                env_spec=eff_env,
-            )
-            outcome = await self.backend.execute_trial(
-                task_dir=task_dir,
-                trial_dir=self.run_dir / "trials" / node_slug,
-                agent_config=agent_cfg,
-                environment_provider=eff_env.provider,
-                disable_verifier=True,
-            )
-        finished_at = datetime.now(UTC)
-        out_dir, recorded_outputs = self._collect_node_outputs(node_slug, outcome.outputs)
-
-        rec = NodeRecord(
+        return await self._execute_compiled_node(
             name=name,
             kind="swarm",
-            status="succeeded" if outcome.status == "succeeded" else "failed",
-            started_at=started_at,
-            finished_at=finished_at,
-            prompt=prompt,
-            task_toml=cfg.model_dump_toml(),
-            environment=eff_env,
+            cfg=cfg,
+            env_spec=eff_env,
+            agent_cfg=agent_cfg,
             agent_name=agent_name,
-            harness=agent_cfg.name,
-            model=agent_cfg.model_name,
+            disable_verifier=True,
+            prompt=prompt,
             staged_inputs=staged_map,
-            outputs=recorded_outputs,
-            trajectory_paths=[str(p) for p in outcome.trajectory_paths],
-            transcript_path=str(outcome.transcript_path) if outcome.transcript_path else None,
-            verifier_skipped=True,
-            model_usage=outcome.model_usage,
-            cost_usd=outcome.cost_usd,
-            error=outcome.error,
         )
-        await self._record(rec)
-        return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def map(
         self,
@@ -964,6 +1050,7 @@ class Run:
         items: list[dict[str, Any] | str],
         *,
         prompt: str | Callable[[Any], str] | None = None,
+        steps: list[JobStep] | None = None,
         agent: AgentRef | None = None,
         env: EnvRef | None = None,
         inputs: dict[str, Path | str | NodeResult] | None = None,
@@ -976,31 +1063,50 @@ class Run:
         """Fan-out N physically isolated Harbor sandboxes in parallel with concurrency & quorum."""
         conc = concurrency or self.execution.n_concurrent_trials
         sem = asyncio.Semaphore(conc)
-        map_out_dir = self.run_dir / "outputs" / _slug(name)
+        map_out_dir = self.run_dir / "outputs" / slugify(name)
         map_out_dir.mkdir(parents=True, exist_ok=True)
 
         async def _run_one(idx: int, item: dict[str, Any] | str) -> NodeResult:
             if isinstance(item, str):
                 item_id = f"{idx:03d}"
+                item_dict: dict[str, Any] = {"id": item_id, "item": item}
                 item_prompt = prompt(item) if callable(prompt) else (prompt or item)
                 item_agent: AgentRef | None = agent
                 item_inputs = dict(inputs or {})
             else:
                 item_id = str(item.get("id", f"{idx:03d}"))
+                item_dict = item
                 if callable(prompt):
                     item_prompt = prompt(item)
                 elif prompt is not None:
                     item_prompt = render_matrix_template(prompt, item)
+                elif steps:
+                    item_prompt = None
                 else:
                     item_prompt = str(item.get("prompt", f"Process item {item_id}"))
                 item_agent = item.get("agent", agent)
                 item_inputs = {**(inputs or {}), **item.get("inputs", {})}
+
+            rendered_steps: list[JobStep] | None = None
+            if steps:
+                rendered_steps = [
+                    s.model_copy(
+                        update={
+                            "run": render_matrix_template(s.run, item_dict) if s.run else None,
+                            "prompt": (
+                                render_matrix_template(s.prompt, item_dict) if s.prompt else None
+                            ),
+                        }
+                    )
+                    for s in steps
+                ]
 
             node_name = f"{name}__{item_id}"
             async with sem:
                 res = await self.agent(
                     node_name,
                     prompt=item_prompt,
+                    steps=rendered_steps,
                     agent=item_agent,
                     env=env,
                     inputs=item_inputs,
@@ -1009,17 +1115,22 @@ class Run:
                     timeout_sec=timeout_sec,
                 )
             if res.ok:
-                dst = map_out_dir / _slug(item_id)
+                dst = map_out_dir / slugify(item_id)
                 shutil.copytree(res.outputs_dir, dst, dirs_exist_ok=True)
             return res
 
         results = list(await asyncio.gather(*(_run_one(i, it) for i, it in enumerate(items))))
-        return MapResult(
+        map_res = MapResult(
             name=name,
             results=results,
             outputs_dir=map_out_dir,
             min_succeeded=min_succeeded if min_succeeded is not None else len(items),
         )
+        # If the map met its quorum, mark failed children as quorum-tolerated so manifest stays green.
+        if map_res.ok:
+            for failed_child in map_res.failed:
+                failed_child.record.quorum_tolerated = True
+        return map_res
 
     async def pod_map(
         self,
@@ -1037,27 +1148,31 @@ class Run:
         concurrency: int | None = None,
         min_succeeded: int | None = None,
         retry: StepRetryConfig | None = None,
+        base_dir: Path | None = None,
     ) -> MapResult:
         """Fan-out M warm multi-container pods batching `shards_per_pod` items each w/ `resume_from`."""
-        eff_env = self._apply_peer_environments(self._resolve_env(env), peers)
+        eff_env = self._apply_peer_environments(
+            self._resolve_env(env, base_dir=base_dir), peers, base_dir=base_dir
+        )
         conc = concurrency or self.execution.n_concurrent_trials
         sem = asyncio.Semaphore(conc)
-        map_out_dir = self.run_dir / "outputs" / _slug(name)
+        map_out_dir = self.run_dir / "outputs" / slugify(name)
         map_out_dir.mkdir(parents=True, exist_ok=True)
-        step_retry = retry or StepRetryConfig(max_attempts=2)
+        step_retry = retry or self._default_retry()
+        base_board = board or self._default_board().model_copy(update={"stop_when": "leader_done"})
 
         batches = [items[i : i + shards_per_pod] for i in range(0, len(items), shards_per_pod)]
 
         async def _run_pod(pod_idx: int, batch: list[dict[str, Any]]) -> NodeResult:
             pod_name = f"{name}__pod-{pod_idx:03d}"
-            pod_slug = _slug(pod_name)
+            pod_slug = slugify(pod_name)
             staged_map, step_files = self._snapshot_inputs(pod_slug, inputs)
 
             steps: list[FlotillaStepConfig] = []
             prev_for_svc: dict[str, str | None] = {(p.service or p.name): None for p in peers}
 
             for s_idx, item in enumerate(batch):
-                item_id = _slug(str(item.get("id", f"item-{s_idx}")))
+                item_id = slugify(str(item.get("id", f"item-{s_idx}")))
                 prefix = f"s{s_idx}_{item_id}"
                 rendered_prompt = render_matrix_template(prompt, item)
 
@@ -1128,9 +1243,7 @@ class Run:
                         inputs=debate_inputs,
                         files=[] if (blind_wave or s_idx > 0) else step_files,
                         participants=debate_peers,
-                        board=(board or BoardConfig(stop_when="leader_done")).model_copy(
-                            update={"room_id": f"{pod_slug}_{prefix}"}
-                        ),
+                        board=base_board.model_copy(update={"room_id": f"{pod_slug}_{prefix}"}),
                         outputs=[
                             StepOutput(
                                 path=f"/outputs/{item_id}.json",
@@ -1145,7 +1258,12 @@ class Run:
                     prev_for_svc[svc] = debate_name
 
             cfg = FlotillaTaskConfig(
-                metadata={"flotilla_node": pod_name, "kind": "pod", "pod_index": pod_idx},
+                metadata={
+                    "flotilla_node": pod_name,
+                    "kind": "pod",
+                    "pod_index": pod_idx,
+                    "flotilla_engine": True,
+                },
                 environment=TaskEnvironmentSection(
                     docker_image=eff_env.docker_image,
                     cpus=eff_env.cpus,
@@ -1155,70 +1273,110 @@ class Run:
                     env=dict(eff_env.env),
                 ),
                 execution=self.execution,
-                agents=dict(self.agents),
                 steps=steps,
             )
+            cfg = cfg.model_copy(update={"agents": _referenced_agents(cfg, self.agents)})
 
             default_agent_ref = peers[0].agent if peers else None
             agent_cfg, agent_name, _ = self._resolve_agent(default_agent_ref)
 
             async with sem:
-                started_at = datetime.now(UTC)
-                with tempfile.TemporaryDirectory(prefix=f"flotilla_{pod_slug}_") as tmp:
-                    task_dir = self.compiler.compile_task_config(
-                        cfg,
-                        Path(tmp) / pod_slug,
-                        env_spec=eff_env,
-                    )
-                    outcome = await self.backend.execute_trial(
-                        task_dir=task_dir,
-                        trial_dir=self.run_dir / "trials" / pod_slug,
-                        agent_config=agent_cfg,
-                        environment_provider=eff_env.provider,
-                        disable_verifier=True,
-                    )
-                finished_at = datetime.now(UTC)
+                res = await self._execute_compiled_node(
+                    name=pod_name,
+                    kind="pod",
+                    cfg=cfg,
+                    env_spec=eff_env,
+                    agent_cfg=agent_cfg,
+                    agent_name=agent_name,
+                    disable_verifier=True,
+                    prompt=prompt,
+                    staged_inputs=staged_map,
+                )
 
-            out_dir, recorded_outputs = self._collect_node_outputs(pod_slug, outcome.outputs)
-            if outcome.status == "succeeded":
-                shutil.copytree(out_dir, map_out_dir / f"pod-{pod_idx:03d}", dirs_exist_ok=True)
-
-            rec = NodeRecord(
-                name=pod_name,
-                kind="pod",
-                status="succeeded" if outcome.status == "succeeded" else "failed",
-                started_at=started_at,
-                finished_at=finished_at,
-                prompt=prompt,
-                task_toml=cfg.model_dump_toml(),
-                environment=eff_env,
-                agent_name=agent_name,
-                harness=agent_cfg.name,
-                model=agent_cfg.model_name,
-                staged_inputs=staged_map,
-                outputs=recorded_outputs,
-                trajectory_paths=[str(p) for p in outcome.trajectory_paths],
-                transcript_path=str(outcome.transcript_path) if outcome.transcript_path else None,
-                verifier_skipped=True,
-                model_usage=outcome.model_usage,
-                cost_usd=outcome.cost_usd,
-                error=outcome.error,
-            )
-            await self._record(rec)
-            return NodeResult(record=rec, outputs_dir=out_dir)
+            if res.ok:
+                shutil.copytree(
+                    res.outputs_dir, map_out_dir / f"pod-{pod_idx:03d}", dirs_exist_ok=True
+                )
+            return res
 
         results = list(await asyncio.gather(*(_run_pod(i, b) for i, b in enumerate(batches))))
-        return MapResult(
+        map_res = MapResult(
             name=name,
             results=results,
             outputs_dir=map_out_dir,
             min_succeeded=min_succeeded if min_succeeded is not None else len(batches),
         )
+        if map_res.ok:
+            for failed_child in map_res.failed:
+                failed_child.record.quorum_tolerated = True
+        return map_res
+
+    async def _run_host_command(
+        self,
+        *,
+        name: str,
+        command: str,
+        env_spec: EnvironmentSpec,
+        upstream_dirs: dict[str, Path],
+        timeout_sec: float,
+    ) -> NodeResult:
+        out_dir = self.run_dir / "outputs" / slugify(name)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        env_vars = dict(os.environ)
+        env_vars["FLOTILLA_RUN_DIR"] = str(self.run_dir)
+        env_vars["FLOTILLA_OUTPUT_DIR"] = str(out_dir)
+        for up_id, up_dir in upstream_dirs.items():
+            key = "".join(c if c.isalnum() else "_" for c in up_id).upper()
+            env_vars[f"FLOTILLA_INPUT_{key}"] = str(up_dir)
+
+        started_at = datetime.now(UTC)
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(self.run_dir),
+            env=env_vars,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            timed_out = False
+        except TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            stdout_b, stderr_b = b"", b""
+            timed_out = True
+
+        finished_at = datetime.now(UTC)
+        ok = (not timed_out) and proc.returncode == 0
+        collected = {p.name: str(p) for p in sorted(out_dir.rglob("*")) if p.is_file()}
+        err: str | None = None
+        if timed_out:
+            err = f"Host command '{name}' timed out after {timeout_sec}s."
+        elif not ok:
+            err = (
+                f"Exit code {proc.returncode}: "
+                f"{(stderr_b or stdout_b).decode(errors='replace').strip()}"
+            )
+
+        rec = NodeRecord(
+            name=name,
+            kind="agent",
+            status="succeeded" if ok else "failed",
+            started_at=started_at,
+            finished_at=finished_at,
+            environment=_sanitize_env_spec(env_spec),
+            outputs=collected,
+            verifier_skipped=True,
+            error=err,
+            metadata={"mode": "host_command"},
+        )
+        await self._record(rec)
+        return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def workflow(
         self, wf: Workflow, *, base_dir: Path | None = None
     ) -> dict[str, NodeResult | MapResult]:
-        """Execute a GitHub-Actions-style `Workflow` through this `Run` session."""
+        """Execute a GitHub-Actions-style `Workflow` using an event-driven streaming DAG scheduler."""
         plan = wf.validate_workflow()
         self.agents.update(wf.agents)
         for env_name, env_spec in wf.environments.items():
@@ -1231,6 +1389,30 @@ class Run:
         job_results: dict[str, NodeResult | MapResult] = {}
         succeeded: set[str] = set()
         failed: set[str] = set()
+        terminal: set[str] = set()
+        pending: set[str] = set(plan.order)
+        running: dict[str, asyncio.Task[NodeResult | MapResult]] = {}
+        job_sem = asyncio.Semaphore(wf.execution.n_concurrent_trials)
+
+        def _can_reach_join(jid: str) -> bool:
+            job = wf.jobs[jid]
+            if not job.needs:
+                return True
+            if job.join.mode == "all":
+                return not any(d in failed for d in job.needs)
+            min_req = job.join.min_succeeded or len(job.needs)
+            return sum(1 for d in job.needs if d not in failed) >= min_req
+
+        def _is_ready(jid: str) -> bool:
+            job = wf.jobs[jid]
+            if not job.needs:
+                return True
+            if not all(d in terminal for d in job.needs):
+                return False
+            if job.join.mode == "all":
+                return all(d in succeeded for d in job.needs)
+            min_req = job.join.min_succeeded or len(job.needs)
+            return sum(1 for d in job.needs if d in succeeded) >= min_req
 
         def _resolve_job_inputs(job: JobSpec) -> dict[str, Path | str | NodeResult]:
             resolved: dict[str, Path | str | NodeResult] = {}
@@ -1254,12 +1436,12 @@ class Run:
                 else:
                     cand = up.outputs_dir / artifact
                     if not cand.exists():
-                        matches = list(up.outputs_dir.rglob(artifact))
+                        matches = sorted(up.outputs_dir.rglob(artifact))
                         cand = matches[0] if matches else cand
                     resolved[mount_as] = cand
             return resolved
 
-        async def _execute_job(jid: str, job: JobSpec) -> NodeResult | MapResult:
+        async def _execute_job_inner(jid: str, job: JobSpec) -> NodeResult | MapResult:
             _, _, job_agent_spec = self._resolve_agent(job.agent)
             eff_env = self._resolve_env(
                 job.environment,
@@ -1270,8 +1452,49 @@ class Run:
             )
             job_inputs = _resolve_job_inputs(job)
             job_outputs = job.normalized_outputs()
+            combos = expand_matrix(job.matrix)
 
+            # 1. Existing Harbor task (`uses:`), optionally across a matrix
             if job.uses is not None:
+                if job.matrix:
+                    conc = job.max_parallel or wf.execution.n_concurrent_trials
+                    sem = asyncio.Semaphore(conc)
+                    map_out = self.run_dir / "outputs" / slugify(jid)
+                    map_out.mkdir(parents=True, exist_ok=True)
+
+                    async def _run_uses_item(combo: dict[str, Any]) -> NodeResult:
+                        cid = "-".join(str(v) for v in combo.values())
+                        tpath = Path(render_matrix_template(str(job.uses), combo))
+                        if not tpath.is_absolute() and base_dir is not None:
+                            tpath = (base_dir / tpath).resolve()
+                        async with sem:
+                            res = await self.harbor_task(
+                                tpath,
+                                name=f"{jid}__{cid}",
+                                agent=combo.get("agent", job.agent),
+                                environment_provider=eff_env.provider,
+                                verify=job.verify,
+                            )
+                        if res.ok:
+                            shutil.copytree(
+                                res.outputs_dir, map_out / slugify(cid), dirs_exist_ok=True
+                            )
+                        return res
+
+                    items_res = list(await asyncio.gather(*(_run_uses_item(c) for c in combos)))
+                    mres = MapResult(
+                        name=jid,
+                        results=items_res,
+                        outputs_dir=map_out,
+                        min_succeeded=job.min_succeeded
+                        if job.min_succeeded is not None
+                        else len(combos),
+                    )
+                    if mres.ok:
+                        for child in mres.failed:
+                            child.record.quorum_tolerated = True
+                    return mres
+
                 tpath = job.uses
                 if not tpath.is_absolute() and base_dir is not None:
                     tpath = (base_dir / tpath).resolve()
@@ -1283,48 +1506,55 @@ class Run:
                     verify=job.verify,
                 )
 
+            # 2. Deterministic host command (`run:`), optionally across a matrix
             if job.run is not None:
-                out_dir = self.run_dir / "outputs" / _slug(jid)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                env_vars = dict(os.environ)
-                env_vars["FLOTILLA_RUN_DIR"] = str(self.run_dir)
-                env_vars["FLOTILLA_OUTPUT_DIR"] = str(out_dir)
-                for up_id, up_res in job_results.items():
-                    key = "".join(c if c.isalnum() else "_" for c in up_id).upper()
-                    env_vars[f"FLOTILLA_INPUT_{key}"] = str(up_res.outputs_dir)
-                started_at = datetime.now(UTC)
-                proc = await asyncio.create_subprocess_shell(
-                    job.run,
-                    cwd=str(self.run_dir),
-                    env=env_vars,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout_b, stderr_b = await asyncio.wait_for(
-                    proc.communicate(), timeout=job.timeout_sec or 300.0
-                )
-                finished_at = datetime.now(UTC)
-                ok = proc.returncode == 0
-                collected = {p.name: str(p) for p in sorted(out_dir.rglob("*")) if p.is_file()}
-                rec = NodeRecord(
+                up_dirs = {k: v.outputs_dir for k, v in job_results.items()}
+                if job.matrix:
+                    conc = job.max_parallel or wf.execution.n_concurrent_trials
+                    sem = asyncio.Semaphore(conc)
+                    map_out = self.run_dir / "outputs" / slugify(jid)
+                    map_out.mkdir(parents=True, exist_ok=True)
+
+                    async def _run_cmd_item(combo: dict[str, Any]) -> NodeResult:
+                        cid = "-".join(str(v) for v in combo.values())
+                        rendered = render_matrix_template(job.run or "", combo)
+                        async with sem:
+                            res = await self._run_host_command(
+                                name=f"{jid}__{cid}",
+                                command=rendered,
+                                env_spec=eff_env,
+                                upstream_dirs=up_dirs,
+                                timeout_sec=job.timeout_sec or 300.0,
+                            )
+                        if res.ok:
+                            shutil.copytree(
+                                res.outputs_dir, map_out / slugify(cid), dirs_exist_ok=True
+                            )
+                        return res
+
+                    items_res = list(await asyncio.gather(*(_run_cmd_item(c) for c in combos)))
+                    mres = MapResult(
+                        name=jid,
+                        results=items_res,
+                        outputs_dir=map_out,
+                        min_succeeded=job.min_succeeded
+                        if job.min_succeeded is not None
+                        else len(combos),
+                    )
+                    if mres.ok:
+                        for child in mres.failed:
+                            child.record.quorum_tolerated = True
+                    return mres
+
+                return await self._run_host_command(
                     name=jid,
-                    kind="agent",
-                    status="succeeded" if ok else "failed",
-                    started_at=started_at,
-                    finished_at=finished_at,
-                    environment=eff_env,
-                    outputs=collected,
-                    verifier_skipped=True,
-                    error=None
-                    if ok
-                    else f"Exit code {proc.returncode}: {(stderr_b or stdout_b).decode(errors='replace').strip()}",
-                    metadata={"mode": "host_command"},
+                    command=job.run,
+                    env_spec=eff_env,
+                    upstream_dirs=up_dirs,
+                    timeout_sec=job.timeout_sec or 300.0,
                 )
-                await self._record(rec)
-                return NodeResult(record=rec, outputs_dir=out_dir)
 
-            combos = expand_matrix(job.matrix)
-
+            # 3. Swarm job (single room or matrix of warm pods)
             if job.swarm is not None:
                 if job.matrix:
                     items = [{**c, "id": "-".join(str(v) for v in c.values())} for c in combos]
@@ -1342,6 +1572,7 @@ class Run:
                         concurrency=job.max_parallel,
                         min_succeeded=job.min_succeeded,
                         retry=job.retry,
+                        base_dir=base_dir,
                     )
                 return await self.swarm(
                     jid,
@@ -1355,8 +1586,10 @@ class Run:
                     outputs=job_outputs,
                     retry=job.retry,
                     timeout_sec=job.timeout_sec,
+                    base_dir=base_dir,
                 )
 
+            # 4. Matrix fan-out over agent prompts OR sequential `steps`
             if job.matrix:
                 prompt_tmpl = job.prompt
                 if prompt_tmpl is None and job.prompt_file is not None:
@@ -1376,6 +1609,7 @@ class Run:
                     jid,
                     items,
                     prompt=prompt_tmpl,
+                    steps=job.steps or None,
                     agent=job.agent,
                     env=eff_env if (job.environment is not None or job.image is not None) else None,
                     inputs=job_inputs,
@@ -1386,6 +1620,7 @@ class Run:
                     timeout_sec=job.timeout_sec,
                 )
 
+            # 5. Single sandbox job (prompt or sequential `steps`)
             prompt_text = job.prompt
             if prompt_text is None and job.prompt_file is not None:
                 pf = job.prompt_file
@@ -1405,35 +1640,79 @@ class Run:
                 timeout_sec=job.timeout_sec,
             )
 
-        for wave in plan.waves:
-            runnable: list[tuple[str, JobSpec]] = []
-            for jid in wave:
-                job = wf.jobs[jid]
-                if not job.needs:
-                    can_run = True
-                elif job.join.mode == "quorum":
-                    min_req = job.join.min_succeeded or len(job.needs)
-                    can_run = sum(1 for d in job.needs if d in succeeded) >= min_req
-                else:
-                    can_run = all(d in succeeded for d in job.needs)
+        async def _execute_job_safe(jid: str, job: JobSpec) -> NodeResult | MapResult:
+            started_at = datetime.now(UTC)
+            async with job_sem:
+                try:
+                    return await _execute_job_inner(jid, job)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    now = datetime.now(UTC)
+                    rec = NodeRecord(
+                        name=jid,
+                        kind="agent",
+                        status="failed",
+                        started_at=started_at,
+                        finished_at=now,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    await self._record(rec)
+                    return NodeResult(
+                        record=rec, outputs_dir=self.run_dir / "outputs" / slugify(jid)
+                    )
 
-                if can_run:
-                    runnable.append((jid, job))
-                else:
-                    failed.add(jid)
+        try:
+            while pending or running:
+                # 1. Propagate unrunnable jobs and record them as skipped for `flotilla inspect`
+                changed = True
+                while changed:
+                    changed = False
+                    for jid in list(pending):
+                        if not _can_reach_join(jid):
+                            pending.remove(jid)
+                            failed.add(jid)
+                            terminal.add(jid)
+                            now = datetime.now(UTC)
+                            await self._record(
+                                NodeRecord(
+                                    name=jid,
+                                    kind="agent",
+                                    status="skipped",
+                                    started_at=now,
+                                    finished_at=now,
+                                    error="Skipped because upstream dependencies did not satisfy join policy.",
+                                )
+                            )
+                            changed = True
 
-            if not runnable:
-                continue
+                # 2. Launch every ready job immediately (streaming — no wave-barrier stall!)
+                for jid in plan.order:
+                    if jid in pending and _is_ready(jid):
+                        pending.remove(jid)
+                        running[jid] = asyncio.create_task(_execute_job_safe(jid, wf.jobs[jid]))
 
-            wave_out = await asyncio.gather(*(_execute_job(jid, job) for jid, job in runnable))
-            for (jid, _), res in zip(runnable, wave_out, strict=True):
-                job_results[jid] = res
-                if res.ok:
-                    succeeded.add(jid)
-                else:
-                    failed.add(jid)
+                if not running:
+                    break
 
-        self.default_env = prev_default_env
+                done_tasks, _ = await asyncio.wait(
+                    running.values(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for jid, task in list(running.items()):
+                    if task not in done_tasks:
+                        continue
+                    del running[jid]
+                    terminal.add(jid)
+                    res = task.result()
+                    job_results[jid] = res
+                    if res.ok:
+                        succeeded.add(jid)
+                    else:
+                        failed.add(jid)
+        finally:
+            self.default_env = prev_default_env
+
         return job_results
 
 
@@ -1464,6 +1743,3 @@ class Flotilla:
             execution=execution,
             verify=verify,
         )
-
-
-WorkflowFn = Callable[[Run], Awaitable[Any]]

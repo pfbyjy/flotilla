@@ -313,9 +313,15 @@ def validate_workflow(wf: Workflow) -> WorkflowPlan:
                     )
 
         combos = expand_matrix(job.matrix)
-        if job.min_succeeded is not None and job.min_succeeded > len(combos):
+        unit_count = (
+            (len(combos) + job.shards_per_pod - 1) // job.shards_per_pod
+            if (job.swarm is not None and job.matrix)
+            else len(combos)
+        )
+        if job.min_succeeded is not None and job.min_succeeded > unit_count:
             raise DagValidationError(
-                f"Job '{jid}' min_succeeded={job.min_succeeded} exceeds {len(combos)} matrix items."
+                f"Job '{jid}' min_succeeded={job.min_succeeded} exceeds {unit_count} "
+                f"{'pods' if (job.swarm is not None and job.matrix) else 'matrix items'}."
             )
 
         in_degree[jid] = len(job.needs)

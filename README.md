@@ -155,7 +155,7 @@ async with Flotilla.run("audit", agents={"sol": sol, "sonnet": sonnet}) as r:
     if final.json("result.json").get("disputed"):
         await r.swarm(
             "tiebreak",
-            peers=[Peer("lead", agent="sol", leader=True), Peer("critic", agent="sonnet")],
+            peers=[Peer(name="lead", agent="sol", leader=True), Peer(name="critic", agent="sonnet")],
             prompt="Resolve the disputed findings and write /outputs/final.json.",
             inputs={"/inputs/result.json": final.output("result.json")},
             outputs=["/outputs/final.json"],

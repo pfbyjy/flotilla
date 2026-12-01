@@ -35,6 +35,7 @@ async def main(r: Run) -> None:
         map_prompt="Read `/inputs/map.md` and audit `${{ matrix.id }}`.",
         reduce_agent="sol",
         reduce_prompt="Audit all shard outputs under `/inputs/map` and write `/outputs/report.json`.",
+        reduce_outputs=["/outputs/report.json"],
         inputs={"/inputs/map.md": scout.output("map.md")},
         board=BoardConfig(transport="host_relay", stop_when="leader_done"),
         concurrency=4,

@@ -53,11 +53,12 @@ class LocalIsolatedMultiServiceEnv:
 
     def _merged_env(self, service: str, extra: dict[str, str] | None) -> dict[str, str]:
         env = dict(os.environ)
-        for overlay in self._env_overlays.get():
-            env.update(overlay)
+        # Mirror REAL Harbor 0.27.0: base scoped_exec_env applies ONLY to `main`, NOT sidecars!
+        if self.is_main_service(service):
+            for overlay in self._env_overlays.get():
+                env.update(overlay)
         if extra:
             env.update(extra)
-        # Rewrite container board path to the service's isolated host dir (or shared dir)
         if "FLOTILLA_BOARD_PATH" in env:
             env["FLOTILLA_BOARD_PATH"] = str(self._map_path(service, env["FLOTILLA_BOARD_PATH"]))
         return env

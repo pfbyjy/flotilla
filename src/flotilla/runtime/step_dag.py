@@ -1,14 +1,14 @@
-"""Inner-plane DAG & Pure Swarm runtime for Harbor sandboxes.
+"""Inner-plane DAG & Pure Swarm runtime for Harbor sandboxes (`harbor>=0.27.0`).
 
 Executes any validated `FlotillaTaskConfig` inside a Harbor `BaseEnvironment`, providing:
-- Selective per-service agent setup bounded by `max_parallel_setup` + stagger
-- Strict host-staged read-only `inputs`, per-step `files`, and private `outputs` (+ JSON schema check)
-- Per-step / per-participant heterogeneous roles (`[roles.<name>]`) with `scoped_exec_env` isolation
-- Bounded `max_parallel_steps` + `per_provider_concurrency` semaphores
-- Step-level retries (`StepRetryConfig`) so 1 transient 429 never kills an entire swarm
-- Quorum joins (`StepJoinConfig`) with quorum-aware cancellation (`is_useful`)
-- All 5 step modes: `agent`, `command`, `collab`, `swarm`, `loop`
-- Per-model `ModelUsage` aggregation with resumed-session deduplication
+- Selective per-service harness setup bounded by `max_parallel_setup` + stagger
+- Strict host-staged read-only `inputs`, per-step `files`, and private `outputs` (+ JSON Schema)
+- Per-step / per-participant heterogeneous agents with explicit `ServiceEnvironment` env forwarding
+- Post-run `/logs/agent` sync + `populate_context_post_run` + ATIF `load_model_usage_from_trajectory`
+- Real `agent.resume()` dispatch when `resume_from` is set on a resume-capable harness
+- Collab/Swarm stop enforcement: cancels still-running peers once `board.stop_when` triggers
+- Step-level retries (`StepRetryConfig`), quorum joins (`StepJoinConfig`), and quorum-aware cancellation
+- Safe Harbor `0.27.0` `MultiStepTrial` integration using `self.paths.trial_dir` and real verification
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -27,8 +28,11 @@ from harbor.agents.base import BaseAgent
 from harbor.agents.factory import AgentFactory
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+from harbor.models.task.config import VerifierEnvironmentMode
 from harbor.models.trial.config import AgentConfig as HarborAgentConfig
+from harbor.models.trial.paths import EnvironmentPaths
 from harbor.models.trial.result import ExceptionInfo, StepResult, TimingInfo
+from harbor.trial.trial import load_model_usage_from_trajectory, resolve_task_verifier_mode
 
 from flotilla.bridges.collab import CollabBridge
 from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec, infer_provider
@@ -101,9 +105,13 @@ class PoolManager:
         pool_name: str,
         *,
         prefer_from_step: str | None = None,
+        timeout_sec: float | None = None,
     ):
         cond = self._cond[pool_name]
         preferred = self._step_service.get(prefer_from_step) if prefer_from_step else None
+        loop = asyncio.get_running_loop()
+        deadline = (loop.time() + timeout_sec) if timeout_sec is not None else None
+
         async with cond:
             while True:
                 avail = self._available[pool_name]
@@ -114,7 +122,15 @@ class PoolManager:
                 if not preferred and avail:
                     chosen = avail.pop(0)
                     break
-                await cond.wait()
+                if deadline is not None:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out waiting to lease a service from pool '{pool_name}'."
+                        )
+                    await asyncio.wait_for(cond.wait(), timeout=remaining)
+                else:
+                    await cond.wait()
         try:
             yield chosen
         finally:
@@ -156,7 +172,6 @@ class FlotillaDagRunner:
         self._installed_agents: set[tuple[str, str]] = set()
         self._setup_lock = asyncio.Lock()
 
-        # Runtime state
         self._artifacts_root = self.run_dir / "step_artifacts"
         self._logs_root = self.run_dir / "step_logs"
         self._collected_outputs: dict[str, dict[str, Path]] = {}
@@ -169,7 +184,6 @@ class FlotillaDagRunner:
         self._failed: dict[str, str] = {}
         self._skipped: list[str] = []
 
-        # Concurrency limiters
         max_steps = (
             config.execution.max_parallel_steps or self.settings.execution.max_parallel_steps
         )
@@ -197,7 +211,6 @@ class FlotillaDagRunner:
         override: AgentOverride | None = None,
         resume: bool = False,
     ) -> tuple[HarborAgentConfig, AgentSpec | None]:
-        """Resolve effective Harbor `AgentConfig` for a step or participant."""
         spec: AgentSpec | None = None
         if isinstance(agent_ref, AgentSpec):
             spec = agent_ref
@@ -225,7 +238,6 @@ class FlotillaDagRunner:
         step: FlotillaStepConfig,
         participant: CollabParticipant | None = None,
     ) -> str:
-        """Load prompt text from inline `prompt`, explicit `prompt_file`, or `steps/<name>/instruction.md`."""
         if participant is not None:
             if participant.prompt is not None:
                 return participant.prompt
@@ -255,11 +267,7 @@ class FlotillaDagRunner:
         )
 
     async def prepare(self) -> None:
-        """Selectively install only the agent CLIs needed by each service container.
-
-        Bounded by `execution.max_parallel_setup` and optional `setup_stagger_ms` so large
-        multi-container swarms do not stampede installs or hit `agent_setup` timeouts.
-        """
+        """Selectively install only the agent harnesses needed by each service container."""
         setup_sem = asyncio.Semaphore(self.config.execution.max_parallel_setup)
         stagger_sec = self.config.execution.setup_stagger_ms / 1000.0
         cache_dir = self.config.execution.agent_tools_cache_dir
@@ -301,7 +309,10 @@ class FlotillaDagRunner:
                         return
                 logs_dir = self._logs_root / "_setup" / service / agent_id.replace(":", "_")
                 agent = self._agent_builder(cfg, logs_dir)
-                with svc_env.scoped_exec_env(cfg.env):
+                with (
+                    svc_env.with_default_user(self.config.agent.user),
+                    svc_env.scoped_exec_env(cfg.env),
+                ):
                     await agent.setup(svc_env)  # type: ignore[arg-type]
                 async with self._setup_lock:
                     self._installed_agents.add((service, agent_id))
@@ -315,12 +326,10 @@ class FlotillaDagRunner:
         step: FlotillaStepConfig,
         target_envs: list[ServiceEnvironment],
     ) -> None:
-        """Stage ancestor outputs (read-only by default) and per-step files into containers."""
         for inp in step.inputs:
             producer_outputs = self._collected_outputs.get(inp.from_step, {})
             host_path = producer_outputs.get(inp.path)
             if host_path is None:
-                # Try matching by basename if full path was passed
                 host_path = producer_outputs.get(Path(inp.path).name)
             if host_path is None or not host_path.exists():
                 if not inp.required or (
@@ -365,7 +374,6 @@ class FlotillaDagRunner:
         step: FlotillaStepConfig,
         source_envs: list[ServiceEnvironment],
     ) -> dict[str, Path]:
-        """Collect declared private outputs to host storage and validate contracts."""
         out_dir = self._artifacts_root / step.name
         out_dir.mkdir(parents=True, exist_ok=True)
         collected: dict[str, Path] = {}
@@ -445,6 +453,41 @@ class FlotillaDagRunner:
         async with sem:
             yield
 
+    async def _sync_step_agent_logs_and_context(
+        self,
+        *,
+        agent: BaseAgent,
+        svc_env: ServiceEnvironment,
+        logs_dir: Path,
+        ctx: AgentContext,
+    ) -> None:
+        """Download `/logs/agent` from the step container and populate `AgentContext` + ATIF usage."""
+        remote_agent_logs = str(EnvironmentPaths.agent_dir)
+        try:
+            exists, is_dir = await svc_env.path_exists(remote_agent_logs)
+            if exists and is_dir:
+                await svc_env.download_dir(remote_agent_logs, logs_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Skipping log download from %s:%s (%s)", svc_env.service, remote_agent_logs, exc
+            )
+
+        if ctx.is_empty() and hasattr(agent, "populate_context_post_run"):
+            try:
+                agent.populate_context_post_run(ctx)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "populate_context_post_run failed for %s: %s", type(agent).__name__, exc
+                )
+
+        if ctx.model_usage is None:
+            traj_path = logs_dir / "trajectory.json"
+            if traj_path.is_file():
+                try:
+                    ctx.model_usage = load_model_usage_from_trajectory(traj_path)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("load_model_usage_from_trajectory failed: %s", exc)
+
     async def _run_agent_once(
         self,
         *,
@@ -468,19 +511,42 @@ class FlotillaDagRunner:
             else infer_provider(agent_cfg.model_name, agent_cfg.name)
         )
         logs_dir = self._logs_root / step_name
+        logs_dir.mkdir(parents=True, exist_ok=True)
         agent = self._agent_builder(agent_cfg, logs_dir)
         ctx = AgentContext()
 
         merged_env = {**agent_cfg.env, **(extra_env or {})}
         model_label = agent_cfg.model_name or agent_cfg.name or "default"
 
+        use_resume = bool(
+            resume_from is not None
+            and getattr(agent, "SUPPORTS_RESUME", False)
+            and hasattr(agent, "resume")
+        )
+
         async with self._acquire_provider_slot(provider):
-            with svc_env.scoped_exec_env(merged_env):
-                coro = agent.run(instruction, svc_env, ctx)  # type: ignore[arg-type]
+            with (
+                svc_env.with_default_user(self.config.agent.user),
+                svc_env.scoped_exec_env(merged_env),
+            ):
+                coro = (
+                    agent.resume(instruction, svc_env, ctx)  # type: ignore[arg-type]
+                    if use_resume
+                    else agent.run(instruction, svc_env, ctx)  # type: ignore[arg-type]
+                )
                 if timeout_sec is not None:
                     await asyncio.wait_for(coro, timeout=timeout_sec)
                 else:
                     await coro
+
+        await self._sync_step_agent_logs_and_context(
+            agent=agent,
+            svc_env=svc_env,
+            logs_dir=logs_dir,
+            ctx=ctx,
+        )
+        if use_resume and resume_from is not None:
+            self._cumulative_resume_steps.add(step_name)
         return ctx, model_label
 
     async def _execute_agent_step(self, step: FlotillaStepConfig) -> AgentContext:
@@ -543,7 +609,7 @@ class FlotillaDagRunner:
         return await _run_on_service(step.service or "main")
 
     async def _execute_collab_or_swarm_step(self, step: FlotillaStepConfig) -> AgentContext:
-        """Execute a `mode='collab'` (debate) or `mode='swarm'` (pure peer room) step."""
+        """Execute a `mode='collab'` or `mode='swarm'` step and stop peers when room stops."""
         async with contextlib.AsyncExitStack() as stack:
             participant_envs: dict[str, ServiceEnvironment] = {}
             for p in step.participants:
@@ -572,7 +638,7 @@ class FlotillaDagRunner:
 
             participant_contexts: dict[str, AgentContext] = {}
             participant_models: dict[str, str] = {}
-            participant_errors: dict[str, BaseException] = {}
+            participant_errors: dict[str, Exception] = {}
 
             async def _run_participant(p: CollabParticipant) -> None:
                 svc_env = participant_envs[p.name]
@@ -591,23 +657,50 @@ class FlotillaDagRunner:
                     )
                     participant_contexts[p.name] = ctx
                     participant_models[p.name] = model_label
-                except BaseException as exc:  # noqa: BLE001
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
                     participant_errors[p.name] = exc
 
-            tasks = [asyncio.create_task(_run_participant(p)) for p in step.participants]
+            p_tasks: dict[str, asyncio.Task[None]] = {
+                p.name: asyncio.create_task(_run_participant(p)) for p in step.participants
+            }
+            all_peers_fut = asyncio.gather(*p_tasks.values())
+            stop_waiter = asyncio.create_task(bridge.wait_until_stopped())
+
             try:
-                await asyncio.gather(*tasks)
+                done, _ = await asyncio.wait(
+                    {all_peers_fut, stop_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_waiter in done and not all_peers_fut.done():
+                    # Room stop policy fired (e.g. leader_done / max_rounds / quiescence).
+                    # Give peers a tiny grace tick to exit cleanly, then cancel stragglers.
+                    _, pending = await asyncio.wait(p_tasks.values(), timeout=0.5)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                else:
+                    stop_waiter.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stop_waiter
+                    await all_peers_fut
+            except asyncio.CancelledError:
+                for task in p_tasks.values():
+                    task.cancel()
+                stop_waiter.cancel()
+                await asyncio.gather(*p_tasks.values(), stop_waiter, return_exceptions=True)
+                raise
             finally:
                 await bridge.stop_relay(reason="participants_finished")
 
-            # Export canonical transcript regardless of failure so debugging is effortless
             transcript_path = self._artifacts_root / step.name / "room-transcript.json"
             transcript = bridge.export_transcript(transcript_path)
             self._transcripts[step.name] = transcript_path
 
-            # Enforce participant error policy (`degrade_to_leader` vs `fail_step`)
             if participant_errors:
-                fatal: list[tuple[str, BaseException]] = []
+                fatal: list[tuple[str, Exception]] = []
                 for p in step.participants:
                     if p.name not in participant_errors:
                         continue
@@ -628,7 +721,6 @@ class FlotillaDagRunner:
                         f"{first_err}"
                     ) from first_err
 
-            # Collect outputs (leader container checked first if present)
             ordered_envs = sorted(
                 unique_envs,
                 key=lambda e: (
@@ -642,7 +734,6 @@ class FlotillaDagRunner:
             )
             await self._collect_outputs(step, ordered_envs)
 
-            # Aggregate participant AgentContexts into one StepResult AgentContext
             sub_results = [
                 StepResult(step_name=f"{step.name}__{name}", agent_result=ctx)
                 for name, ctx in participant_contexts.items()
@@ -662,7 +753,6 @@ class FlotillaDagRunner:
             return combined_ctx
 
     async def _execute_loop_step(self, step: FlotillaStepConfig) -> AgentContext:
-        """Execute a bounded iterative loop (`mode='loop'`, e.g. critique-revise / red-blue)."""
         iteration_results: list[StepResult] = []
         sub_models: dict[str, str] = {}
         iterations_run = 0
@@ -716,7 +806,6 @@ class FlotillaDagRunner:
     async def _run_step_with_retries(self, step: FlotillaStepConfig) -> StepResult:
         started_at = datetime.now(UTC)
         attempt = 0
-        last_exc: BaseException | None = None
 
         while True:
             attempt += 1
@@ -737,19 +826,16 @@ class FlotillaDagRunner:
                     step_name=step.name,
                     agent_result=ctx,
                     agent_execution=TimingInfo(started_at=started_at, finished_at=finished_at),
-                    agent_stop_reason="answered",
                 )
             except asyncio.CancelledError:
                 raise
-            except BaseException as exc:  # noqa: BLE001
-                last_exc = exc
+            except Exception as exc:  # noqa: BLE001
                 if not self._should_retry(step.retry, attempt, exc):
                     finished_at = datetime.now(UTC)
                     return StepResult(
                         step_name=step.name,
                         exception_info=ExceptionInfo.from_exception(exc),
                         agent_execution=TimingInfo(started_at=started_at, finished_at=finished_at),
-                        agent_stop_reason="error",
                     )
 
                 delay = self._compute_backoff(step.retry, attempt, exc)
@@ -768,20 +854,7 @@ class FlotillaDagRunner:
                 if delay > 0:
                     await asyncio.sleep(delay)
 
-        # Unreachable, kept for type-checkers
-        assert last_exc is not None
-        return StepResult(
-            step_name=step.name,
-            exception_info=ExceptionInfo.from_exception(last_exc),
-            agent_stop_reason="error",
-        )
-
     def _is_step_useful(self, step_name: str, unrunnable: set[str]) -> bool:
-        """Quorum-aware usefulness check!
-
-        A running step is still useful if it is a terminal leaf (no descendants) OR if at
-        least one non-unrunnable downstream step can still satisfy its `join` policy.
-        """
         desc = self.plan.descendants[step_name]
         if not desc:
             return True
@@ -797,7 +870,6 @@ class FlotillaDagRunner:
         return False
 
     async def run(self, *, run_prepare: bool = True) -> DagRunResult:
-        """Execute the full validated DAG / pure swarm with bounded concurrency and quorum joins."""
         if run_prepare:
             await self.prepare()
 
@@ -818,7 +890,6 @@ class FlotillaDagRunner:
             return await self._run_step_with_retries(step)
 
         while pending or running:
-            # 1. Propagate unrunnable steps (steps whose join policy can no longer be met)
             changed = True
             while changed:
                 changed = False
@@ -834,12 +905,10 @@ class FlotillaDagRunner:
                         self._skipped.append(name)
                         changed = True
 
-            # 2. Cancel running steps ONLY if no downstream consumer can still succeed
             for r_name, task in list(running.items()):
                 if not task.done() and not self._is_step_useful(r_name, unrunnable):
                     task.cancel()
 
-            # 3. Schedule newly ready steps (in topological order)
             for name in list(self.plan.order):
                 if name not in pending:
                     continue
@@ -905,11 +974,44 @@ class FlotillaDagRunner:
 
 _RUNTIME_INSTALLED = False
 
+_FLOTILLA_STEP_KEYS = frozenset(
+    {
+        "mode",
+        "depends_on",
+        "service",
+        "pool",
+        "agent_name",
+        "agent_spec",
+        "agent_override",
+        "resume_from",
+        "inputs",
+        "files",
+        "outputs",
+        "retry",
+        "join",
+        "participants",
+        "board",
+        "loop_steps",
+    }
+)
+
+
+def _raw_toml_uses_flotilla(raw: dict) -> bool:
+    if raw.get("metadata", {}).get("flotilla_engine"):
+        return True
+    if raw.get("agents") or raw.get("pools") or raw.get("execution"):
+        return True
+    for step in raw.get("steps") or []:
+        if isinstance(step, dict) and any(k in step for k in _FLOTILLA_STEP_KEYS):
+            return True
+    return False
+
 
 def install_flotilla_runtime(settings: FlotillaSettings | None = None) -> None:
-    """Patch Harbor's `MultiStepTrial` so `harbor run` / `Job.run()` executes Flotilla DAGs.
+    """Patch Harbor's `MultiStepTrial` so Harbor executes Flotilla DAGs and pure swarms.
 
-    Idempotent. Non-Flotilla tasks continue through stock Harbor `MultiStepTrial` untouched.
+    Idempotent. Non-Flotilla stock Harbor multi-step tasks (including those with step names
+    like `_setup` or spaces) bypass Flotilla completely and run through stock Harbor.
     """
     global _RUNTIME_INSTALLED
     if _RUNTIME_INSTALLED:
@@ -925,7 +1027,10 @@ def install_flotilla_runtime(settings: FlotillaSettings | None = None) -> None:
         cfg_path = trial.task.paths.config_path
         if not cfg_path.is_file():
             return None
-        parsed = FlotillaTaskConfig.from_toml_file(cfg_path)
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        if not _raw_toml_uses_flotilla(raw):
+            return None
+        parsed = FlotillaTaskConfig.model_validate(raw)
         return parsed if parsed.has_dag_features() else None
 
     async def _patched_prepare(self: MultiStepTrial) -> None:
@@ -939,11 +1044,13 @@ def install_flotilla_runtime(settings: FlotillaSettings | None = None) -> None:
         await self._setup_agent_environment()
         try:
             await self.agent_environment.run_healthcheck()
+            if hasattr(self, "_upload_injected_skills"):
+                await self._upload_injected_skills()
             runner = FlotillaDagRunner(
                 config=fcfg,
                 task_dir=self.task.task_dir,
                 base_env=self.agent_environment,
-                run_dir=self.trial_dir,
+                run_dir=self.paths.trial_dir,
                 default_agent_config=self.config.agent,
                 settings=active_settings,
             )
@@ -962,10 +1069,31 @@ def install_flotilla_runtime(settings: FlotillaSettings | None = None) -> None:
         dag_result = await runner.run(run_prepare=False)
         self.result.step_results = dag_result.step_results
         self.result.agent_result = dag_result.aggregated_context
-        self.result.agent_stop_reason = "error" if not dag_result.ok else "answered"
+        if not dag_result.ok:
+            err_msg = "; ".join(f"{k}: {v}" for k, v in dag_result.failed_steps.items())
+            self.result.exception_info = ExceptionInfo.from_exception(
+                RuntimeError(f"Flotilla DAG failed: {err_msg}")
+            )
 
         if not self.config.verifier.disable and self.task.paths.discovered_test_path is not None:
-            await self._run_verification()
+            self.result.verifier = TimingInfo(started_at=self._now())
+            mode = resolve_task_verifier_mode(self.task.config)
+            user = self.task.config.verifier.user
+            try:
+                if mode == VerifierEnvironmentMode.SEPARATE:
+                    self.result.verifier_result = await self._run_separate_verifier(
+                        key="trial",
+                        timeout_sec=self._verifier_timeout_sec,
+                        artifacts_dir=self.paths.artifacts_dir,
+                        user=user,
+                    )
+                else:
+                    self.result.verifier_result = await self._run_shared_verifier(
+                        timeout_sec=self._verifier_timeout_sec,
+                        user=user,
+                    )
+            finally:
+                self.result.verifier.finished_at = self._now()
 
         await self._stop_agent_environment()
         self.paths.cleanup_empty_mount_dirs()

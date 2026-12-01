@@ -1,11 +1,11 @@
 """CollabBridge: pod-scoped peer messaging for DAG collab debates and pure peer swarms.
 
-Injects a zero-dependency standalone `collab` CLI into every participant container so
-Dockerfiles never need boilerplate board scripts. Supports two transports:
-
-- `host_relay` (default): Zero shared Docker volumes. Containers remain completely
-  filesystem-isolated; the host runtime relays outbox -> canonical room log -> peer inboxes.
-- `shared_volume`: Room-scoped directory `<mount_path>/<room_id>/` using atomic `fcntl.flock`.
+Injects a standalone `/usr/local/bin/collab` CLI into every participant container.
+- Uses `python3` inside the container when present, and falls back to pure POSIX `sh`
+  on minimal non-Python images (e.g. `node:22-slim`, `alpine`, `rust:1.85-slim`).
+- Host relay drains outboxes and done markers using pure POSIX `sh` (zero container
+  `python3` dependency) and parses JSON on the host.
+- Supports `host_relay` (zero shared volumes) and `shared_volume` (room-scoped directory).
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import shlex
 import time
 from datetime import UTC, datetime
@@ -25,6 +26,8 @@ from flotilla.models.dag import BoardConfig, CollabParticipant
 
 if TYPE_CHECKING:
     from flotilla.runtime.service_env import ServiceEnvironment
+
+logger = logging.getLogger(__name__)
 
 
 class CollabMessage(BaseModel):
@@ -51,10 +54,12 @@ class CollabTranscript(BaseModel):
     messages: list[CollabMessage] = Field(default_factory=list)
 
 
-# Zero-dependency Python 3 CLI injected into participant containers at `/usr/local/bin/collab`.
-COLLAB_CLI_SCRIPT = r'''#!/usr/bin/env python3
-"""Flotilla standalone collab CLI injected into swarm/collab participant containers."""
+# Polyglot shell entrypoint: delegates to embedded Python 3 if available, else pure POSIX sh.
+COLLAB_CLI_SCRIPT = r"""#!/bin/sh
+set -eu
 
+if command -v python3 >/dev/null 2>&1; then
+exec python3 - "$@" <<'PYEOF'
 from __future__ import annotations
 
 import argparse
@@ -261,17 +266,17 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_post = sub.add_parser("post", help="Post a message to the room")
-    p_post.add_argument("message", nargs="*", help="Message body (or use --file / stdin)")
-    p_post.add_argument("--file", help="Read message body from file")
-    p_post.add_argument("--to", default="all", help="Recipient peer name or 'all'")
-    p_post.add_argument("--tag", default="message", help="Optional message tag (e.g. critique, proposal)")
+    p_post.add_argument("message", nargs="*")
+    p_post.add_argument("--file")
+    p_post.add_argument("--to", default="all")
+    p_post.add_argument("--tag", default="message")
     p_post.set_defaults(func=cmd_post)
 
     p_read = sub.add_parser("read", help="Read unread messages")
-    p_read.add_argument("--wait", type=float, default=0.0, help="Seconds to wait for new messages")
-    p_read.add_argument("--all", action="store_true", help="Ignore cursor and read all")
-    p_read.add_argument("--include-self", action="store_true", help="Include messages sent by self")
-    p_read.add_argument("--json", action="store_true", help="Output JSON")
+    p_read.add_argument("--wait", type=float, default=0.0)
+    p_read.add_argument("--all", action="store_true")
+    p_read.add_argument("--include-self", action="store_true")
+    p_read.add_argument("--json", action="store_true")
     p_read.set_defaults(func=cmd_read)
 
     p_hist = sub.add_parser("history", help="Show room transcript")
@@ -292,7 +297,128 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-'''
+PYEOF
+fi
+
+# Pure POSIX sh fallback for containers without python3 (e.g. node:22-slim, alpine, rust)
+ROOM_ID="${FLOTILLA_ROOM_ID:-default}"
+BOARD_PATH="${FLOTILLA_BOARD_PATH:-/run/flotilla/board}"
+PEER="${FLOTILLA_PEER_NAME:-peer}"
+ROOM_DIR="${BOARD_PATH}/${ROOM_ID}"
+mkdir -p "${ROOM_DIR}/outbox" "${ROOM_DIR}/inbox" "${ROOM_DIR}/done" "${ROOM_DIR}/cursors"
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '
+}
+
+CMD="${1:-}"
+[ -n "$CMD" ] || { echo "Usage: collab {post|read|history|done|status}" >&2; exit 2; }
+shift
+
+case "$CMD" in
+    post)
+        TO="all"
+        TAG="message"
+        FILE=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --to) TO="$2"; shift 2 ;;
+                --tag) TAG="$2"; shift 2 ;;
+                --file) FILE="$2"; shift 2 ;;
+                *) break ;;
+            esac
+        done
+        if [ -n "$FILE" ]; then
+            BODY="$(cat "$FILE")"
+        elif [ $# -gt 0 ]; then
+            BODY="$*"
+        else
+            BODY="$(cat)"
+        fi
+        TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        MSG_ID="$(date +%s)_$$_$(od -An -N2 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || echo 00).json"
+        TMP="${ROOM_DIR}/outbox/.${MSG_ID}.tmp"
+        DST="${ROOM_DIR}/outbox/${MSG_ID}"
+        printf '{"ts":"%s","room_id":"%s","sender":"%s","to":"%s","tag":"%s","body":"%s"}\n' \
+            "$TS" "$(json_escape "$ROOM_ID")" "$(json_escape "$PEER")" \
+            "$(json_escape "$TO")" "$(json_escape "$TAG")" "$(json_escape "$BODY")" > "$TMP"
+        mv "$TMP" "$DST"
+        printf '{"ok":true,"queued":"%s"}\n' "$MSG_ID"
+        ;;
+    read|history)
+        WAIT=0
+        JSON_OUT=0
+        ALL=0
+        [ "$CMD" = "history" ] && ALL=1
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --wait) WAIT="$2"; shift 2 ;;
+                --json) JSON_OUT=1; shift ;;
+                --all|--include-self) ALL=1; shift ;;
+                --limit) shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        CURSOR_FILE="${ROOM_DIR}/cursors/${PEER}.cursor"
+        CURSOR=0
+        [ "$ALL" -eq 0 ] && [ -f "$CURSOR_FILE" ] && CURSOR="$(cat "$CURSOR_FILE" 2>/dev/null || echo 0)"
+        ELAPSED=0
+        while :; do
+            FOUND=0
+            OUT_LINES=""
+            MAX_SEQ="$CURSOR"
+            for f in "${ROOM_DIR}/inbox"/*.json; do
+                [ -f "$f" ] || continue
+                BASE="$(basename "$f" .json)"
+                SEQ="$(expr "$BASE" + 0 2>/dev/null || echo 0)"
+                if [ "$ALL" -eq 1 ] || [ "$SEQ" -gt "$CURSOR" ]; then
+                    FOUND=1
+                    [ "$SEQ" -gt "$MAX_SEQ" ] && MAX_SEQ="$SEQ"
+                    LINE="$(cat "$f")"
+                    if [ -z "$OUT_LINES" ]; then
+                        OUT_LINES="$LINE"
+                    else
+                        OUT_LINES="${OUT_LINES}
+${LINE}"
+                    fi
+                fi
+            done
+            if [ "$FOUND" -eq 1 ] || [ "$ELAPSED" -ge "${WAIT%.*}" ]; then
+                [ "$ALL" -eq 0 ] && [ "$FOUND" -eq 1 ] && printf '%s' "$MAX_SEQ" > "$CURSOR_FILE"
+                if [ "$JSON_OUT" -eq 1 ]; then
+                    if [ "$FOUND" -eq 1 ]; then
+                        printf '[%s]\n' "$(printf '%s\n' "$OUT_LINES" | paste -sd, -)"
+                    else
+                        echo "[]"
+                    fi
+                else
+                    [ "$FOUND" -eq 1 ] && printf '%s\n' "$OUT_LINES"
+                fi
+                exit 0
+            fi
+            sleep 1
+            ELAPSED=$((ELAPSED + 1))
+        done
+        ;;
+    done)
+        SUMMARY="${*:-done}"
+        TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        TMP="${ROOM_DIR}/done/.${PEER}.json.tmp"
+        DST="${ROOM_DIR}/done/${PEER}.json"
+        printf '{"peer":"%s","ts":"%s","summary":"%s"}\n' \
+            "$(json_escape "$PEER")" "$TS" "$(json_escape "$SUMMARY")" > "$TMP"
+        mv "$TMP" "$DST"
+        printf '{"ok":true,"done":"%s"}\n' "$PEER"
+        ;;
+    status)
+        echo "{\"room_id\":\"${ROOM_ID}\",\"peer\":\"${PEER}\",\"transport\":\"host_relay\"}"
+        ;;
+    *)
+        echo "Unknown collab subcommand: $CMD" >&2
+        exit 2
+        ;;
+esac
+"""
 
 
 class CollabBridge:
@@ -342,7 +468,6 @@ class CollabBridge:
         return self.participants[0].name if self.participants else None
 
     def env_for_participant(self, participant_name: str) -> dict[str, str]:
-        """Environment variables injected via `scoped_exec_env` into each peer's commands."""
         return {
             "FLOTILLA_ROOM_ID": self.room_id,
             "FLOTILLA_BOARD_PATH": self.board.mount_path,
@@ -353,7 +478,6 @@ class CollabBridge:
         }
 
     def prompt_preamble(self, participant: CollabParticipant) -> str:
-        """Concise protocol instructions appended to each participant's prompt."""
         peers = ", ".join(p.name for p in self.participants if p.name != participant.name)
         cli = Path(self.board.cli_path).name
         role_note = " You are the room leader." if participant.leader else ""
@@ -369,19 +493,24 @@ class CollabBridge:
         )
 
     async def setup(self) -> None:
-        """Create room directories and inject the standalone `collab` CLI into every container."""
+        """Create room directories and inject the polyglot `collab` CLI into every container."""
         seen_services: set[str] = set()
         room_dir = self.container_room_dir
         for participant in self.participants:
             env = self.service_envs[participant.name]
             if env.service not in seen_services:
                 seen_services.add(env.service)
-                await env.exec(
+                res = await env.exec(
                     f"mkdir -p {shlex.quote(room_dir)}/inbox "
                     f"{shlex.quote(room_dir)}/outbox "
                     f"{shlex.quote(room_dir)}/done "
                     f"{shlex.quote(room_dir)}/cursors"
                 )
+                if res.return_code != 0:
+                    raise RuntimeError(
+                        f"Failed initializing collab room dir on '{env.service}': "
+                        f"{res.stderr or res.stdout}"
+                    )
                 if self.board.inject_cli:
                     await env.upload_bytes(
                         COLLAB_CLI_SCRIPT.encode("utf-8"),
@@ -392,7 +521,8 @@ class CollabBridge:
 
     def should_stop(self) -> tuple[bool, str | None]:
         """Evaluate configured room termination policy."""
-        if len(self._messages) >= self.board.max_rounds * len(self.participants):
+        # Hard safety cap on total messages across the room
+        if len(self._messages) >= self.board.max_rounds * max(1, len(self.participants)):
             return True, "max_rounds"
         if self.board.stop_when == "max_rounds":
             return False, None
@@ -413,56 +543,65 @@ class CollabBridge:
         return False, None
 
     async def sync_once(self) -> int:
-        """Drain outboxes / done markers from containers and fan out new messages to inboxes.
-
-        Returns the number of newly ingested messages during this sync cycle.
-        """
+        """Drain outboxes / done markers using pure POSIX `sh` and fan out to peer inboxes."""
         new_count = 0
         room_dir = self.container_room_dir
 
         if self.board.transport == "shared_volume":
-            # Poll the first container's shared log and done markers.
             first_env = self.service_envs[self.participants[0].name]
             res = await first_env.exec(
                 f"if [ -f {shlex.quote(room_dir)}/messages.jsonl ]; then "
                 f"cat {shlex.quote(room_dir)}/messages.jsonl; fi"
             )
-            parsed: list[CollabMessage] = []
-            for line in (res.stdout or "").splitlines():
-                line = line.strip()
-                if line:
-                    parsed.append(CollabMessage.model_validate_json(line))
-            if len(parsed) > len(self._messages):
-                new_count = len(parsed) - len(self._messages)
-                self._messages = parsed
-                self._last_activity_mono = time.monotonic()
+            if res.return_code != 0:
+                logger.warning(
+                    "CollabBridge shared_volume poll failed on '%s': %s",
+                    first_env.service,
+                    res.stderr or res.stdout,
+                )
+            else:
+                parsed: list[CollabMessage] = []
+                for line in (res.stdout or "").splitlines():
+                    line = line.strip()
+                    if line:
+                        parsed.append(CollabMessage.model_validate_json(line))
+                if len(parsed) > len(self._messages):
+                    new_count = len(parsed) - len(self._messages)
+                    self._messages = parsed
+                    self._last_activity_mono = time.monotonic()
             await self._poll_done_markers(first_env, room_dir)
             return new_count
 
-        # host_relay transport: drain each peer's isolated outbox and fan out to target inboxes.
-        drain_script = (
-            "import glob, json, os, sys\n"
-            "d = sys.argv[1]\n"
-            "out = []\n"
-            "for p in sorted(glob.glob(os.path.join(d, '*.json'))):\n"
-            "    with open(p, encoding='utf-8') as f:\n"
-            "        out.append(json.loads(f.read()))\n"
-            "    os.remove(p)\n"
-            "print(json.dumps(out))\n"
+        # host_relay transport: drain each peer's isolated outbox via pure POSIX sh (no python3).
+        q_outbox = shlex.quote(f"{room_dir}/outbox")
+        drain_cmd = (
+            f"for f in {q_outbox}/*.json; do "
+            f'[ -f "$f" ] || continue; '
+            f'cat "$f"; printf "\\n"; rm -f "$f"; '
+            f"done"
         )
         for participant in self.participants:
             env = self.service_envs[participant.name]
-            drain_cmd = (
-                f"python3 -c {shlex.quote(drain_script)} {shlex.quote(room_dir + '/outbox')}"
-            )
             res = await env.exec(drain_cmd)
-            raw_list = (res.stdout or "").strip()
-            if res.return_code == 0 and raw_list:
-                try:
-                    items = json.loads(raw_list)
-                except json.JSONDecodeError:
-                    items = []
-                for item in items:
+            if res.return_code != 0:
+                logger.warning(
+                    "CollabBridge outbox drain failed on '%s' (rc=%d): %s",
+                    env.service,
+                    res.return_code,
+                    (res.stderr or res.stdout or "").strip(),
+                )
+            else:
+                for line in (res.stdout or "").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        logger.warning(
+                            "Ignoring malformed outbox message from %s", participant.name
+                        )
+                        continue
                     msg = CollabMessage(
                         seq=len(self._messages) + 1,
                         ts=item.get("ts") or datetime.now(UTC).isoformat(),
@@ -498,38 +637,35 @@ class CollabBridge:
         return new_count
 
     async def _poll_done_markers(self, env: ServiceEnvironment, room_dir: str) -> None:
-        done_script = (
-            "import glob, json, os, sys\n"
-            "d = sys.argv[1]\n"
-            "out = {}\n"
-            "for p in sorted(glob.glob(os.path.join(d, '*.json'))):\n"
-            "    with open(p, encoding='utf-8') as f:\n"
-            "        data = json.loads(f.read())\n"
-            "    key = data.get('peer', os.path.splitext(os.path.basename(p))[0])\n"
-            "    out[key] = data.get('summary', 'done')\n"
-            "print(json.dumps(out))\n"
+        q_done = shlex.quote(f"{room_dir}/done")
+        done_cmd = (
+            f'for f in {q_done}/*.json; do [ -f "$f" ] || continue; cat "$f"; printf "\\n"; done'
         )
-        done_cmd = f"python3 -c {shlex.quote(done_script)} {shlex.quote(room_dir + '/done')}"
         res = await env.exec(done_cmd)
-        raw = (res.stdout or "").strip()
-        if res.return_code == 0 and raw:
+        if res.return_code != 0:
+            return
+        for line in (res.stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
             try:
-                markers: dict[str, Any] = json.loads(raw)
+                data: dict[str, Any] = json.loads(line)
             except json.JSONDecodeError:
-                return
-            for peer_name, summary in markers.items():
-                if peer_name not in self._done_peers:
-                    self._done_peers[peer_name] = str(summary)
-                    self._last_activity_mono = time.monotonic()
+                continue
+            peer_name = str(data.get("peer", "")).strip()
+            if peer_name and peer_name not in self._done_peers:
+                self._done_peers[peer_name] = str(data.get("summary", "done"))
+                self._last_activity_mono = time.monotonic()
 
     async def start_relay(self) -> None:
-        """Start background sync loop that stops once `should_stop()` triggers or `stop_relay()` runs."""
         self._stop_event.clear()
 
         async def _loop() -> None:
             while not self._stop_event.is_set():
-                with contextlib.suppress(Exception):
+                try:
                     await self.sync_once()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("CollabBridge relay error in room '%s': %s", self.room_id, exc)
                 stop, reason = self.should_stop()
                 if stop:
                     self._stop_reason = reason or "stopped"
@@ -546,7 +682,6 @@ class CollabBridge:
         self._relay_task = asyncio.create_task(_loop())
 
     async def wait_until_stopped(self, timeout_sec: float | None = None) -> str:
-        """Wait for the stop condition (or timeout) and return the stop reason."""
         if timeout_sec is None:
             await self._stop_event.wait()
             return self._stop_reason
@@ -565,12 +700,12 @@ class CollabBridge:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._relay_task
             self._relay_task = None
-        # One final drain so late messages before teardown are captured.
-        with contextlib.suppress(Exception):
+        try:
             await self.sync_once()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Final CollabBridge drain error in room '%s': %s", self.room_id, exc)
 
     def export_transcript(self, output_path: Path) -> CollabTranscript:
-        """Write canonical room transcript JSON and JSONL to disk."""
         rounds = (
             (len(self._messages) + len(self.participants) - 1) // len(self.participants)
             if self.participants
