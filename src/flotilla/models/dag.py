@@ -543,11 +543,9 @@ def _collect_service_agents(
         if step.board.dynamic:
             for standby in step.board.standby_services:
                 all_services.add(standby)
-                service_agents.setdefault(standby, set()).add("__default__")
             if step.board.standby_pool and step.board.standby_pool in pools:
                 for standby in pools[step.board.standby_pool].services:
                     all_services.add(standby)
-                    service_agents.setdefault(standby, set()).add("__default__")
     elif step.mode == "command":
         if step.pool is not None:
             all_services.update(pools[step.pool].services)

@@ -202,43 +202,48 @@ async def run_eval_from_run(
             settings=settings,
         )
 
-        # If the user asked to test a different model or harness against this prod case,
-        # patch the temporary task's `[agents.*]` table as well as the default trial agent.
+        # Resolve the eval agent: either explicit override or the prod task's recorded primary agent.
         eval_agent: AgentSpec | None = None
+        cfg_path = eval_task_dir / "task.toml"
+        task_cfg = FlotillaTaskConfig.from_toml_file(cfg_path) if cfg_path.is_file() else None
         if agent_override_model or agent_override_harness or agent_override_import_path:
             eff_harness = agent_override_harness
             eff_import = agent_override_import_path
             if eff_harness is None and eff_import is None:
-                fallback_h = node.harness or (
-                    settings.default_harness if settings is not None else "codex"
-                )
-                if ":" in fallback_h:
-                    eff_import = fallback_h
+                if task_cfg and task_cfg.agents:
+                    first_spec = next(iter(task_cfg.agents.values()))
+                    eff_harness = first_spec.harness
+                    eff_import = first_spec.import_path
                 else:
-                    eff_harness = fallback_h
+                    fallback_h = node.harness or (
+                        settings.default_harness if settings is not None else "codex"
+                    )
+                    if ":" in fallback_h:
+                        eff_import = fallback_h
+                    else:
+                        eff_harness = fallback_h
             eval_agent = AgentSpec(
                 harness=eff_harness,
                 import_path=eff_import,
                 model=agent_override_model or node.model,
             )
-            cfg_path = eval_task_dir / "task.toml"
-            if cfg_path.is_file():
-                cfg = FlotillaTaskConfig.from_toml_file(cfg_path)
-                if cfg.agents:
-                    patched_agents = {}
-                    for k, spec in cfg.agents.items():
-                        upd: dict[str, Any] = {}
-                        if agent_override_model:
-                            upd["model"] = agent_override_model
-                        if agent_override_import_path:
-                            upd["import_path"] = agent_override_import_path
-                            upd["harness"] = None
-                        elif agent_override_harness:
-                            upd["harness"] = agent_override_harness
-                            upd["import_path"] = None
-                        patched_agents[k] = spec.model_copy(update=upd)
-                    cfg = cfg.model_copy(update={"agents": patched_agents})
-                    cfg_path.write_text(cfg.model_dump_toml(), encoding="utf-8")
+            if task_cfg is not None and task_cfg.agents:
+                patched_agents = {}
+                for k, spec in task_cfg.agents.items():
+                    upd: dict[str, Any] = {}
+                    if agent_override_model:
+                        upd["model"] = agent_override_model
+                    if agent_override_import_path:
+                        upd["import_path"] = agent_override_import_path
+                        upd["harness"] = None
+                    elif agent_override_harness:
+                        upd["harness"] = agent_override_harness
+                        upd["import_path"] = None
+                    patched_agents[k] = spec.model_copy(update=upd)
+                task_cfg = task_cfg.model_copy(update={"agents": patched_agents})
+                cfg_path.write_text(task_cfg.model_dump_toml(), encoding="utf-8")
+        elif task_cfg is not None and task_cfg.agents:
+            eval_agent = next(iter(task_cfg.agents.values()))
 
         provider = environment_provider or node.environment.provider
         dest_run_dir = (

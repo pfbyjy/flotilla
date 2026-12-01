@@ -1250,6 +1250,24 @@ def install_flotilla_runtime(settings: FlotillaSettings | None = None) -> None:
             )
 
         if not self.config.verifier.disable and self.task.paths.discovered_test_path is not None:
+            # Mirror collected step outputs (which may have been written on sidecar peer containers)
+            # and `events.jsonl` onto `main` so Harbor's verifier can grade them seamlessly.
+            main_env = runner._service_env("main")
+            for step in runner.config.steps:
+                step_outs = dag_result.collected_outputs.get(step.name, {})
+                for out_spec in step.outputs:
+                    host_path = step_outs.get(out_spec.path) or step_outs.get(out_spec.logical_name)
+                    if host_path is not None and host_path.exists():
+                        with contextlib.suppress(Exception):
+                            if host_path.is_dir():
+                                await main_env.upload_dir(host_path, out_spec.path)
+                            else:
+                                await main_env.upload_file(host_path, out_spec.path)
+            events_file = self.paths.trial_dir / "events.jsonl"
+            if events_file.is_file():
+                with contextlib.suppress(Exception):
+                    await main_env.upload_file(events_file, "/logs/flotilla/events.jsonl")
+
             self.result.verifier = TimingInfo(started_at=self._now())
             mode = resolve_task_verifier_mode(self.task.config)
             user = self.task.config.verifier.user
