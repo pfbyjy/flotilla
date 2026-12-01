@@ -34,7 +34,8 @@ from harbor.models.trial.paths import EnvironmentPaths
 from harbor.models.trial.result import ExceptionInfo, StepResult, TimingInfo
 from harbor.trial.trial import load_model_usage_from_trajectory, resolve_task_verifier_mode
 
-from flotilla.bridges.collab import CollabBridge
+from flotilla.bridges.collab import CollabBridge, ControlRequest
+from flotilla.events import EventLog
 from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec, infer_provider
 from flotilla.models.dag import (
     CollabParticipant,
@@ -171,9 +172,11 @@ class FlotillaDagRunner:
         self._pools = PoolManager(config.pools)
         self._installed_agents: set[tuple[str, str]] = set()
         self._setup_lock = asyncio.Lock()
+        self._setup_pair_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
         self._artifacts_root = self.run_dir / "step_artifacts"
         self._logs_root = self.run_dir / "step_logs"
+        self._event_log = EventLog(self.run_dir / "events.jsonl")
         self._collected_outputs: dict[str, dict[str, Path]] = {}
         self._transcripts: dict[str, Path] = {}
         self._step_results: dict[str, StepResult] = {}
@@ -266,13 +269,50 @@ class FlotillaDagRunner:
             f"(checked inline prompt, prompt_file, steps/{step.name}/instruction.md)."
         )
 
+    async def _ensure_harness_installed(
+        self,
+        *,
+        service: str,
+        agent_ref: AgentRef | None,
+        override: AgentOverride | None = None,
+    ) -> None:
+        """Install the requested agent harness on `service` once (safe for dynamic runtime spawn)."""
+        agent_cfg, _ = self.resolve_agent_config(agent_ref=agent_ref, override=override)
+        agent_id = agent_cfg.import_path or agent_cfg.name or "default"
+        pair_key = (service, agent_id)
+        async with self._setup_lock:
+            if pair_key in self._installed_agents:
+                return
+            pair_lock = self._setup_pair_locks.setdefault(pair_key, asyncio.Lock())
+
+        async with pair_lock:
+            async with self._setup_lock:
+                if pair_key in self._installed_agents:
+                    return
+            svc_env = self._service_env(service)
+            cache_dir = self.config.execution.agent_tools_cache_dir
+            if cache_dir:
+                exists, _ = await svc_env.path_exists(f"{cache_dir.rstrip('/')}/{agent_id}")
+                if exists:
+                    async with self._setup_lock:
+                        self._installed_agents.add(pair_key)
+                    return
+            logs_dir = self._logs_root / "_setup" / service / agent_id.replace(":", "_")
+            agent = self._agent_builder(agent_cfg, logs_dir)
+            with (
+                svc_env.with_default_user(self.config.agent.user),
+                svc_env.scoped_exec_env(agent_cfg.env),
+            ):
+                await agent.setup(svc_env)  # type: ignore[arg-type]
+            async with self._setup_lock:
+                self._installed_agents.add(pair_key)
+
     async def prepare(self) -> None:
         """Selectively install only the agent harnesses needed by each service container."""
         setup_sem = asyncio.Semaphore(self.config.execution.max_parallel_setup)
         stagger_sec = self.config.execution.setup_stagger_ms / 1000.0
-        cache_dir = self.config.execution.agent_tools_cache_dir
 
-        pairs: list[tuple[str, str, HarborAgentConfig]] = []
+        pairs: list[tuple[str, AgentRef | None]] = []
         seen_keys: set[tuple[str, str]] = set()
         for service, agent_keys in self.plan.service_agents.items():
             for key in sorted(agent_keys):
@@ -292,34 +332,15 @@ class FlotillaDagRunner:
                 pair_key = (service, agent_id)
                 if pair_key not in seen_keys:
                     seen_keys.add(pair_key)
-                    pairs.append((service, agent_id, agent_cfg))
+                    pairs.append((service, ref))
 
-        async def _install_one(
-            idx: int, service: str, agent_id: str, cfg: HarborAgentConfig
-        ) -> None:
+        async def _install_one(idx: int, service: str, ref: AgentRef | None) -> None:
             if stagger_sec > 0 and idx > 0:
                 await asyncio.sleep(stagger_sec * idx)
             async with setup_sem:
-                svc_env = self._service_env(service)
-                if cache_dir:
-                    exists, _ = await svc_env.path_exists(f"{cache_dir.rstrip('/')}/{agent_id}")
-                    if exists:
-                        async with self._setup_lock:
-                            self._installed_agents.add((service, agent_id))
-                        return
-                logs_dir = self._logs_root / "_setup" / service / agent_id.replace(":", "_")
-                agent = self._agent_builder(cfg, logs_dir)
-                with (
-                    svc_env.with_default_user(self.config.agent.user),
-                    svc_env.scoped_exec_env(cfg.env),
-                ):
-                    await agent.setup(svc_env)  # type: ignore[arg-type]
-                async with self._setup_lock:
-                    self._installed_agents.add((service, agent_id))
+                await self._ensure_harness_installed(service=service, agent_ref=ref)
 
-        await asyncio.gather(
-            *(_install_one(i, svc, aid, cfg) for i, (svc, aid, cfg) in enumerate(pairs))
-        )
+        await asyncio.gather(*(_install_one(i, svc, ref) for i, (svc, ref) in enumerate(pairs)))
 
     async def _stage_inputs_and_files(
         self,
@@ -349,6 +370,13 @@ class FlotillaDagRunner:
                     await env.upload_file(host_path, inp.mount_as)
                 if inp.read_only:
                     await env.set_read_only(inp.mount_as)
+            self._event_log.emit(
+                "artifact_handoff",
+                node=step.name,
+                actor=inp.from_step,
+                target=step.name,
+                data={"artifact": inp.path, "mount_as": inp.mount_as},
+            )
 
         for sf in step.files:
             for env in target_envs:
@@ -609,9 +637,11 @@ class FlotillaDagRunner:
         return await _run_on_service(step.service or "main")
 
     async def _execute_collab_or_swarm_step(self, step: FlotillaStepConfig) -> AgentContext:
-        """Execute a `mode='collab'` or `mode='swarm'` step and stop peers when room stops."""
+        """Execute a `mode='collab'` or `mode='swarm'` step with optional dynamic spawn/remove."""
         async with contextlib.AsyncExitStack() as stack:
+            all_participants: dict[str, CollabParticipant] = {p.name: p for p in step.participants}
             participant_envs: dict[str, ServiceEnvironment] = {}
+            initial_services: set[str] = set()
             for p in step.participants:
                 if p.pool is not None:
                     svc = await stack.enter_async_context(
@@ -623,22 +653,26 @@ class FlotillaDagRunner:
                 else:
                     svc_env = self._service_env(p.service or p.name)
                 participant_envs[p.name] = svc_env
+                initial_services.add(svc_env.service)
 
             unique_envs = list({env.service: env for env in participant_envs.values()}.values())
             await self._stage_inputs_and_files(step, unique_envs)
 
-            bridge = CollabBridge(
-                room_id=step.board.room_id or step.name,
-                board=step.board,
-                participants=step.participants,
-                service_envs=participant_envs,
-            )
-            await bridge.setup()
-            await bridge.start_relay()
+            standby_queue: list[str] = [
+                svc for svc in step.board.standby_services if svc not in initial_services
+            ]
+            peer_stacks: dict[str, contextlib.AsyncExitStack] = {}
+            peer_services: dict[str, str] = {
+                name: env.service for name, env in participant_envs.items()
+            }
+            spawned_peers: list[str] = []
 
             participant_contexts: dict[str, AgentContext] = {}
             participant_models: dict[str, str] = {}
             participant_errors: dict[str, Exception] = {}
+            p_tasks: dict[str, asyncio.Task[None]] = {}
+            roster_changed = asyncio.Event()
+            membership_lock = asyncio.Lock()
 
             async def _run_participant(p: CollabParticipant) -> None:
                 svc_env = participant_envs[p.name]
@@ -662,30 +696,159 @@ class FlotillaDagRunner:
                 except Exception as exc:  # noqa: BLE001
                     participant_errors[p.name] = exc
 
-            p_tasks: dict[str, asyncio.Task[None]] = {
-                p.name: asyncio.create_task(_run_participant(p)) for p in step.participants
-            }
-            all_peers_fut = asyncio.gather(*p_tasks.values())
+            async def _handle_spawn(req: ControlRequest) -> None:
+                async with membership_lock:
+                    active_names = {p.name for p in bridge.active_participants}
+                    if not req.peer or req.peer in active_names:
+                        raise ValueError(
+                            f"Peer '{req.peer}' is empty or already active in this swarm."
+                        )
+                    if len(active_names) >= step.board.max_peers:
+                        raise RuntimeError(
+                            f"Swarm is at max_peers={step.board.max_peers}; "
+                            "remove a peer before spawning another."
+                        )
+                    if req.agent is not None and req.agent not in self.config.agents:
+                        raise ValueError(
+                            f"Unknown agent '{req.agent}'. "
+                            f"Available agents: {sorted(self.config.agents)}"
+                        )
+
+                    has_leader = any(p.leader for p in bridge.active_participants)
+                    # Validate peer slug & fields before reserving or touching a standby container.
+                    candidate_peer = CollabParticipant(
+                        name=req.peer,
+                        service="__pending__",
+                        agent=req.agent,
+                        prompt=req.prompt
+                        or (
+                            f"You were spawned into swarm '{step.name}' by "
+                            f"'{req.requested_by}'. Read `collab history` and collaborate."
+                        ),
+                        leader=False,
+                        on_error="degrade_to_leader" if has_leader else "fail_step",
+                    )
+
+                    leased_stack: contextlib.AsyncExitStack | None = None
+                    if standby_queue:
+                        svc = standby_queue.pop(0)
+                    elif step.board.standby_pool is not None:
+                        leased_stack = contextlib.AsyncExitStack()
+                        svc = await leased_stack.enter_async_context(
+                            self._pools.lease(step.board.standby_pool, timeout_sec=10.0)
+                        )
+                    else:
+                        raise RuntimeError(
+                            "No standby container available; remove a peer or raise max_peers."
+                        )
+
+                    try:
+                        svc_env = self._service_env(svc)
+                        reset_targets = ["/outputs"]
+                        if step.board.transport == "host_relay":
+                            reset_targets.append(bridge.container_room_dir)
+                        await svc_env.clean_paths(reset_targets)
+                        await self._stage_inputs_and_files(step, [svc_env])
+                        await self._ensure_harness_installed(
+                            service=svc,
+                            agent_ref=(
+                                req.agent if req.agent is not None else step.effective_agent_ref
+                            ),
+                            override=step.agent_override,
+                        )
+                        new_peer = candidate_peer.model_copy(update={"service": svc})
+                        all_participants[new_peer.name] = new_peer
+                        participant_envs[new_peer.name] = svc_env
+                        peer_services[new_peer.name] = svc
+                        if leased_stack is not None:
+                            peer_stacks[new_peer.name] = leased_stack
+                        spawned_peers.append(new_peer.name)
+
+                        await bridge.add_peer(new_peer, svc_env, spawned_by=req.requested_by)
+                        p_tasks[new_peer.name] = asyncio.create_task(_run_participant(new_peer))
+                        roster_changed.set()
+                    except Exception:
+                        if leased_stack is not None:
+                            await leased_stack.aclose()
+                        elif svc not in standby_queue:
+                            standby_queue.insert(0, svc)
+                        raise
+
+            async def _handle_remove(req: ControlRequest) -> None:
+                async with membership_lock:
+                    active_names = {p.name for p in bridge.active_participants}
+                    if req.peer not in active_names:
+                        raise ValueError(f"Peer '{req.peer}' is not currently active.")
+                    if len(active_names) <= 1:
+                        raise ValueError("Cannot remove the last active peer in the swarm.")
+
+                    await bridge.remove_peer(
+                        req.peer,
+                        removed_by=req.requested_by,
+                        reason=req.reason,
+                    )
+                    task = p_tasks.get(req.peer)
+                    if task is not None and not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+
+                    leased = peer_stacks.pop(req.peer, None)
+                    if leased is not None:
+                        await leased.aclose()
+                    else:
+                        recycled = peer_services.get(req.peer)
+                        if recycled and recycled not in standby_queue:
+                            standby_queue.append(recycled)
+                    roster_changed.set()
+
+            bridge = CollabBridge(
+                room_id=step.board.room_id or step.name,
+                board=step.board,
+                participants=step.participants,
+                service_envs=participant_envs,
+                event_log=self._event_log,
+                node_name=step.name,
+                on_spawn=_handle_spawn,
+                on_remove=_handle_remove,
+            )
+            await bridge.setup()
+            await bridge.start_relay()
+
+            for p in step.participants:
+                p_tasks[p.name] = asyncio.create_task(_run_participant(p))
             stop_waiter = asyncio.create_task(bridge.wait_until_stopped())
 
             try:
-                done, _ = await asyncio.wait(
-                    {all_peers_fut, stop_waiter},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if stop_waiter in done and not all_peers_fut.done():
-                    # Room stop policy fired (e.g. leader_done / max_rounds / quiescence).
-                    # Give peers a tiny grace tick to exit cleanly, then cancel stragglers.
-                    _, pending = await asyncio.wait(p_tasks.values(), timeout=0.5)
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                else:
+                while True:
+                    roster_changed.clear()
+                    pending_peers = [t for t in p_tasks.values() if not t.done()]
+                    if not pending_peers:
+                        break
+                    roster_waiter = asyncio.create_task(roster_changed.wait())
+                    done, _ = await asyncio.wait(
+                        {stop_waiter, roster_waiter, *pending_peers},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not roster_waiter.done():
+                        roster_waiter.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await roster_waiter
+
+                    if stop_waiter in done:
+                        still_running = [t for t in p_tasks.values() if not t.done()]
+                        if still_running:
+                            _, still_pending = await asyncio.wait(still_running, timeout=0.5)
+                            for task in still_pending:
+                                task.cancel()
+                            if still_pending:
+                                await asyncio.gather(*still_pending, return_exceptions=True)
+                        break
+
+                if not stop_waiter.done():
                     stop_waiter.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await stop_waiter
-                    await all_peers_fut
             except asyncio.CancelledError:
                 for task in p_tasks.values():
                     task.cancel()
@@ -694,6 +857,9 @@ class FlotillaDagRunner:
                 raise
             finally:
                 await bridge.stop_relay(reason="participants_finished")
+                for leased in list(peer_stacks.values()):
+                    await leased.aclose()
+                peer_stacks.clear()
 
             transcript_path = self._artifacts_root / step.name / "room-transcript.json"
             transcript = bridge.export_transcript(transcript_path)
@@ -701,19 +867,19 @@ class FlotillaDagRunner:
 
             if participant_errors:
                 fatal: list[tuple[str, Exception]] = []
-                for p in step.participants:
-                    if p.name not in participant_errors:
+                for p_name, err in participant_errors.items():
+                    if p_name in bridge.removed_peers:
                         continue
-                    err = participant_errors[p.name]
-                    if p.on_error == "degrade_to_leader" and not p.leader:
+                    p = all_participants.get(p_name)
+                    if p is not None and p.on_error == "degrade_to_leader" and not p.leader:
                         logger.warning(
                             "Participant '%s' in step '%s' failed (%s); degrading to leader.",
-                            p.name,
+                            p_name,
                             step.name,
                             err,
                         )
                         continue
-                    fatal.append((p.name, err))
+                    fatal.append((p_name, err))
                 if fatal:
                     first_name, first_err = fatal[0]
                     raise RuntimeError(
@@ -721,13 +887,14 @@ class FlotillaDagRunner:
                         f"{first_err}"
                     ) from first_err
 
+            all_used_envs = list({env.service: env for env in participant_envs.values()}.values())
             ordered_envs = sorted(
-                unique_envs,
+                all_used_envs,
                 key=lambda e: (
                     0
                     if any(
                         p.leader and participant_envs[p.name].service == e.service
-                        for p in step.participants
+                        for p in all_participants.values()
                     )
                     else 1
                 ),
@@ -747,7 +914,9 @@ class FlotillaDagRunner:
                 "room_id": transcript.room_id,
                 "stop_reason": transcript.stop_reason,
                 "message_count": len(transcript.messages),
-                "participants": [p.name for p in step.participants],
+                "participants": [p.name for p in all_participants.values()],
+                "spawned_participants": spawned_peers,
+                "removed_participants": dict(bridge.removed_peers),
                 "degraded_participants": sorted(participant_errors.keys()),
             }
             return combined_ctx

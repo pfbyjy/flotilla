@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.trial.config import (
@@ -41,6 +41,7 @@ from harbor.models.trial.config import (
 )
 from harbor.trial.trial import Trial
 
+from flotilla.events import EventLog
 from flotilla.models.agents import AgentRef, AgentSpec
 from flotilla.models.dag import (
     BoardConfig,
@@ -92,7 +93,9 @@ def _referenced_agents(
     cfg: FlotillaTaskConfig,
     all_agents: dict[str, AgentSpec],
 ) -> dict[str, AgentSpec]:
-    """Keep only agents actually referenced by `cfg.steps` (avoids leaking unrelated env vars)."""
+    """Keep agents referenced by `cfg.steps` (or all agents when any swarm is dynamic)."""
+    if any(step.mode in ("collab", "swarm") and step.board.dynamic for step in cfg.steps):
+        return {k: all_agents[k] for k in sorted(all_agents)}
     used: set[str] = set()
     for step in cfg.steps:
         if step.agent_name:
@@ -197,6 +200,7 @@ class SandboxOutcome:
     outputs: dict[str, Path] = field(default_factory=dict)
     trajectory_paths: list[Path] = field(default_factory=list)
     transcript_path: Path | None = None
+    events_path: Path | None = None
     rewards: dict[str, float] | None = None
     model_usage: dict[str, ModelUsageRecord] = field(default_factory=dict)
     cost_usd: float = 0.0
@@ -323,11 +327,13 @@ class HarborSandboxBackend:
             if failed_steps and result.exception_info is not None:
                 err = "; ".join(failed_steps)
 
+        events_file = actual_trial_dir / "events.jsonl"
         return SandboxOutcome(
             status="failed" if err else "succeeded",
             outputs=outputs,
             trajectory_paths=trajectories,
             transcript_path=transcript_path,
+            events_path=events_file if events_file.is_file() else None,
             rewards=rewards,
             model_usage=usage_map,
             cost_usd=round(total_cost, 8),
@@ -389,6 +395,7 @@ class Run:
         ).resolve()
         self._nodes: list[NodeRecord] = []
         self._node_lock = asyncio.Lock()
+        self.event_log = EventLog(self.run_dir / "events.jsonl", run_id=self.run_id)
         self.manifest: RunManifest | None = None
 
     async def __aenter__(self) -> Run:
@@ -518,6 +525,8 @@ class Run:
         self,
         node_slug: str,
         inputs: dict[str, Path | str | NodeResult] | None,
+        *,
+        target_node: str | None = None,
     ) -> tuple[dict[str, str], list[StepFile]]:
         if not inputs:
             return {}, []
@@ -529,6 +538,14 @@ class Run:
         for idx, (mount_as, value) in enumerate(inputs.items()):
             if isinstance(value, NodeResult):
                 src = value.outputs_dir
+                if target_node:
+                    self.event_log.emit(
+                        "artifact_handoff",
+                        node=target_node,
+                        actor=value.name,
+                        target=target_node,
+                        data={"artifact": "*", "mount_as": mount_as},
+                    )
             elif isinstance(value, Path):
                 src = value
             else:
@@ -591,6 +608,7 @@ class Run:
     async def _record(self, rec: NodeRecord) -> None:
         async with self._node_lock:
             self._nodes.append(rec)
+            self.save_manifest()
 
     async def _execute_compiled_node(
         self,
@@ -612,6 +630,18 @@ class Run:
         provider = env_spec.provider if env_spec is not None else self.default_env.provider
 
         started_at = datetime.now(UTC)
+        self.event_log.emit(
+            "node_started",
+            node=name,
+            data={
+                "kind": kind,
+                "agent": agent_name,
+                "harness": agent_cfg.name,
+                "model": agent_cfg.model_name,
+                "image": env_spec.docker_image if env_spec else cfg.environment.docker_image,
+                "dynamic": any(s.board.dynamic for s in cfg.steps if s.mode in ("collab", "swarm")),
+            },
+        )
         with tempfile.TemporaryDirectory(prefix=f"flotilla_{node_slug}_") as tmp:
             task_dir = self.compiler.compile_task_config(
                 cfg,
@@ -628,6 +658,8 @@ class Run:
                 load_trajectory=load_trajectory,
             )
         finished_at = datetime.now(UTC)
+        if outcome.events_path is not None:
+            self.event_log.merge_from(outcome.events_path, node=name)
         out_dir, recorded_outputs = self._collect_node_outputs(node_slug, outcome.outputs)
 
         safe_cfg = sanitize_task_config_secrets(cfg)
@@ -670,6 +702,18 @@ class Run:
             error=outcome.error,
         )
         await self._record(rec)
+        self.event_log.emit(
+            "node_finished",
+            node=name,
+            data={
+                "kind": kind,
+                "status": rec.status,
+                "cost_usd": rec.cost_usd,
+                "outputs": sorted(recorded_outputs.keys()),
+                "rewards": rec.rewards,
+                "error": rec.error,
+            },
+        )
         return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def harbor_task(
@@ -700,6 +744,17 @@ class Run:
         shutil.copytree(tdir, snap_dir)
 
         started_at = datetime.now(UTC)
+        self.event_log.emit(
+            "node_started",
+            node=node_name,
+            data={
+                "kind": "harbor_task",
+                "agent": agent_name,
+                "harness": agent_cfg.name,
+                "model": agent_cfg.model_name,
+                "provider": provider,
+            },
+        )
         outcome = await self.backend.execute_trial(
             task_dir=snap_dir,
             trial_dir=self.run_dir / "trials" / t_name,
@@ -710,6 +765,8 @@ class Run:
             load_trajectory=str(load_trajectory) if load_trajectory else None,
         )
         finished_at = datetime.now(UTC)
+        if outcome.events_path is not None:
+            self.event_log.merge_from(outcome.events_path, node=node_name)
         out_dir, recorded_outputs = self._collect_node_outputs(node_slug, outcome.outputs)
 
         task_toml_path = snap_dir / "task.toml"
@@ -738,6 +795,18 @@ class Run:
             error=outcome.error,
         )
         await self._record(rec)
+        self.event_log.emit(
+            "node_finished",
+            node=node_name,
+            data={
+                "kind": "harbor_task",
+                "status": rec.status,
+                "cost_usd": rec.cost_usd,
+                "outputs": sorted(recorded_outputs.keys()),
+                "rewards": rec.rewards,
+                "error": rec.error,
+            },
+        )
         return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def dag(
@@ -796,7 +865,7 @@ class Run:
         node_slug = slugify(name)
         agent_cfg, agent_name, agent_spec = self._resolve_agent(agent)
         eff_env = self._resolve_env(env, agent_spec=agent_spec)
-        staged_map, step_files = self._snapshot_inputs(node_slug, inputs)
+        staged_map, step_files = self._snapshot_inputs(node_slug, inputs, target_node=name)
         out_specs = _normalize_outputs(outputs)
         step_retry = retry or self._default_retry()
         disable_verifier = self.default_disable_verifier if verify is None else (not verify)
@@ -907,6 +976,10 @@ class Run:
         peers: list[CollabParticipant],
         prompt: str | None = None,
         board: BoardConfig | None = None,
+        dynamic: bool | None = None,
+        allow_spawn: Literal["leader", "any", "none"] | None = None,
+        allow_remove: Literal["leader", "any", "none"] | None = None,
+        max_peers: int | None = None,
         blind_wave: bool = False,
         debate_prompt: str | None = None,
         env: EnvRef | None = None,
@@ -920,10 +993,19 @@ class Run:
         node_slug = slugify(name)
         base_env = self._resolve_env(env, base_dir=base_dir)
         eff_env = self._apply_peer_environments(base_env, peers, base_dir=base_dir)
-        staged_map, step_files = self._snapshot_inputs(node_slug, inputs)
+        staged_map, step_files = self._snapshot_inputs(node_slug, inputs, target_node=name)
         out_specs = _normalize_outputs(outputs)
         base_board = board or self._default_board()
-        eff_board = base_board.model_copy(update={"room_id": base_board.room_id or node_slug})
+        board_updates: dict[str, Any] = {"room_id": base_board.room_id or node_slug}
+        if dynamic is not None:
+            board_updates["dynamic"] = dynamic
+        if allow_spawn is not None:
+            board_updates["allow_spawn"] = allow_spawn
+        if allow_remove is not None:
+            board_updates["allow_remove"] = allow_remove
+        if max_peers is not None:
+            board_updates["max_peers"] = max_peers
+        eff_board = base_board.model_copy(update=board_updates)
         step_retry = retry or self._default_retry()
 
         steps: list[FlotillaStepConfig] = []
@@ -1330,6 +1412,11 @@ class Run:
             env_vars[f"FLOTILLA_INPUT_{key}"] = str(up_dir)
 
         started_at = datetime.now(UTC)
+        self.event_log.emit(
+            "node_started",
+            node=name,
+            data={"kind": "host_command"},
+        )
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(self.run_dir),
@@ -1371,6 +1458,17 @@ class Run:
             metadata={"mode": "host_command"},
         )
         await self._record(rec)
+        self.event_log.emit(
+            "node_finished",
+            node=name,
+            data={
+                "kind": "host_command",
+                "status": rec.status,
+                "cost_usd": rec.cost_usd,
+                "outputs": sorted(collected.keys()),
+                "error": rec.error,
+            },
+        )
         return NodeResult(record=rec, outputs_dir=out_dir)
 
     async def workflow(
@@ -1414,7 +1512,7 @@ class Run:
             min_req = job.join.min_succeeded or len(job.needs)
             return sum(1 for d in job.needs if d in succeeded) >= min_req
 
-        def _resolve_job_inputs(job: JobSpec) -> dict[str, Path | str | NodeResult]:
+        def _resolve_job_inputs(jid: str, job: JobSpec) -> dict[str, Path | str | NodeResult]:
             resolved: dict[str, Path | str | NodeResult] = {}
             for mount_as, ref in job.inputs.items():
                 if ref.startswith("file:"):
@@ -1429,6 +1527,13 @@ class Run:
                     if job.join.allow_failed_inputs:
                         continue
                     raise FileNotFoundError(f"Upstream job '{src_job}' produced no outputs.")
+                self.event_log.emit(
+                    "artifact_handoff",
+                    node=jid,
+                    actor=src_job,
+                    target=jid,
+                    data={"artifact": artifact, "mount_as": mount_as},
+                )
                 if artifact == "*":
                     resolved[mount_as] = up.outputs_dir
                 elif isinstance(up, NodeResult):
@@ -1450,7 +1555,7 @@ class Run:
                 image=job.image,
                 base_dir=base_dir,
             )
-            job_inputs = _resolve_job_inputs(job)
+            job_inputs = _resolve_job_inputs(jid, job)
             job_outputs = job.normalized_outputs()
             combos = expand_matrix(job.matrix)
 
@@ -1556,6 +1661,7 @@ class Run:
 
             # 3. Swarm job (single room or matrix of warm pods)
             if job.swarm is not None:
+                swarm_board = job.swarm.effective_board()
                 if job.matrix:
                     items = [{**c, "id": "-".join(str(v) for v in c.values())} for c in combos]
                     return await self.pod_map(
@@ -1566,7 +1672,7 @@ class Run:
                         shards_per_pod=job.shards_per_pod,
                         blind_wave=job.swarm.blind_wave,
                         debate_prompt=job.swarm.debate_prompt,
-                        board=job.swarm.board,
+                        board=swarm_board,
                         env=eff_env,
                         inputs=job_inputs,
                         concurrency=job.max_parallel,
@@ -1578,7 +1684,7 @@ class Run:
                     jid,
                     peers=job.swarm.peers,
                     prompt=job.swarm.prompt,
-                    board=job.swarm.board,
+                    board=swarm_board,
                     blind_wave=job.swarm.blind_wave,
                     debate_prompt=job.swarm.debate_prompt,
                     env=eff_env,

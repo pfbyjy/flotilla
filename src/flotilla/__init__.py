@@ -1,6 +1,13 @@
 """Flotilla: GitHub-Actions-style multi-agent workflows, pure peer swarms, and prod-to-eval on Harbor."""
 
-from flotilla.bridges import CollabBridge, CollabMessage, CollabTranscript
+from flotilla.bridges import (
+    CollabBridge,
+    CollabMessage,
+    CollabTranscript,
+    ControlRequest,
+    MembershipEvent,
+)
+from flotilla.events import EventLog, SwarmEvent
 from flotilla.models import (
     AgentOverride,
     AgentRef,
@@ -61,6 +68,13 @@ from flotilla.runtime import (
     promote_run_to_eval,
 )
 from flotilla.settings import FlotillaSettings, load_settings
+from flotilla.viz import (
+    create_viz_server,
+    load_viz_state,
+    render_viz_html,
+    render_viz_terminal,
+    serve_viz,
+)
 
 Peer = CollabParticipant
 
@@ -77,12 +91,14 @@ __all__ = [
     "CollabMessage",
     "CollabParticipant",
     "CollabTranscript",
+    "ControlRequest",
     "DagCycleError",
     "DagIsolationError",
     "DagRunResult",
     "DagValidationError",
     "EnvironmentSpec",
     "EnvRef",
+    "EventLog",
     "ExecutionConfig",
     "Flotilla",
     "FlotillaCompiler",
@@ -95,6 +111,7 @@ __all__ = [
     "JobStep",
     "JobSwarmConfig",
     "MapResult",
+    "MembershipEvent",
     "ModelUsageRecord",
     "NodeRecord",
     "NodeResult",
@@ -112,17 +129,23 @@ __all__ = [
     "StepJoinConfig",
     "StepOutput",
     "StepRetryConfig",
+    "SwarmEvent",
     "VerifierSpec",
     "Workflow",
     "WorkflowPlan",
     "__version__",
+    "create_viz_server",
     "fanout",
     "install_flotilla_runtime",
     "load_settings",
+    "load_viz_state",
     "loop",
     "map_reduce",
     "pipeline",
     "promote_run_to_eval",
+    "render_viz_html",
+    "render_viz_terminal",
+    "serve_viz",
     "validate_step_dag",
     "validate_workflow",
 ]

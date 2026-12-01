@@ -29,11 +29,14 @@ from harbor.models.agent.context import AgentContext, ModelUsage
 from flotilla import (
     AgentSpec,
     BoardConfig,
+    EventLog,
     Flotilla,
     Peer,
     RunManifest,
     VerifierSpec,
+    load_viz_state,
     promote_run_to_eval,
+    render_viz_html,
 )
 
 
@@ -219,3 +222,145 @@ async def test_real_docker_two_peer_swarm_and_promote_grade(tmp_path: Path):
         graded = await r.harbor_task(eval_dir, agent=echo_agent, verify=True)
     assert graded.ok, graded.record.error
     assert graded.rewards == {"reward": 1.0}
+
+
+class RealDynamicSwarmTestAgent(BaseAgent):
+    """Real Harbor `BaseAgent` exercising runtime `collab spawn` and `collab remove` in Docker."""
+
+    @staticmethod
+    def name() -> str:
+        return "flotilla-dynamic-test-agent"
+
+    def version(self) -> str | None:
+        return "0.1.0"
+
+    async def setup(self, environment: BaseEnvironment) -> None:
+        res = await environment.exec("mkdir -p /outputs")
+        assert res.return_code == 0, res.stderr
+
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        id_res = await environment.exec('printf "%s" "${FLOTILLA_PEER_NAME:-}"')
+        assert id_res.return_code == 0, id_res.stderr
+        peer_name = (id_res.stdout or "").strip()
+
+        if peer_name == "lead":
+            sp = await environment.exec(
+                '/usr/local/bin/collab spawn specialist --prompt "Inspect auth" --agent specialist'
+            )
+            assert sp.return_code == 0, sp.stderr
+
+            got_report = False
+            for _ in range(30):
+                rd = await environment.exec("/usr/local/bin/collab read --wait 1 --json")
+                assert rd.return_code == 0, rd.stderr
+                msgs = json.loads(rd.stdout or "[]")
+                if any(
+                    m.get("body") == "SPECIALIST_LIVE_REPORT" and m.get("sender") == "specialist"
+                    for m in msgs
+                ):
+                    got_report = True
+                    break
+            assert got_report, "lead never received SPECIALIST_LIVE_REPORT in Docker"
+
+            rm = await environment.exec(
+                '/usr/local/bin/collab remove specialist --reason "task_complete"'
+            )
+            assert rm.return_code == 0, rm.stderr
+
+            got_removed = False
+            for _ in range(20):
+                rd = await environment.exec("/usr/local/bin/collab read --wait 1 --json")
+                msgs = json.loads(rd.stdout or "[]")
+                if any(
+                    "specialist" in m.get("body", "") and "removed" in m.get("body", "")
+                    for m in msgs
+                ):
+                    got_removed = True
+                    break
+            assert got_removed, "lead never saw specialist removal confirmation"
+
+            peers_res = await environment.exec("/usr/local/bin/collab peers")
+            assert peers_res.return_code == 0, peers_res.stderr
+            roster = json.loads(peers_res.stdout or "{}")
+            assert "specialist" in roster.get("removed", {}), roster
+
+            write_res = await environment.exec(
+                """python3 -c 'import json; open("/outputs/dynamic_result.json", "w").write(json.dumps({"dynamic": True, "spawned_and_removed": "specialist"}))'"""
+            )
+            assert write_res.return_code == 0, write_res.stderr
+            done_res = await environment.exec('/usr/local/bin/collab done "dynamic_complete"')
+            assert done_res.return_code == 0, done_res.stderr
+        elif peer_name == "specialist":
+            post_res = await environment.exec('/usr/local/bin/collab post "SPECIALIST_LIVE_REPORT"')
+            assert post_res.return_code == 0, post_res.stderr
+            # Wait briefly so lead's `collab remove specialist` cancels us live
+            await environment.exec("sleep 15")
+
+        context.model_usage = {
+            "test/dynamic": ModelUsage(n_input_tokens=20, n_output_tokens=10, cost_usd=0.02)
+        }
+        context.cost_usd = 0.02
+
+
+DYNAMIC_AGENT_IMPORT_PATH = "tests.test_docker_e2e:RealDynamicSwarmTestAgent"
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="Docker daemon not available")
+async def test_real_docker_dynamic_swarm_spawn_remove_and_viz(tmp_path: Path):
+    """Live Docker Compose dynamic swarm: 1 seed leader spawns & removes a specialist, then renders viz."""
+    lead_agent = AgentSpec(import_path=DYNAMIC_AGENT_IMPORT_PATH, model="test/lead")
+    specialist_agent = AgentSpec(import_path=DYNAMIC_AGENT_IMPORT_PATH, model="test/specialist")
+    run_dir = tmp_path / "docker_dynamic_run"
+
+    async with Flotilla.run(
+        "docker-dynamic-swarm",
+        run_dir=run_dir,
+        agents={"lead": lead_agent, "specialist": specialist_agent},
+    ) as r:
+        res = await r.swarm(
+            "elastic-room",
+            peers=[Peer(name="lead", agent="lead", leader=True)],
+            prompt="Start solo, dynamically spawn a specialist, then remove it when done.",
+            dynamic=True,
+            max_peers=3,
+            allow_spawn="leader",
+            allow_remove="leader",
+            board=BoardConfig(
+                transport="host_relay",
+                room_id="elastic-room",
+                stop_when="leader_done",
+                poll_interval_sec=0.25,
+            ),
+            outputs=["/outputs/dynamic_result.json"],
+        )
+
+    assert res.ok, res.record.error
+    assert res.json("dynamic_result.json") == {
+        "dynamic": True,
+        "spawned_and_removed": "specialist",
+    }
+
+    events = EventLog.load(run_dir / "events.jsonl")
+    kinds = [e.kind for e in events]
+    assert "node_started" in kinds
+    assert "peer_joined" in kinds
+    assert "peer_removed" in kinds
+    assert "message" in kinds
+    assert "node_finished" in kinds
+    assert any(
+        e.kind == "peer_joined" and e.peer == "specialist" and e.data.get("dynamic") for e in events
+    )
+    assert any(e.kind == "peer_removed" and e.peer == "specialist" for e in events)
+
+    viz_state = load_viz_state(run_dir)
+    assert len(viz_state["rooms"]) == 1
+    assert viz_state["rooms"][0]["dynamic"] is True
+    html = render_viz_html(run_dir)
+    assert "elastic-room" in html
+    assert "specialist" in html
+    assert "SPECIALIST_LIVE_REPORT" in html

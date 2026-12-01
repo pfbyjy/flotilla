@@ -226,6 +226,35 @@ class BoardConfig(BaseModel):
     stop_when: Literal["leader_done", "all_done", "quiescence", "max_rounds"] = "all_done"
     inject_cli: bool = Field(default=True)
     allow_shared_service: bool = Field(default=False)
+    # Dynamic swarm membership controls (agents adding/removing peers at runtime)
+    dynamic: bool = Field(
+        default=False,
+        description="Enable runtime `collab spawn` and `collab remove` membership changes.",
+    )
+    allow_spawn: Literal["leader", "any", "none"] = Field(
+        default="leader",
+        description="Who may add peers via `collab spawn` when dynamic=True.",
+    )
+    allow_remove: Literal["leader", "any", "none"] = Field(
+        default="leader",
+        description="Who may remove peers via `collab remove` when dynamic=True.",
+    )
+    max_peers: int = Field(
+        default=6,
+        ge=2,
+        description="Upper bound on simultaneous active peers in a dynamic swarm.",
+    )
+    standby_services: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Pre-provisioned standby container services used when spawning new peers. "
+            "Auto-populated by the compiler when dynamic=True and standby_pool is omitted."
+        ),
+    )
+    standby_pool: str | None = Field(
+        default=None,
+        description="Optional named `[pools.<name>]` from which dynamically spawned peers are leased.",
+    )
 
 
 class PoolConfig(BaseModel):
@@ -321,9 +350,11 @@ class FlotillaStepConfig(BaseModel):
             )
         if self.mode == "command" and not self.command:
             raise ValueError(f"Step '{self.name}' with mode='command' requires 'command'.")
-        if self.mode in ("collab", "swarm") and len(self.participants) < 2:
+        min_peers = 1 if self.board.dynamic else 2
+        if self.mode in ("collab", "swarm") and len(self.participants) < min_peers:
             raise ValueError(
-                f"Step '{self.name}' with mode='{self.mode}' requires at least 2 participants."
+                f"Step '{self.name}' with mode='{self.mode}' requires at least {min_peers} "
+                "participant(s)."
             )
         if self.mode == "loop" and not self.loop_steps:
             raise ValueError(
@@ -509,6 +540,14 @@ def _collect_service_agents(
                 participant.pool,
                 participant.agent if participant.agent is not None else step.effective_agent_ref,
             )
+        if step.board.dynamic:
+            for standby in step.board.standby_services:
+                all_services.add(standby)
+                service_agents.setdefault(standby, set()).add("__default__")
+            if step.board.standby_pool and step.board.standby_pool in pools:
+                for standby in pools[step.board.standby_pool].services:
+                    all_services.add(standby)
+                    service_agents.setdefault(standby, set()).add("__default__")
     elif step.mode == "command":
         if step.pool is not None:
             all_services.update(pools[step.pool].services)
@@ -591,6 +630,16 @@ def validate_step_dag(config: FlotillaTaskConfig) -> StepDagPlan:
                         f"Pool deadlock in step '{step.name}': requires {demand} concurrent "
                         f"services from pool '{pool_name}', which only has {available}."
                     )
+            if step.board.standby_pool is not None and step.board.standby_pool not in config.pools:
+                raise DagValidationError(
+                    f"Step '{step.name}' board.standby_pool references unknown pool "
+                    f"'{step.board.standby_pool}'."
+                )
+            if step.board.dynamic and step.board.max_peers < len(step.participants):
+                raise DagValidationError(
+                    f"Step '{step.name}' board.max_peers={step.board.max_peers} is smaller than "
+                    f"initial participant count ({len(step.participants)})."
+                )
 
         if step.mode == "loop":
             for sub in step.loop_steps:

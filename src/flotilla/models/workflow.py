@@ -7,7 +7,7 @@ import re
 import tomllib
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import tomli_w
 import yaml
@@ -91,8 +91,25 @@ class JobSwarmConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prompt: str | None = Field(default=None, description="Shared objective for all peers.")
-    peers: list[CollabParticipant] = Field(min_length=2)
+    peers: list[CollabParticipant] = Field(min_length=1)
     board: BoardConfig = Field(default_factory=BoardConfig)
+    dynamic: bool | None = Field(
+        default=None,
+        description="Shorthand for `board.dynamic` (enables runtime `collab spawn` / `collab remove`).",
+    )
+    allow_spawn: Literal["leader", "any", "none"] | None = Field(
+        default=None,
+        description="Shorthand for `board.allow_spawn`.",
+    )
+    allow_remove: Literal["leader", "any", "none"] | None = Field(
+        default=None,
+        description="Shorthand for `board.allow_remove`.",
+    )
+    max_peers: int | None = Field(
+        default=None,
+        ge=2,
+        description="Shorthand for `board.max_peers`.",
+    )
     blind_wave: bool = Field(
         default=False,
         description="If true, run each peer blind first before opening the collab room.",
@@ -101,6 +118,34 @@ class JobSwarmConfig(BaseModel):
         default=None,
         description="Prompt used when opening the collab room after `blind_wave=True`.",
     )
+
+    def effective_board(self) -> BoardConfig:
+        updates: dict[str, Any] = {}
+        if self.dynamic is not None:
+            updates["dynamic"] = self.dynamic
+        if self.allow_spawn is not None:
+            updates["allow_spawn"] = self.allow_spawn
+        if self.allow_remove is not None:
+            updates["allow_remove"] = self.allow_remove
+        if self.max_peers is not None:
+            updates["max_peers"] = self.max_peers
+        return self.board.model_copy(update=updates) if updates else self.board
+
+    @model_validator(mode="after")
+    def _validate_swarm_peers(self) -> JobSwarmConfig:
+        eff = self.effective_board()
+        min_peers = 1 if eff.dynamic else 2
+        if len(self.peers) < min_peers:
+            raise ValueError(
+                f"Swarm requires at least {min_peers} peer(s) "
+                "(set `dynamic: true` to start from a single seed peer)."
+            )
+        if eff.dynamic and eff.max_peers < len(self.peers):
+            raise ValueError(
+                f"Swarm max_peers={eff.max_peers} cannot be smaller than "
+                f"initial peer count ({len(self.peers)})."
+            )
+        return self
 
 
 class JobSpec(BaseModel):

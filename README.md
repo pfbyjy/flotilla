@@ -162,14 +162,60 @@ async with Flotilla.run("audit", agents={"sol": sol, "sonnet": sonnet}) as r:
         )
 ```
 
-### 4. Prompts-only Harbor `task.toml` DAG ([examples/prompts_dag.toml](examples/prompts_dag.toml))
+### 4. Dynamic Swarms (`collab spawn` & `collab remove`) ([examples/dynamic_swarm.yml](examples/dynamic_swarm.yml))
+
+Any swarm can be made **dynamic** (`dynamic: true`), letting authorized peers add and remove agents at runtime using the injected `collab` CLI (with automatic standby container provisioning & recycling):
+
+```yaml
+jobs:
+  triage_and_fix:
+    outputs: [/outputs/postmortem.json]
+    swarm:
+      dynamic: true
+      max_peers: 5
+      allow_spawn: leader    # "leader" | "any" | "none"
+      allow_remove: leader   # "leader" | "any" | "none"
+      board:
+        stop_when: leader_done
+      peers:
+        - name: lead
+          agent: commander
+          leader: true
+          prompt: Inspect the repo, spawn specialists as needed, then write /outputs/postmortem.json.
+```
+
+Inside the sandbox, agents control the swarm roster directly:
+
+```bash
+collab spawn auth-auditor --prompt "Audit JWT validation" --agent debugger
+collab peers
+collab read --wait 20
+collab remove auth-auditor --reason "findings received"
+```
+
+### 5. Swarm & Workflow Visualizer (`flotilla viz`)
+
+Every run writes an append-only `events.jsonl` stream (`node_started`, `artifact_handoff`, `peer_joined`, `peer_removed`, `peer_done`, `message`, `node_finished`). Visualize any completed or in-progress run:
+
+```bash
+# Generate a self-contained interactive HTML visualizer (topology graph + spawn/remove arrows + time-scrubber playback):
+flotilla viz jobs/repo-audit-20261201... --open
+
+# Live auto-refreshing HTTP server while a swarm is running:
+flotilla viz jobs/repo-audit-20261201... --serve --port 8765
+
+# Quick terminal topology view:
+flotilla viz jobs/repo-audit-20261201... --ascii
+```
+
+### 6. Prompts-only Harbor `task.toml` DAG ([examples/prompts_dag.toml](examples/prompts_dag.toml))
 
 ```bash
 flotilla validate examples/prompts_dag.toml
 flotilla compile examples/prompts_dag.toml --out /tmp/prompts-dag
 ```
 
-### 5. Production -> Eval Promotion
+### 7. Production -> Eval Promotion
 
 Every `flotilla run` saves `run-manifest.json` with snapshotted inputs, outputs, transcripts, trajectories, and per-model costs:
 

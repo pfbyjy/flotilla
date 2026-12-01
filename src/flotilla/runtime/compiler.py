@@ -333,6 +333,23 @@ class FlotillaCompiler:
         mark_flotilla_engine: bool = True,
     ) -> Path:
         """Materialize a `FlotillaTaskConfig` into a Harbor-valid task directory."""
+        # Auto-provision standby services for dynamic swarms (`collab spawn`) when not explicit.
+        normalized_steps = []
+        for step in config.steps:
+            if (
+                step.mode in ("collab", "swarm")
+                and step.board.dynamic
+                and not step.board.standby_services
+                and not step.board.standby_pool
+            ):
+                extra = max(0, step.board.max_peers - len(step.participants))
+                standby = [f"standby-{i}" for i in range(extra)]
+                step = step.model_copy(
+                    update={"board": step.board.model_copy(update={"standby_services": standby})}
+                )
+            normalized_steps.append(step)
+        config = config.model_copy(update={"steps": normalized_steps})
+
         plan = config.plan()
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)

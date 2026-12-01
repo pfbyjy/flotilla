@@ -1,0 +1,45 @@
+name: dynamic-incident-swarm
+on: [manual, incident]
+
+environment:
+  docker_image: python:3.12-slim
+  provider: docker
+
+agents:
+  commander:
+    harness: claude-code
+    model: anthropic/claude-sonnet-5-5
+  debugger:
+    harness: codex
+    model: openai/gpt-6.2-sol
+    reasoning_effort: high
+  reviewer:
+    harness: gemini-cli
+    model: google/gemini-3-pro
+
+jobs:
+  triage_and_fix:
+    outputs:
+      - /outputs/postmortem.json
+    swarm:
+      # Start with 1 incident commander; it spawns & removes specialists at runtime
+      # via `collab spawn <name> --prompt "..." --agent <key>` and `collab remove <name>`.
+      dynamic: true
+      max_peers: 5
+      allow_spawn: leader
+      allow_remove: leader
+      board:
+        transport: host_relay
+        stop_when: leader_done
+      prompt: >
+        Triage the failing service. Use `collab spawn` to bring in specialists
+        (`debugger`, `reviewer`) as needed and `collab remove` once their
+        subtask is complete to free slots. Write final findings to /outputs/postmortem.json.
+      peers:
+        - name: lead
+          agent: commander
+          leader: true
+          prompt: >
+            Inspect the repository first. Spawn focused specialists for root-cause
+            analysis and patch review, then synthesize /outputs/postmortem.json
+            and run `collab done`.

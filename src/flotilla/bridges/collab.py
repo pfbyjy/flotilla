@@ -1,11 +1,13 @@
-"""CollabBridge: pod-scoped peer messaging for DAG collab debates and pure peer swarms.
+"""CollabBridge: pod-scoped peer messaging + dynamic swarm membership (spawn/remove peers).
 
-Injects a standalone `/usr/local/bin/collab` CLI into every participant container.
-- Uses `python3` inside the container when present, and falls back to pure POSIX `sh`
-  on minimal non-Python images (e.g. `node:22-slim`, `alpine`, `rust:1.85-slim`).
-- Host relay drains outboxes and done markers using pure POSIX `sh` (zero container
-  `python3` dependency) and parses JSON on the host.
-- Supports `host_relay` (zero shared volumes) and `shared_volume` (room-scoped directory).
+Injects a polyglot `/usr/local/bin/collab` CLI into every participant container:
+- Messaging: `collab post`, `collab read`, `collab history`, `collab done`, `collab status`
+- Dynamic swarm control (when `board.dynamic = True`):
+  `collab spawn <name> --prompt "..." [--agent <key>]`
+  `collab remove <name> [--reason "..."]`
+  `collab peers`
+- Uses `python3` when present and falls back to pure POSIX `sh` on minimal images (`alpine`, `node`).
+- Emits structured events (`peer_joined`, `peer_removed`, `peer_done`, `message`) to `EventLog`.
 """
 
 from __future__ import annotations
@@ -16,12 +18,14 @@ import json
 import logging
 import shlex
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from flotilla.events import EventLog
 from flotilla.models.dag import BoardConfig, CollabParticipant
 
 if TYPE_CHECKING:
@@ -42,6 +46,29 @@ class CollabMessage(BaseModel):
     body: str
 
 
+class MembershipEvent(BaseModel):
+    """Recorded dynamic membership change inside a swarm room."""
+
+    ts: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    action: Literal["joined", "spawned", "removed", "done"]
+    peer: str
+    actor: str | None = None
+    agent: str | None = None
+    service: str | None = None
+    reason: str | None = None
+
+
+class ControlRequest(BaseModel):
+    """Runtime swarm control command emitted by a peer via `collab spawn` / `collab remove`."""
+
+    op: Literal["spawn", "remove"]
+    requested_by: str
+    peer: str
+    prompt: str | None = None
+    agent: str | None = None
+    reason: str | None = None
+
+
 class CollabTranscript(BaseModel):
     """Summary exported after a collab or pure-swarm session completes."""
 
@@ -51,6 +78,8 @@ class CollabTranscript(BaseModel):
     stop_reason: str
     rounds: int = 0
     done_participants: dict[str, str] = Field(default_factory=dict)
+    removed_participants: dict[str, str] = Field(default_factory=dict)
+    membership_events: list[MembershipEvent] = Field(default_factory=list)
     messages: list[CollabMessage] = Field(default_factory=list)
 
 
@@ -139,6 +168,17 @@ def _load_messages(room_dir: Path, peer: str) -> list[dict]:
                     continue
     msgs.sort(key=lambda m: int(m.get("seq", 0)))
     return [m for m in msgs if m.get("to", "all") in ("all", peer) or m.get("sender") == peer]
+
+
+def _queue_control(room_dir: Path, payload: dict) -> str:
+    ctrl = room_dir / "control"
+    ctrl.mkdir(parents=True, exist_ok=True)
+    req_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.json"
+    tmp = ctrl / f".{req_id}.tmp"
+    dst = ctrl / req_id
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(dst)
+    return req_id
 
 
 def cmd_post(args: argparse.Namespace) -> int:
@@ -240,6 +280,48 @@ def cmd_done(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_spawn(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    prompt_text = args.prompt
+    if args.prompt_file:
+        prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
+    payload = {
+        "op": "spawn",
+        "requested_by": peer,
+        "peer": args.name,
+        "prompt": prompt_text or f"Assist the swarm as `{args.name}`.",
+        "agent": args.agent,
+    }
+    req_id = _queue_control(room_dir, payload)
+    print(json.dumps({"ok": True, "queued": req_id, "op": "spawn", "peer": args.name}))
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    payload = {
+        "op": "remove",
+        "requested_by": peer,
+        "peer": args.name,
+        "reason": args.reason or "removed",
+    }
+    req_id = _queue_control(room_dir, payload)
+    print(json.dumps({"ok": True, "queued": req_id, "op": "remove", "peer": args.name}))
+    return 0
+
+
+def cmd_peers(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peers_file = room_dir / "peers.json"
+    if peers_file.exists():
+        print(peers_file.read_text(encoding="utf-8"))
+    else:
+        print(json.dumps({"active": _env("FLOTILLA_PEERS", "").split(","), "removed": {}, "done": {}}))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     room_dir = _room_dir()
     peer = _peer()
@@ -262,7 +344,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="collab", description="Flotilla room messaging CLI")
+    parser = argparse.ArgumentParser(prog="collab", description="Flotilla room messaging & swarm control CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_post = sub.add_parser("post", help="Post a message to the room")
@@ -288,6 +370,21 @@ def main() -> int:
     p_done.add_argument("summary", nargs="*")
     p_done.set_defaults(func=cmd_done)
 
+    p_spawn = sub.add_parser("spawn", help="Dynamically add a new peer to this swarm room")
+    p_spawn.add_argument("name", help="Unique peer name")
+    p_spawn.add_argument("--prompt", default="", help="Assignment prompt for the new peer")
+    p_spawn.add_argument("--prompt-file", help="File containing the prompt for the new peer")
+    p_spawn.add_argument("--agent", default=None, help="Named agent key from workflow/task `agents`")
+    p_spawn.set_defaults(func=cmd_spawn)
+
+    p_rm = sub.add_parser("remove", help="Remove an active peer from this swarm room")
+    p_rm.add_argument("name", help="Active peer name to remove")
+    p_rm.add_argument("--reason", default="", help="Optional removal reason")
+    p_rm.set_defaults(func=cmd_remove)
+
+    p_peers = sub.add_parser("peers", help="List active, done, and removed peers")
+    p_peers.set_defaults(func=cmd_peers)
+
     p_status = sub.add_parser("status", help="Show room status")
     p_status.set_defaults(func=cmd_status)
 
@@ -305,14 +402,14 @@ ROOM_ID="${FLOTILLA_ROOM_ID:-default}"
 BOARD_PATH="${FLOTILLA_BOARD_PATH:-/run/flotilla/board}"
 PEER="${FLOTILLA_PEER_NAME:-peer}"
 ROOM_DIR="${BOARD_PATH}/${ROOM_ID}"
-mkdir -p "${ROOM_DIR}/outbox" "${ROOM_DIR}/inbox" "${ROOM_DIR}/done" "${ROOM_DIR}/cursors"
+mkdir -p "${ROOM_DIR}/outbox" "${ROOM_DIR}/inbox" "${ROOM_DIR}/done" "${ROOM_DIR}/cursors" "${ROOM_DIR}/control"
 
 json_escape() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '
 }
 
 CMD="${1:-}"
-[ -n "$CMD" ] || { echo "Usage: collab {post|read|history|done|status}" >&2; exit 2; }
+[ -n "$CMD" ] || { echo "Usage: collab {post|read|history|done|spawn|remove|peers|status}" >&2; exit 2; }
 shift
 
 case "$CMD" in
@@ -344,6 +441,56 @@ case "$CMD" in
             "$(json_escape "$TO")" "$(json_escape "$TAG")" "$(json_escape "$BODY")" > "$TMP"
         mv "$TMP" "$DST"
         printf '{"ok":true,"queued":"%s"}\n' "$MSG_ID"
+        ;;
+    spawn)
+        TARGET="${1:-}"
+        shift
+        PROMPT=""
+        AGENT=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --prompt) PROMPT="$2"; shift 2 ;;
+                --agent) AGENT="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        REQ_ID="$(date +%s)_$$_$(od -An -N2 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || echo 00).json"
+        TMP="${ROOM_DIR}/control/.${REQ_ID}.tmp"
+        DST="${ROOM_DIR}/control/${REQ_ID}"
+        if [ -n "$AGENT" ]; then
+            AGENT_JSON="\"$(json_escape "$AGENT")\""
+        else
+            AGENT_JSON="null"
+        fi
+        printf '{"op":"spawn","requested_by":"%s","peer":"%s","prompt":"%s","agent":%s}\n' \
+            "$(json_escape "$PEER")" "$(json_escape "$TARGET")" "$(json_escape "$PROMPT")" "$AGENT_JSON" > "$TMP"
+        mv "$TMP" "$DST"
+        printf '{"ok":true,"queued":"%s","op":"spawn","peer":"%s"}\n' "$REQ_ID" "$TARGET"
+        ;;
+    remove)
+        TARGET="${1:-}"
+        shift
+        REASON="removed"
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --reason) REASON="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        REQ_ID="$(date +%s)_$$_$(od -An -N2 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || echo 00).json"
+        TMP="${ROOM_DIR}/control/.${REQ_ID}.tmp"
+        DST="${ROOM_DIR}/control/${REQ_ID}"
+        printf '{"op":"remove","requested_by":"%s","peer":"%s","reason":"%s"}\n' \
+            "$(json_escape "$PEER")" "$(json_escape "$TARGET")" "$(json_escape "$REASON")" > "$TMP"
+        mv "$TMP" "$DST"
+        printf '{"ok":true,"queued":"%s","op":"remove","peer":"%s"}\n' "$REQ_ID" "$TARGET"
+        ;;
+    peers)
+        if [ -f "${ROOM_DIR}/peers.json" ]; then
+            cat "${ROOM_DIR}/peers.json"
+        else
+            echo "{\"active\":[],\"removed\":{},\"done\":{}}"
+        fi
         ;;
     read|history)
         WAIT=0
@@ -421,8 +568,11 @@ esac
 """
 
 
+ControlHandler = Callable[[ControlRequest], Awaitable[None]]
+
+
 class CollabBridge:
-    """Host-coordinated peer messaging bridge for `mode='collab'` and pure `mode='swarm'` rooms."""
+    """Host-coordinated peer messaging bridge with optional dynamic peer spawn/remove."""
 
     def __init__(
         self,
@@ -431,13 +581,24 @@ class CollabBridge:
         board: BoardConfig,
         participants: list[CollabParticipant],
         service_envs: dict[str, ServiceEnvironment],
+        event_log: EventLog | None = None,
+        node_name: str | None = None,
+        on_spawn: ControlHandler | None = None,
+        on_remove: ControlHandler | None = None,
     ) -> None:
         self.room_id = board.room_id or room_id
         self.board = board
-        self.participants = participants
-        self.service_envs = service_envs
+        self.participants: list[CollabParticipant] = list(participants)
+        self.service_envs: dict[str, ServiceEnvironment] = dict(service_envs)
+        self._event_log = event_log
+        self._node_name = node_name or self.room_id
+        self._on_spawn = on_spawn
+        self._on_remove = on_remove
+
         self._messages: list[CollabMessage] = []
         self._done_peers: dict[str, str] = {}
+        self._removed_peers: dict[str, str] = {}
+        self._membership_events: list[MembershipEvent] = []
         self._delivered_seq: dict[str, int] = {p.name: 0 for p in participants}
         self._last_activity_mono: float = time.monotonic()
         self._stop_reason: str = "running"
@@ -449,6 +610,10 @@ class CollabBridge:
         return f"{self.board.mount_path.rstrip('/')}/{self.room_id}"
 
     @property
+    def active_participants(self) -> list[CollabParticipant]:
+        return [p for p in self.participants if p.name not in self._removed_peers]
+
+    @property
     def messages(self) -> list[CollabMessage]:
         return list(self._messages)
 
@@ -457,15 +622,24 @@ class CollabBridge:
         return dict(self._done_peers)
 
     @property
+    def removed_peers(self) -> dict[str, str]:
+        return dict(self._removed_peers)
+
+    @property
+    def membership_events(self) -> list[MembershipEvent]:
+        return list(self._membership_events)
+
+    @property
     def stop_reason(self) -> str:
         return self._stop_reason
 
     @property
     def leader_name(self) -> str | None:
-        for p in self.participants:
+        for p in self.active_participants:
             if p.leader:
                 return p.name
-        return self.participants[0].name if self.participants else None
+        active = self.active_participants
+        return active[0].name if active else None
 
     def env_for_participant(self, participant_name: str) -> dict[str, str]:
         return {
@@ -473,56 +647,236 @@ class CollabBridge:
             "FLOTILLA_BOARD_PATH": self.board.mount_path,
             "FLOTILLA_BOARD_TRANSPORT": self.board.transport,
             "FLOTILLA_PEER_NAME": participant_name,
-            "FLOTILLA_PEERS": ",".join(p.name for p in self.participants),
+            "FLOTILLA_PEERS": ",".join(p.name for p in self.active_participants),
             "FLOTILLA_COLLAB_CLI": self.board.cli_path,
+            "FLOTILLA_DYNAMIC_SWARM": "1" if self.board.dynamic else "0",
         }
 
     def prompt_preamble(self, participant: CollabParticipant) -> str:
-        peers = ", ".join(p.name for p in self.participants if p.name != participant.name)
+        peers = ", ".join(p.name for p in self.active_participants if p.name != participant.name)
         cli = Path(self.board.cli_path).name
         role_note = " You are the room leader." if participant.leader else ""
-        return (
-            f"\n\n---\n"
-            f"## Collaboration Room (`{self.room_id}`)\n"
-            f"You are `{participant.name}` collaborating with peers: {peers}.{role_note}\n"
-            f"Use `{cli}` to coordinate:\n"
-            f'- `{cli} post "<message>"` (optional `--to <peer>` or `--tag <tag>`)\n'
-            f"- `{cli} read --wait 15` (read unread peer messages)\n"
-            f"- `{cli} history` (view full room transcript)\n"
-            f'- `{cli} done "<summary>"` when your work in this room is complete.\n'
+        lines = [
+            "\n\n---",
+            f"## Collaboration Room (`{self.room_id}`)",
+            f"You are `{participant.name}` collaborating with peers: {peers or '(none yet)'}.{role_note}",
+            f"Use `{cli}` to coordinate:",
+            f'- `{cli} post "<message>"` (optional `--to <peer>` or `--tag <tag>`)',
+            f"- `{cli} read --wait 15` (read unread peer messages)",
+            f"- `{cli} history` (view full room transcript)",
+            f'- `{cli} done "<summary>"` when your work in this room is complete.',
+        ]
+        if self.board.dynamic:
+            can_spawn = self.board.allow_spawn == "any" or (
+                self.board.allow_spawn == "leader" and participant.leader
+            )
+            can_remove = self.board.allow_remove == "any" or (
+                self.board.allow_remove == "leader" and participant.leader
+            )
+            lines.append(f"- `{cli} peers` (list active, done, and removed peers)")
+            if can_spawn:
+                lines.append(
+                    f'- `{cli} spawn <name> --prompt "<assignment>" [--agent <agent_key>]` '
+                    f"(dynamically add a peer; max active peers: {self.board.max_peers})"
+                )
+            if can_remove:
+                lines.append(
+                    f'- `{cli} remove <name> [--reason "<why>"]` (remove a peer from the swarm)'
+                )
+        return "\n".join(lines) + "\n"
+
+    async def _init_container_room(self, env: ServiceEnvironment) -> None:
+        room_dir = self.container_room_dir
+        res = await env.exec(
+            f"mkdir -p {shlex.quote(room_dir)}/inbox "
+            f"{shlex.quote(room_dir)}/outbox "
+            f"{shlex.quote(room_dir)}/done "
+            f"{shlex.quote(room_dir)}/cursors "
+            f"{shlex.quote(room_dir)}/control"
         )
+        if res.return_code != 0:
+            raise RuntimeError(
+                f"Failed initializing collab room dir on '{env.service}': "
+                f"{res.stderr or res.stdout}"
+            )
+        if self.board.inject_cli:
+            await env.upload_bytes(
+                COLLAB_CLI_SCRIPT.encode("utf-8"),
+                self.board.cli_path,
+                mode="755",
+            )
+
+    async def _sync_peers_roster(self) -> None:
+        roster = json.dumps(
+            {
+                "room_id": self.room_id,
+                "active": [p.name for p in self.active_participants],
+                "done": dict(self._done_peers),
+                "removed": dict(self._removed_peers),
+                "max_peers": self.board.max_peers,
+            },
+            indent=2,
+        ).encode("utf-8")
+        roster_path = f"{self.container_room_dir}/peers.json"
+        seen_services: set[str] = set()
+        for p in self.active_participants:
+            env = self.service_envs.get(p.name)
+            if env is None or env.service in seen_services:
+                continue
+            seen_services.add(env.service)
+            with contextlib.suppress(Exception):
+                await env.upload_bytes(roster, roster_path)
+
+    def _append_system_message(self, body: str, *, to: str = "all", tag: str = "system") -> None:
+        msg = CollabMessage(
+            seq=len(self._messages) + 1,
+            ts=datetime.now(UTC).isoformat(),
+            room_id=self.room_id,
+            sender="system",
+            to=to,
+            tag=tag,
+            body=body,
+        )
+        self._messages.append(msg)
+        self._last_activity_mono = time.monotonic()
+        if self._event_log is not None:
+            self._event_log.emit(
+                "message",
+                node=self._node_name,
+                room_id=self.room_id,
+                actor="system",
+                target=to,
+                data={"seq": msg.seq, "tag": tag, "body": body},
+            )
 
     async def setup(self) -> None:
-        """Create room directories and inject the polyglot `collab` CLI into every container."""
         seen_services: set[str] = set()
-        room_dir = self.container_room_dir
         for participant in self.participants:
             env = self.service_envs[participant.name]
             if env.service not in seen_services:
                 seen_services.add(env.service)
-                res = await env.exec(
-                    f"mkdir -p {shlex.quote(room_dir)}/inbox "
-                    f"{shlex.quote(room_dir)}/outbox "
-                    f"{shlex.quote(room_dir)}/done "
-                    f"{shlex.quote(room_dir)}/cursors"
+                await self._init_container_room(env)
+            agent_label = (
+                participant.agent
+                if isinstance(participant.agent, str)
+                else (participant.agent.harness if participant.agent else None)
+            )
+            self._membership_events.append(
+                MembershipEvent(
+                    action="joined",
+                    peer=participant.name,
+                    agent=agent_label,
+                    service=env.service,
                 )
-                if res.return_code != 0:
-                    raise RuntimeError(
-                        f"Failed initializing collab room dir on '{env.service}': "
-                        f"{res.stderr or res.stdout}"
-                    )
-                if self.board.inject_cli:
-                    await env.upload_bytes(
-                        COLLAB_CLI_SCRIPT.encode("utf-8"),
-                        self.board.cli_path,
-                        mode="755",
-                    )
+            )
+            if self._event_log is not None:
+                self._event_log.emit(
+                    "peer_joined",
+                    node=self._node_name,
+                    room_id=self.room_id,
+                    peer=participant.name,
+                    data={
+                        "leader": participant.leader,
+                        "agent": agent_label,
+                        "service": env.service,
+                        "dynamic": False,
+                    },
+                )
+        await self._sync_peers_roster()
         self._last_activity_mono = time.monotonic()
 
+    async def add_peer(
+        self,
+        participant: CollabParticipant,
+        svc_env: ServiceEnvironment,
+        *,
+        spawned_by: str,
+    ) -> None:
+        """Dynamically attach a newly spawned peer container into this live room."""
+        await self._init_container_room(svc_env)
+        self.participants = [p for p in self.participants if p.name != participant.name]
+        self.participants.append(participant)
+        self.service_envs[participant.name] = svc_env
+        self._delivered_seq[participant.name] = 0
+        self._removed_peers.pop(participant.name, None)
+        self._done_peers.pop(participant.name, None)
+
+        agent_label = (
+            participant.agent
+            if isinstance(participant.agent, str)
+            else (participant.agent.harness if participant.agent else None)
+        )
+        self._membership_events.append(
+            MembershipEvent(
+                action="spawned",
+                peer=participant.name,
+                actor=spawned_by,
+                agent=agent_label,
+                service=svc_env.service,
+            )
+        )
+        if self._event_log is not None:
+            self._event_log.emit(
+                "peer_joined",
+                node=self._node_name,
+                room_id=self.room_id,
+                peer=participant.name,
+                actor=spawned_by,
+                data={
+                    "leader": participant.leader,
+                    "agent": agent_label,
+                    "service": svc_env.service,
+                    "dynamic": True,
+                },
+            )
+        self._append_system_message(
+            f"Peer '{participant.name}' joined the room (spawned by '{spawned_by}').",
+            tag="membership",
+        )
+        await self._deliver_pending_messages()
+        await self._sync_peers_roster()
+
+    async def remove_peer(
+        self,
+        peer_name: str,
+        *,
+        removed_by: str,
+        reason: str | None = None,
+    ) -> None:
+        """Dynamically remove an active peer from this live room."""
+        if peer_name in self._removed_peers:
+            return
+        reason_str = reason or "removed"
+        self._removed_peers[peer_name] = reason_str
+        self._membership_events.append(
+            MembershipEvent(
+                action="removed",
+                peer=peer_name,
+                actor=removed_by,
+                reason=reason_str,
+            )
+        )
+        if self._event_log is not None:
+            self._event_log.emit(
+                "peer_removed",
+                node=self._node_name,
+                room_id=self.room_id,
+                peer=peer_name,
+                actor=removed_by,
+                data={"reason": reason_str},
+            )
+        self._append_system_message(
+            f"Peer '{peer_name}' removed by '{removed_by}' ({reason_str}).",
+            tag="membership",
+        )
+        await self._deliver_pending_messages()
+        await self._sync_peers_roster()
+
     def should_stop(self) -> tuple[bool, str | None]:
-        """Evaluate configured room termination policy."""
-        # Hard safety cap on total messages across the room
-        if len(self._messages) >= self.board.max_rounds * max(1, len(self.participants)):
+        active = self.active_participants
+        if not active:
+            return True, "empty_room"
+        if len(self._messages) >= self.board.max_rounds * max(1, len(active)):
             return True, "max_rounds"
         if self.board.stop_when == "max_rounds":
             return False, None
@@ -530,49 +884,160 @@ class CollabBridge:
             leader = self.leader_name
             if leader and leader in self._done_peers:
                 return True, "leader_done"
-        if self.board.stop_when == "all_done" and all(
-            p.name in self._done_peers for p in self.participants
-        ):
+        if self.board.stop_when == "all_done" and all(p.name in self._done_peers for p in active):
             return True, "all_done"
         if self.board.stop_when == "quiescence":
             idle = time.monotonic() - self._last_activity_mono
             if self._messages and idle >= self.board.quiescence_sec:
                 return True, "quiescence"
-            if all(p.name in self._done_peers for p in self.participants):
+            if all(p.name in self._done_peers for p in active):
                 return True, "all_done"
         return False, None
 
-    async def sync_once(self) -> int:
-        """Drain outboxes / done markers using pure POSIX `sh` and fan out to peer inboxes."""
+    async def _deliver_pending_messages(self) -> None:
+        if self.board.transport != "host_relay":
+            return
+        room_dir = self.container_room_dir
+        for participant in self.active_participants:
+            env = self.service_envs.get(participant.name)
+            if env is None:
+                continue
+            last_seq = self._delivered_seq.get(participant.name, 0)
+            pending = [
+                m
+                for m in self._messages
+                if m.seq > last_seq
+                and (m.to in ("all", participant.name) or m.sender == participant.name)
+            ]
+            for msg in pending:
+                inbox_file = f"{room_dir}/inbox/{msg.seq:06d}.json"
+                await env.upload_bytes(msg.model_dump_json().encode("utf-8"), inbox_file)
+                self._delivered_seq[participant.name] = msg.seq
+
+    async def _drain_control_requests(
+        self, env: ServiceEnvironment, room_dir: str
+    ) -> list[ControlRequest]:
+        q_ctrl = shlex.quote(f"{room_dir}/control")
+        cmd = (
+            f"for f in {q_ctrl}/*.json; do "
+            f'[ -f "$f" ] || continue; '
+            f'cat "$f"; printf "\\n"; rm -f "$f"; '
+            f"done"
+        )
+        res = await env.exec(cmd)
+        if res.return_code != 0:
+            return []
+        reqs: list[ControlRequest] = []
+        for line in (res.stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                reqs.append(ControlRequest.model_validate_json(line))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Ignoring invalid control request on '%s': %s", env.service, exc)
+        return reqs
+
+    async def _handle_control_request(self, req: ControlRequest) -> None:
+        if not self.board.dynamic:
+            self._append_system_message(
+                f"Rejected `{req.op}` for '{req.peer}': room is not configured with dynamic=True.",
+                to=req.requested_by,
+                tag="control_error",
+            )
+            return
+
+        is_leader = req.requested_by == self.leader_name
+        if req.op == "spawn":
+            allowed = self.board.allow_spawn == "any" or (
+                self.board.allow_spawn == "leader" and is_leader
+            )
+            if not allowed:
+                self._append_system_message(
+                    f"Rejected spawn of '{req.peer}': '{req.requested_by}' is not authorized (allow_spawn={self.board.allow_spawn}).",
+                    to=req.requested_by,
+                    tag="control_error",
+                )
+                return
+            if self._on_spawn is None:
+                self._append_system_message(
+                    f"Rejected spawn of '{req.peer}': runtime has no spawn handler attached.",
+                    to=req.requested_by,
+                    tag="control_error",
+                )
+                return
+            try:
+                await self._on_spawn(req)
+            except Exception as exc:  # noqa: BLE001
+                self._append_system_message(
+                    f"Failed spawning '{req.peer}': {exc}",
+                    to=req.requested_by,
+                    tag="control_error",
+                )
+        elif req.op == "remove":
+            allowed = self.board.allow_remove == "any" or (
+                self.board.allow_remove == "leader" and is_leader
+            )
+            if not allowed:
+                self._append_system_message(
+                    f"Rejected removal of '{req.peer}': '{req.requested_by}' is not authorized (allow_remove={self.board.allow_remove}).",
+                    to=req.requested_by,
+                    tag="control_error",
+                )
+                return
+            if self._on_remove is None:
+                await self.remove_peer(req.peer, removed_by=req.requested_by, reason=req.reason)
+                return
+            try:
+                await self._on_remove(req)
+            except Exception as exc:  # noqa: BLE001
+                self._append_system_message(
+                    f"Failed removing '{req.peer}': {exc}",
+                    to=req.requested_by,
+                    tag="control_error",
+                )
+
+    async def sync_once(self, *, process_control: bool = True) -> int:
+        """Drain outboxes, done markers, and control requests; fan out messages to inboxes."""
         new_count = 0
         room_dir = self.container_room_dir
+        active_snapshot = list(self.active_participants)
 
         if self.board.transport == "shared_volume":
-            first_env = self.service_envs[self.participants[0].name]
+            if not active_snapshot:
+                return 0
+            first_env = self.service_envs[active_snapshot[0].name]
             res = await first_env.exec(
                 f"if [ -f {shlex.quote(room_dir)}/messages.jsonl ]; then "
                 f"cat {shlex.quote(room_dir)}/messages.jsonl; fi"
             )
-            if res.return_code != 0:
-                logger.warning(
-                    "CollabBridge shared_volume poll failed on '%s': %s",
-                    first_env.service,
-                    res.stderr or res.stdout,
-                )
-            else:
+            if res.return_code == 0:
                 parsed: list[CollabMessage] = []
                 for line in (res.stdout or "").splitlines():
                     line = line.strip()
                     if line:
                         parsed.append(CollabMessage.model_validate_json(line))
                 if len(parsed) > len(self._messages):
-                    new_count = len(parsed) - len(self._messages)
+                    new_msgs = parsed[len(self._messages) :]
+                    new_count = len(new_msgs)
                     self._messages = parsed
                     self._last_activity_mono = time.monotonic()
+                    if self._event_log is not None:
+                        for m in new_msgs:
+                            self._event_log.emit(
+                                "message",
+                                node=self._node_name,
+                                room_id=self.room_id,
+                                actor=m.sender,
+                                target=m.to,
+                                data={"seq": m.seq, "tag": m.tag, "body": m.body},
+                            )
             await self._poll_done_markers(first_env, room_dir)
+            if process_control and self.board.dynamic:
+                for req in await self._drain_control_requests(first_env, room_dir):
+                    await self._handle_control_request(req)
             return new_count
 
-        # host_relay transport: drain each peer's isolated outbox via pure POSIX sh (no python3).
         q_outbox = shlex.quote(f"{room_dir}/outbox")
         drain_cmd = (
             f"for f in {q_outbox}/*.json; do "
@@ -580,8 +1045,11 @@ class CollabBridge:
             f'cat "$f"; printf "\\n"; rm -f "$f"; '
             f"done"
         )
-        for participant in self.participants:
-            env = self.service_envs[participant.name]
+        control_queue: list[ControlRequest] = []
+        for participant in active_snapshot:
+            env = self.service_envs.get(participant.name)
+            if env is None:
+                continue
             res = await env.exec(drain_cmd)
             if res.return_code != 0:
                 logger.warning(
@@ -598,9 +1066,6 @@ class CollabBridge:
                     try:
                         item = json.loads(line)
                     except json.JSONDecodeError:
-                        logger.warning(
-                            "Ignoring malformed outbox message from %s", participant.name
-                        )
                         continue
                     msg = CollabMessage(
                         seq=len(self._messages) + 1,
@@ -614,26 +1079,25 @@ class CollabBridge:
                     self._messages.append(msg)
                     new_count += 1
                     self._last_activity_mono = time.monotonic()
+                    if self._event_log is not None:
+                        self._event_log.emit(
+                            "message",
+                            node=self._node_name,
+                            room_id=self.room_id,
+                            actor=msg.sender,
+                            target=msg.to,
+                            data={"seq": msg.seq, "tag": msg.tag, "body": msg.body},
+                        )
 
             await self._poll_done_markers(env, room_dir)
+            if process_control and self.board.dynamic:
+                control_queue.extend(await self._drain_control_requests(env, room_dir))
 
-        # Deliver undelivered messages to each participant's isolated inbox.
-        for participant in self.participants:
-            last_seq = self._delivered_seq.get(participant.name, 0)
-            pending = [
-                m
-                for m in self._messages
-                if m.seq > last_seq
-                and (m.to in ("all", participant.name) or m.sender == participant.name)
-            ]
-            if not pending:
-                continue
-            env = self.service_envs[participant.name]
-            for msg in pending:
-                inbox_file = f"{room_dir}/inbox/{msg.seq:06d}.json"
-                await env.upload_bytes(msg.model_dump_json().encode("utf-8"), inbox_file)
-                self._delivered_seq[participant.name] = msg.seq
+        if process_control:
+            for req in control_queue:
+                await self._handle_control_request(req)
 
+        await self._deliver_pending_messages()
         return new_count
 
     async def _poll_done_markers(self, env: ServiceEnvironment, room_dir: str) -> None:
@@ -644,6 +1108,7 @@ class CollabBridge:
         res = await env.exec(done_cmd)
         if res.return_code != 0:
             return
+        changed = False
         for line in (res.stdout or "").splitlines():
             line = line.strip()
             if not line:
@@ -654,8 +1119,23 @@ class CollabBridge:
                 continue
             peer_name = str(data.get("peer", "")).strip()
             if peer_name and peer_name not in self._done_peers:
-                self._done_peers[peer_name] = str(data.get("summary", "done"))
+                summary = str(data.get("summary", "done"))
+                self._done_peers[peer_name] = summary
+                self._membership_events.append(
+                    MembershipEvent(action="done", peer=peer_name, reason=summary)
+                )
+                if self._event_log is not None:
+                    self._event_log.emit(
+                        "peer_done",
+                        node=self._node_name,
+                        room_id=self.room_id,
+                        peer=peer_name,
+                        data={"summary": summary},
+                    )
                 self._last_activity_mono = time.monotonic()
+                changed = True
+        if changed:
+            await self._sync_peers_roster()
 
     async def start_relay(self) -> None:
         self._stop_event.clear()
@@ -701,7 +1181,7 @@ class CollabBridge:
                 await self._relay_task
             self._relay_task = None
         try:
-            await self.sync_once()
+            await self.sync_once(process_control=False)
         except Exception as exc:  # noqa: BLE001
             logger.debug("Final CollabBridge drain error in room '%s': %s", self.room_id, exc)
 
@@ -718,6 +1198,8 @@ class CollabBridge:
             stop_reason=self._stop_reason if self._stop_reason != "running" else "completed",
             rounds=rounds,
             done_participants=dict(self._done_peers),
+            removed_participants=dict(self._removed_peers),
+            membership_events=list(self._membership_events),
             messages=list(self._messages),
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)

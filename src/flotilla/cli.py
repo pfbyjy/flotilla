@@ -21,6 +21,7 @@ from flotilla.patterns import PATTERN_CATALOG, sample_workflow_for_pattern
 from flotilla.run import Flotilla
 from flotilla.runtime import FlotillaCompiler, promote_run_to_eval
 from flotilla.settings import load_settings
+from flotilla.viz import render_viz_html, render_viz_terminal, serve_viz
 
 app = typer.Typer(
     name="flotilla",
@@ -130,7 +131,11 @@ def validate(
                 kind = (
                     f"uses:{job.uses}"
                     if job.uses
-                    else "swarm"
+                    else (
+                        f"swarm(dynamic≤{job.swarm.effective_board().max_peers})"
+                        if job.swarm.effective_board().dynamic
+                        else "swarm"
+                    )
                     if job.swarm
                     else "command"
                     if job.run
@@ -375,6 +380,58 @@ def promote(
         settings=load_settings(config),
     )
     console.print(f"[bold green]Promoted prod node to Harbor eval task:[/bold green] {eval_dir}")
+
+
+@app.command()
+def viz(
+    run_dir: Path = typer.Argument(..., help="Flotilla run directory (live or completed)"),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        "-o",
+        help="Write standalone interactive HTML file (defaults to <run_dir>/viz.html).",
+    ),
+    serve: bool = typer.Option(
+        False,
+        "--serve",
+        help="Serve live auto-refreshing visualizer over HTTP.",
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for --serve."),
+    port: int = typer.Option(8765, "--port", "-p", help="Bind port for --serve."),
+    open_browser: bool = typer.Option(
+        False, "--open", help="Open the visualizer URL in the default browser."
+    ),
+    ascii_mode: bool = typer.Option(
+        False,
+        "--ascii",
+        help="Render a Rich terminal summary instead of HTML.",
+    ),
+) -> None:
+    """Visualize a Flotilla swarm or workflow run (interactive HTML, live --serve, or --ascii)."""
+    target = run_dir.resolve()
+    if not target.is_dir():
+        raise typer.BadParameter(f"Run directory not found: {target}")
+
+    if ascii_mode:
+        render_viz_terminal(target, console)
+        return
+
+    if serve:
+        console.print(
+            f"[bold cyan]Serving live Flotilla visualizer[/bold cyan] for [bold]{target.name}[/bold] "
+            f"at http://{host}:{port} (Ctrl+C to stop)"
+        )
+        serve_viz(target, host=host, port=port, open_browser=open_browser)
+        return
+
+    dest = out.resolve() if out is not None else (target / "viz.html")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(render_viz_html(target, live=False), encoding="utf-8")
+    console.print(f"[bold green]Wrote swarm visualizer:[/bold green] {dest}")
+    if open_browser:
+        import webbrowser
+
+        webbrowser.open(dest.as_uri())
 
 
 @app.command()
