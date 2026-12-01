@@ -694,10 +694,13 @@ class FlotillaDagRunner:
                     )
                     participant_contexts[p.name] = ctx
                     participant_models[p.name] = model_label
+                    await bridge.notify_peer_exited(p.name)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     participant_errors[p.name] = exc
+                    with contextlib.suppress(Exception):
+                        await bridge.notify_peer_exited(p.name, error=str(exc))
 
             async def _handle_spawn(req: ControlRequest) -> None:
                 async with membership_lock:

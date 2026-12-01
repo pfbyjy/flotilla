@@ -678,6 +678,7 @@ class CollabBridge:
             "\n\n---",
             f"## Collaboration Room (`{self.room_id}`)",
             f"You are `{participant.name}` collaborating with peers: {peers or '(none yet)'}.{role_note}",
+            "Note: each peer runs in its own isolated container filesystem — share code/findings inline via `collab post`, not local `/tmp` file paths.",
             f"Use `{cli}` to coordinate:",
             f'- `{cli} post "<message>"` (optional `--to <peer>` or `--tag <tag>`)',
             f'- `{cli} reply "<message>"` (send a direct user-facing response)',
@@ -886,6 +887,34 @@ class CollabBridge:
             )
         self._append_system_message(
             f"Peer '{peer_name}' removed by '{removed_by}' ({reason_str}).",
+            tag="membership",
+        )
+        await self._deliver_pending_messages()
+        await self._sync_peers_roster()
+
+    async def notify_peer_exited(self, peer_name: str, *, error: str | None = None) -> None:
+        """Record when a peer's agent process exits without calling `collab done` so peers never deadlock."""
+        env = self.service_envs.get(peer_name)
+        if env is not None:
+            with contextlib.suppress(Exception):
+                await self._poll_done_markers(env, self.container_room_dir)
+        if peer_name in self._done_peers or peer_name in self._removed_peers:
+            return
+        reason = f"exited with error: {error}" if error else "exited"
+        self._done_peers[peer_name] = reason
+        self._membership_events.append(
+            MembershipEvent(action="done", peer=peer_name, reason=reason)
+        )
+        if self._event_log is not None:
+            self._event_log.emit(
+                "peer_done",
+                node=self._node_name,
+                room_id=self.room_id,
+                peer=peer_name,
+                data={"summary": reason, "auto": True},
+            )
+        self._append_system_message(
+            f"Peer '{peer_name}' {reason}.",
             tag="membership",
         )
         await self._deliver_pending_messages()

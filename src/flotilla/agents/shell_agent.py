@@ -17,7 +17,8 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext, ModelUsage
 
 _DEFAULT_MODEL = "claude-haiku-4-5-20251001"
-_MAX_STEPS = 20
+_MAX_STEPS = 30
+_MAX_TOKENS = 4096
 
 # Approximate USD per 1M tokens (input, output) for cost attribution
 _MODEL_PRICING: dict[str, tuple[float, float]] = {
@@ -122,7 +123,7 @@ class ShellToolAgent(BaseAgent):
                     },
                     json={
                         "model": model_id,
-                        "max_tokens": 1024,
+                        "max_tokens": _MAX_TOKENS,
                         "system": system_prompt,
                         "tools": tools,
                         "messages": messages,
@@ -144,8 +145,27 @@ class ShellToolAgent(BaseAgent):
                     break
 
                 tool_results: list[dict[str, Any]] = []
+                stop_reason = data.get("stop_reason")
                 for tu in tool_uses:
                     cmd = str((tu.get("input") or {}).get("command") or "")
+                    if not cmd.strip():
+                        err_msg = "Error: empty bash command" + (
+                            " (response truncated at max_tokens — keep commands concise)."
+                            if stop_reason == "max_tokens"
+                            else "."
+                        )
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tu["id"],
+                                "content": err_msg,
+                                "is_error": True,
+                            }
+                        )
+                        trace.append(
+                            {"role": "tool", "command": "", "exit_code": 2, "output": err_msg}
+                        )
+                        continue
                     res = await environment.exec(cmd, timeout_sec=60)
                     out_parts = []
                     if res.stdout:
