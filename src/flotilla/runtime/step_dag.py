@@ -530,6 +530,7 @@ class FlotillaDagRunner:
         resume_from: str | None,
         extra_env: dict[str, str] | None = None,
         timeout_sec: float | None = None,
+        ctx: AgentContext | None = None,
     ) -> tuple[AgentContext, str]:
         agent_cfg, spec = self.resolve_agent_config(
             agent_ref=agent_ref,
@@ -544,7 +545,7 @@ class FlotillaDagRunner:
         logs_dir = self._logs_root / step_name
         logs_dir.mkdir(parents=True, exist_ok=True)
         agent = self._agent_builder(agent_cfg, logs_dir)
-        ctx = AgentContext()
+        ctx = ctx if ctx is not None else AgentContext()
 
         merged_env = {**agent_cfg.env, **(extra_env or {})}
         model_label = agent_cfg.model_name or agent_cfg.name or "default"
@@ -681,16 +682,23 @@ class FlotillaDagRunner:
                 svc_env = participant_envs[p.name]
                 base_prompt = self._resolve_prompt(step=step, participant=p)
                 full_prompt = base_prompt + bridge.prompt_preamble(p)
+                p_ref = p.agent if p.agent is not None else step.effective_agent_ref
+                p_override = p.agent_override or step.agent_override
+                p_cfg, _ = self.resolve_agent_config(agent_ref=p_ref, override=p_override)
+                p_ctx = AgentContext()
+                participant_contexts[p.name] = p_ctx
+                participant_models[p.name] = p_cfg.model_name or p_cfg.name or "default"
                 try:
                     ctx, model_label = await self._run_agent_once(
                         step_name=f"{step.name}__{p.name}",
                         instruction=full_prompt,
                         svc_env=svc_env,
-                        agent_ref=p.agent if p.agent is not None else step.effective_agent_ref,
-                        override=p.agent_override or step.agent_override,
+                        agent_ref=p_ref,
+                        override=p_override,
                         resume_from=p.resume_from,
                         extra_env=bridge.env_for_participant(p.name),
                         timeout_sec=step.retry.attempt_timeout_sec or step.timeout_sec,
+                        ctx=p_ctx,
                     )
                     participant_contexts[p.name] = ctx
                     participant_models[p.name] = model_label
@@ -808,6 +816,16 @@ class FlotillaDagRunner:
                             standby_queue.append(recycled)
                     roster_changed.set()
 
+            agent_models: dict[str, str] = {}
+            for key in sorted(self.config.agents):
+                resolved_cfg, _ = self.resolve_agent_config(agent_ref=key)
+                if resolved_cfg.model_name:
+                    agent_models[key] = resolved_cfg.model_name
+            step_default_cfg, _ = self.resolve_agent_config(
+                agent_ref=step.effective_agent_ref,
+                override=step.agent_override,
+            )
+
             bridge = CollabBridge(
                 room_id=step.board.room_id or step.name,
                 board=step.board,
@@ -818,6 +836,8 @@ class FlotillaDagRunner:
                 on_spawn=_handle_spawn,
                 on_remove=_handle_remove,
                 control_channel=self._control_channel,
+                agent_models=agent_models,
+                default_model=step_default_cfg.model_name,
             )
             await bridge.setup()
             await bridge.start_relay()

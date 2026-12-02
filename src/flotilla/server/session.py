@@ -333,10 +333,15 @@ class SessionManager:
     def load_builder_viz_state(self, session_id: str) -> dict[str, Any]:
         """Return full internal `load_viz_state` enriched with session metadata across all turns."""
         rec = self.load_session(session_id)
-        target_dir = (
-            Path(rec.latest_run_dir) if rec.latest_run_dir else self.session_dir(session_id)
-        )
-        state = load_viz_state(target_dir if target_dir.is_dir() else self.session_dir(session_id))
+        sdir = self.session_dir(session_id)
+        target_dir = Path(rec.latest_run_dir) if rec.latest_run_dir else sdir
+        if not rec.latest_run_dir:
+            turns_dir = sdir / "turns"
+            if turns_dir.is_dir():
+                turn_dirs = sorted(p for p in turns_dir.iterdir() if p.is_dir())
+                if turn_dirs:
+                    target_dir = turn_dirs[-1]
+        state = load_viz_state(target_dir if target_dir.is_dir() else sdir)
         all_events = self.load_all_events(session_id)
         if len(all_events) >= len(state.get("events", [])):
             state["events"] = [ev.model_dump(mode="json") for ev in all_events]
@@ -344,6 +349,24 @@ class SessionManager:
         state["name"] = f"{self.swarm_app.name} · {rec.session_id}"
         state["status"] = rec.status
         state["total_cost_usd"] = rec.total_cost_usd
+        app_yaml = self.swarm_app.model_dump_yaml()
+        state["app_yaml"] = app_yaml
+        if not state.get("workflow_yaml"):
+            state["workflow_yaml"] = app_yaml
+            state["workflow_source"] = "app.yml"
+        if not state.get("planned_edges") or not state.get("nodes"):
+            from flotilla.viz.renderer import _extract_planned_dag
+
+            planned_nodes, planned_edges = _extract_planned_dag(app_yaml)
+            if planned_edges and not state.get("planned_edges"):
+                state["planned_edges"] = planned_edges
+            if planned_nodes:
+                existing = {n["name"]: n for n in state.get("nodes", [])}
+                merged = [existing.get(pn["name"], pn) for pn in planned_nodes]
+                for name, n in existing.items():
+                    if all(m["name"] != name for m in merged):
+                        merged.append(n)
+                state["nodes"] = merged
         return state
 
     async def start_session(
@@ -643,9 +666,17 @@ class SessionManager:
     @staticmethod
     def _build_fallback_reply(artifacts_root: Path, artifact_names: list[str]) -> str:
         """Synthesize a clean consumer reply when a workflow writes artifacts without `collab reply`."""
-        for name in artifact_names:
+        preferred = sorted(
+            reversed(artifact_names),
+            key=lambda n: (
+                0
+                if Path(n).name.lower() in {"answer.md", "report.md", "summary.md", "output.md"}
+                else (1 if Path(n).suffix.lower() == ".md" else 2)
+            ),
+        )
+        for name in preferred:
             p = artifacts_root / name
-            if not p.is_file() or p.stat().st_size > 16_000:
+            if not p.is_file() or p.stat().st_size > 32_000:
                 continue
             if p.suffix.lower() in {".md", ".txt", ".json"}:
                 text = p.read_text(encoding="utf-8", errors="replace").strip()

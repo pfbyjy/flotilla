@@ -1,0 +1,115 @@
+# Live Multi-Provider Modal Demo DAG Workflow App:
+#   flotilla deploy examples/modal_dag_app.yml --env testing
+#   flotilla call https://<org>-testing--flotilla-demo-dag-web.modal.run "..."
+name: demo-dag
+description: >
+  Live 5-node multi-provider DAG workflow (Spec -> parallel Claude Sonnet 4.6 impl,
+  Gemini 3.1 Flash-Lite impl, & Haiku 4.5 blind test suite -> Opus 4.6 Judge & Synthesizer)
+  running in isolated Modal Sandboxes with read-only artifact handoffs.
+version: 0.1.0
+mode: session
+welcome_message: >
+  Ask me to build a Python utility or algorithm. A 3-stage DAG drafts a spec
+  (Claude Haiku 4.5), fans out in parallel to Claude Sonnet 4.6, Gemini 3.1 Flash-Lite,
+  and a blind test suite (Haiku 4.5), then hands all artifacts read-only to
+  Claude Opus 4.6 to test both implementations and synthesize the final answer.
+
+modal_app_name: flotilla-demo-dag
+modal_secret_names:
+  - flotilla-demo-anthropic
+  - flotilla-demo-gemini
+modal_volume_name: flotilla-demo-dag-runs
+modal_timeout_sec: 1200
+
+workflow:
+  name: multi-provider-code-dag
+  environment:
+    docker_image: python:3.12-slim
+    provider: modal
+  agents:
+    haiku:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-haiku-4-5-20251001
+    sonnet:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-sonnet-4-6
+    gemini:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: google/gemini-3.1-flash-lite
+    opus:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-opus-4-6
+  jobs:
+    spec:
+      agent: haiku
+      prompt: >
+        Analyze the user request and write a concise, unambiguous JSON specification (<60 lines) to
+        `/outputs/spec.json` specifying exact class/function names, method signatures,
+        return types, edge cases, and constraints (standard library Python only).
+        Verify valid JSON with `python3 -m json.tool /outputs/spec.json >/dev/null` and finish.
+      outputs:
+        - /outputs/spec.json
+
+    impl_claude:
+      needs: [spec]
+      agent: sonnet
+      inputs:
+        /inputs/spec.json: spec:spec.json
+      prompt: >
+        Read `/inputs/spec.json` and implement the requested Python module cleanly and concisely
+        (<120 lines) in `/outputs/impl_claude.py` (standard library only, edge-case guards).
+        Verify syntax with `python3 -m py_compile /outputs/impl_claude.py` and finish.
+      outputs:
+        - /outputs/impl_claude.py
+
+    impl_gemini:
+      needs: [spec]
+      agent: gemini
+      inputs:
+        /inputs/spec.json: spec:spec.json
+      prompt: >
+        In at most 2-3 bash calls: (1) read `/inputs/spec.json`, (2) write a clean, concise
+        (<120 lines, stdlib-only) implementation to `/outputs/impl_gemini.py` and verify it
+        with `python3 -m py_compile /outputs/impl_gemini.py` in the same command, then finish.
+      outputs:
+        - /outputs/impl_gemini.py
+
+    test_suite:
+      needs: [spec]
+      agent: haiku
+      inputs:
+        /inputs/spec.json: spec:spec.json
+      prompt: >
+        Read `/inputs/spec.json` and write a concise `unittest` test suite (<100 lines, 8-12 tests)
+        to `/outputs/test_suite.py` that loads the candidate module dynamically via
+        `mod = importlib.import_module(os.environ.get("TARGET_MODULE", "impl_claude"))`
+        so the same blind test suite can evaluate any candidate implementation.
+        Verify syntax with `python3 -m py_compile /outputs/test_suite.py` and finish.
+      outputs:
+        - /outputs/test_suite.py
+
+    judge_and_merge:
+      needs: [impl_claude, impl_gemini, test_suite]
+      agent: opus
+      inputs:
+        /inputs/impl_claude.py: impl_claude:impl_claude.py
+        /inputs/impl_gemini.py: impl_gemini:impl_gemini.py
+        /inputs/test_suite.py: test_suite:test_suite.py
+      prompt: >
+        You are the Judge & Synthesizer (Claude Opus 4.6) for the user request:
+        ${{ app.message }}
+
+        Read `/inputs/impl_claude.py`, `/inputs/impl_gemini.py`, and `/inputs/test_suite.py`.
+        1) Execute the blind test suite against BOTH candidates in your sandbox:
+           `PYTHONPATH=/inputs TARGET_MODULE=impl_claude python3 -m unittest -v /inputs/test_suite.py`
+           and
+           `PYTHONPATH=/inputs TARGET_MODULE=impl_gemini python3 -m unittest -v /inputs/test_suite.py`
+        2) Compare test pass rates, edge-case handling, and code clarity between
+           Claude Sonnet 4.6 and Google Gemini 3.1 Flash-Lite.
+        3) Write a structured JSON verdict to `/outputs/verdict.json` (with `winner`,
+           `claude_tests`, `gemini_tests`, and `summary`) AND write a concise final markdown
+           report (<120 lines: comparison table, test results, and winning Python code)
+           to `/outputs/answer.md`.
+      outputs:
+        - /outputs/verdict.json
+        - /outputs/answer.md

@@ -612,27 +612,56 @@ def _stream_sse_turn(
     session_id: str,
     headers: dict[str, str],
 ) -> None:
-    url = f"{base_url.rstrip('/')}/sessions/{session_id}/stream?until_idle=true"
-    with client.stream("GET", url, headers=headers, timeout=None) as resp:
-        resp.raise_for_status()
-        for line in resp.iter_lines():
-            if not line or not line.startswith("data:"):
-                continue
-            raw = line.removeprefix("data:").strip()
+    base = base_url.rstrip("/")
+    url = f"{base}/sessions/{session_id}/stream?until_idle=true"
+    last_event_id: str | None = None
+    for _attempt in range(8):
+        req_headers = dict(headers)
+        if last_event_id:
+            req_headers["Last-Event-ID"] = last_event_id
+        try:
+            with client.stream("GET", url, headers=req_headers, timeout=None) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    if line.startswith("id:"):
+                        last_event_id = line.removeprefix("id:").strip() or last_event_id
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line.removeprefix("data:").strip()
+                    try:
+                        ev = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    etype = ev.get("type")
+                    if etype == "progress":
+                        console.print(f"[dim]… {ev.get('detail', 'Working...')}[/dim]")
+                    elif etype == "reply":
+                        console.print(f"[bold cyan]app>[/bold cyan] {ev.get('content', '')}")
+                    elif etype == "artifact":
+                        arts = ", ".join(ev.get("artifacts", []))
+                        console.print(f"[green]artifacts:[/green] {arts}")
+                    elif etype == "status" and ev.get("status") in ("failed", "cancelled"):
+                        console.print(
+                            f"[bold red]{ev.get('status')}:[/bold red] {ev.get('detail', '')}"
+                        )
+            return
+        except (httpx.RemoteProtocolError, httpx.ReadTimeout, httpx.ConnectError):
+            # Reconnect cleanly if a cloud proxy closes a long-lived SSE stream mid-turn.
             try:
-                ev = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            etype = ev.get("type")
-            if etype == "progress":
-                console.print(f"[dim]… {ev.get('detail', 'Working...')}[/dim]")
-            elif etype == "reply":
-                console.print(f"[bold cyan]app>[/bold cyan] {ev.get('content', '')}")
-            elif etype == "artifact":
-                arts = ", ".join(ev.get("artifacts", []))
-                console.print(f"[green]artifacts:[/green] {arts}")
-            elif etype == "status" and ev.get("status") in ("failed", "cancelled"):
-                console.print(f"[bold red]{ev.get('status')}:[/bold red] {ev.get('detail', '')}")
+                cur = client.get(f"{base}/sessions/{session_id}", headers=headers, timeout=20.0)
+                if cur.status_code == 200 and cur.json().get("status") in {
+                    "idle",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                }:
+                    return
+            except httpx.HTTPError:
+                pass
+            continue
 
 
 @app.command()

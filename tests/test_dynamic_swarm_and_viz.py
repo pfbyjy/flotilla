@@ -325,3 +325,104 @@ jobs:
     assert "standby-1:" in compose
     assert "standby-2:" in compose
     assert "standby-3:" not in compose
+
+
+def test_viz_workflow_yaml_and_multi_provider_peer_models(tmp_path: Path):
+    """Visualizer loads workflow.yml and preserves per-peer model/provider metadata."""
+    from flotilla.agents.shell_agent import _estimate_cost, resolve_provider_and_model
+
+    assert resolve_provider_and_model("anthropic/claude-sonnet-4-6") == (
+        "anthropic",
+        "claude-sonnet-4-6",
+    )
+    assert resolve_provider_and_model("google/gemini-3.5-flash") == ("google", "gemini-3.5-flash")
+    assert resolve_provider_and_model("gemini/gemini-2.5-flash") == ("google", "gemini-2.5-flash")
+    assert resolve_provider_and_model("openai/gpt-5") == ("openai", "gpt-5")
+    assert resolve_provider_and_model("xai/grok-4") == ("xai", "grok-4")
+    assert _estimate_cost("gemini-3.5-flash", 1_000_000, 1_000_000) == 0.75
+
+    run_dir = tmp_path / "run_mp"
+    run_dir.mkdir()
+    wf_text = "name: mp-swarm\nagents:\n  sonnet:\n    model: anthropic/claude-sonnet-4-6\n"
+    (run_dir / "workflow.yml").write_text(wf_text, encoding="utf-8")
+
+    ev_log = EventLog(run_dir / "events.jsonl", run_id="mp-1")
+    ev_log.emit(
+        "peer_joined",
+        node="collab",
+        room_id="mp-room",
+        peer="architect",
+        data={
+            "leader": True,
+            "agent": "sonnet",
+            "model": "anthropic/claude-sonnet-4-6",
+            "provider": "anthropic",
+            "service": "main",
+            "dynamic": False,
+        },
+    )
+    ev_log.emit(
+        "peer_joined",
+        node="collab",
+        room_id="mp-room",
+        peer="reviewer",
+        data={
+            "leader": False,
+            "agent": "gemini",
+            "model": "google/gemini-3.5-flash",
+            "provider": "google",
+            "service": "reviewer",
+            "dynamic": False,
+        },
+    )
+
+    state = load_viz_state(run_dir)
+    assert state["workflow_yaml"] == wf_text
+    assert state["workflow_source"] == "workflow.yml"
+    peers = {p["name"]: p for p in state["rooms"][0]["peers"]}
+    assert peers["architect"]["model"] == "anthropic/claude-sonnet-4-6"
+    assert peers["architect"]["provider"] == "anthropic"
+    assert peers["reviewer"]["model"] == "google/gemini-3.5-flash"
+    assert peers["reviewer"]["provider"] == "google"
+
+    html = render_viz_html(run_dir)
+    assert "tabGraph" in html
+    assert "tabYaml" in html
+    assert "Workflow YAML" in html
+    assert "google/gemini-3.5-flash" in html
+    assert "anthropic/claude-sonnet-4-6" in html
+
+    # Full DAG layout & planned edges are extracted ahead of time from workflow YAML (t=0)
+    dag_dir = tmp_path / "run_dag_planned"
+    dag_dir.mkdir()
+    dag_yaml = """
+name: planned-dag
+agents:
+  fast:
+    harness: codex
+    model: openai/gpt-5
+  rev:
+    harness: gemini-cli
+    model: google/gemini-3.1-flash-lite
+jobs:
+  spec:
+    agent: fast
+    prompt: "Spec"
+    outputs: [/outputs/spec.json]
+  impl:
+    needs: [spec]
+    agent: rev
+    inputs:
+      /inputs/spec.json: spec:spec.json
+    prompt: "Impl"
+    outputs: [/outputs/impl.py]
+"""
+    (dag_dir / "workflow.yml").write_text(dag_yaml, encoding="utf-8")
+    dag_state = load_viz_state(dag_dir)
+    assert [n["name"] for n in dag_state["nodes"]] == ["spec", "impl"]
+    assert dag_state["nodes"][0]["status"] == "pending"
+    assert dag_state["nodes"][1]["model"] == "google/gemini-3.1-flash-lite"
+    assert len(dag_state["planned_edges"]) == 1
+    assert dag_state["planned_edges"][0]["from"] == "spec"
+    assert dag_state["planned_edges"][0]["to"] == "impl"
+    assert dag_state["planned_edges"][0]["artifact"] == "spec.json"

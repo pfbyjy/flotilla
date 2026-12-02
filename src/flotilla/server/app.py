@@ -230,6 +230,7 @@ def create_app(
                         chunks.append(f"id: {ev.event_id}\ndata: {json.dumps(projected)}\n\n")
                 return chunks
 
+            ticks = 0
             while True:
                 if await request.is_disconnected():
                     break
@@ -249,6 +250,9 @@ def create_app(
                     await asyncio.sleep(0.5)
                     yield ": keepalive\n\n"
                     continue
+                ticks += 1
+                if ticks % 20 == 0:
+                    yield ": keepalive\n\n"
                 await asyncio.sleep(0.35)
 
         return StreamingResponse(
@@ -280,6 +284,7 @@ def create_app(
     async def builder_session_viz(session_id: str, request: Request) -> HTMLResponse:
         try:
             rec = manager.load_session(session_id)
+            state = manager.load_builder_viz_state(session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         bkey = _extract_bearer(request, "builder_key") or _extract_bearer(request, "api_key")
@@ -289,6 +294,7 @@ def create_app(
             target if target.is_dir() else manager.session_dir(session_id),
             live=True,
             state_url=f"/builder/sessions/{session_id}/state{qs}",
+            state=state,
         )
         return HTMLResponse(html)
 

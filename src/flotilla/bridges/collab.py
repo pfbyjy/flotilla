@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from flotilla.control import ControlChannel
 from flotilla.events import EventLog
+from flotilla.models.agents import infer_provider
 from flotilla.models.dag import BoardConfig, CollabParticipant
 
 if TYPE_CHECKING:
@@ -55,6 +56,8 @@ class MembershipEvent(BaseModel):
     peer: str
     actor: str | None = None
     agent: str | None = None
+    model: str | None = None
+    provider: str | None = None
     service: str | None = None
     reason: str | None = None
 
@@ -602,6 +605,8 @@ class CollabBridge:
         on_spawn: ControlHandler | None = None,
         on_remove: ControlHandler | None = None,
         control_channel: ControlChannel | None = None,
+        agent_models: dict[str, str] | None = None,
+        default_model: str | None = None,
     ) -> None:
         self.room_id = board.room_id or room_id
         self.board = board
@@ -612,6 +617,8 @@ class CollabBridge:
         self._on_spawn = on_spawn
         self._on_remove = on_remove
         self._control_channel = control_channel
+        self._agent_models: dict[str, str] = dict(agent_models or {})
+        self._default_model = default_model
 
         self._messages: list[CollabMessage] = []
         self._done_peers: dict[str, str] = {}
@@ -699,6 +706,9 @@ class CollabBridge:
                     f'- `{cli} spawn <name> --prompt "<assignment>" [--agent <agent_key>]` '
                     f"(dynamically add a peer; max active peers: {self.board.max_peers})"
                 )
+                if self._agent_models:
+                    avail = ", ".join(f"`{k}` ({m})" for k, m in sorted(self._agent_models.items()))
+                    lines.append(f"  Available `--agent` keys: {avail}")
             if can_remove:
                 lines.append(
                     f'- `{cli} remove <name> [--reason "<why>"]` (remove a peer from the swarm)'
@@ -769,6 +779,28 @@ class CollabBridge:
                 data={"seq": msg.seq, "tag": tag, "body": body},
             )
 
+    def _resolve_peer_identity(
+        self, participant: CollabParticipant
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return `(agent_label, model_name, provider)` for a participant."""
+        harness_hint: str | None = None
+        if isinstance(participant.agent, str):
+            agent_label: str | None = participant.agent
+            model_name = self._agent_models.get(participant.agent) or self._default_model
+        elif participant.agent is not None:
+            agent_label = participant.agent.harness or participant.agent.import_path
+            harness_hint = participant.agent.harness
+            model_name = participant.agent.model or self._default_model
+        else:
+            agent_label = None
+            model_name = self._default_model
+        if participant.agent_override and participant.agent_override.model:
+            model_name = participant.agent_override.model
+        provider = (
+            infer_provider(model_name, harness_hint) if (model_name or harness_hint) else None
+        )
+        return agent_label, model_name, provider
+
     async def setup(self) -> None:
         seen_services: set[str] = set()
         for participant in self.participants:
@@ -776,16 +808,14 @@ class CollabBridge:
             if env.service not in seen_services:
                 seen_services.add(env.service)
                 await self._init_container_room(env)
-            agent_label = (
-                participant.agent
-                if isinstance(participant.agent, str)
-                else (participant.agent.harness if participant.agent else None)
-            )
+            agent_label, model_name, provider = self._resolve_peer_identity(participant)
             self._membership_events.append(
                 MembershipEvent(
                     action="joined",
                     peer=participant.name,
                     agent=agent_label,
+                    model=model_name,
+                    provider=provider,
                     service=env.service,
                 )
             )
@@ -798,6 +828,8 @@ class CollabBridge:
                     data={
                         "leader": participant.leader,
                         "agent": agent_label,
+                        "model": model_name,
+                        "provider": provider,
                         "service": env.service,
                         "dynamic": False,
                     },
@@ -821,17 +853,15 @@ class CollabBridge:
         self._removed_peers.pop(participant.name, None)
         self._done_peers.pop(participant.name, None)
 
-        agent_label = (
-            participant.agent
-            if isinstance(participant.agent, str)
-            else (participant.agent.harness if participant.agent else None)
-        )
+        agent_label, model_name, provider = self._resolve_peer_identity(participant)
         self._membership_events.append(
             MembershipEvent(
                 action="spawned",
                 peer=participant.name,
                 actor=spawned_by,
                 agent=agent_label,
+                model=model_name,
+                provider=provider,
                 service=svc_env.service,
             )
         )
@@ -845,6 +875,8 @@ class CollabBridge:
                 data={
                     "leader": participant.leader,
                     "agent": agent_label,
+                    "model": model_name,
+                    "provider": provider,
                     "service": svc_env.service,
                     "dynamic": True,
                 },

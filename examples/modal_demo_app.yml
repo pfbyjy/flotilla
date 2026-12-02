@@ -1,17 +1,22 @@
-# Live Modal Demo Swarm App:
+# Live Multi-Provider Modal Demo Swarm App:
 #   flotilla deploy examples/modal_demo_app.yml --env testing
 #   flotilla chat https://<org>-testing--flotilla-demo-swarm-web.modal.run
 name: demo-swarm
-description: Live 2-peer (+ dynamic specialist) Claude swarm running on Modal Sandboxes.
-version: 0.2.0
+description: >
+  Live multi-provider swarm (Claude Sonnet 4.6 + Gemini 3.5 Flash + Claude Haiku 4.5
+  + on-demand Claude Opus 4.6 specialist) running in isolated Modal Sandboxes.
+version: 0.3.0
 mode: session
 welcome_message: >
-  Ask me to analyze, design, or code anything. A lead and reviewer collaborate
-  in isolated containers (and can spawn a specialist if needed) before replying.
+  Ask me to design, code, or analyze anything. An Architect (Claude Sonnet 4.6),
+  independent Reviewer (Gemini 3.5 Flash), and Test Runner (Claude Haiku 4.5)
+  collaborate in isolated sandboxes — and can dynamically spawn an Opus 4.6
+  specialist on demand — before replying.
 
 modal_app_name: flotilla-demo-swarm
 modal_secret_names:
   - flotilla-demo-anthropic
+  - flotilla-demo-gemini
 modal_volume_name: flotilla-demo-swarm-runs
 modal_timeout_sec: 1200
 
@@ -21,39 +26,67 @@ workflow:
     docker_image: python:3.12-slim
     provider: modal
   agents:
+    sonnet:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-sonnet-4-6
+    gemini:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: google/gemini-3.1-flash-lite
     haiku:
       import_path: flotilla.agents.shell_agent:ShellToolAgent
       model: anthropic/claude-haiku-4-5-20251001
+    opus:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-opus-4-6
   jobs:
     collaborate:
       outputs:
         - /outputs/answer.md
       swarm:
         dynamic: true
-        max_peers: 3
+        max_peers: 5
         allow_spawn: leader
         allow_remove: leader
         board:
           transport: host_relay
           room_id: demo-room
           stop_when: leader_done
+          max_rounds: 15
           poll_interval_sec: 0.5
         prompt: >
-          Work together in this swarm room to answer the user's request thoroughly.
+          Collaborate in this multi-provider swarm room to deliver a thoroughly
+          reviewed and tested answer to the user's request.
         peers:
-          - name: lead
-            agent: haiku
+          - name: architect
+            agent: sonnet
             leader: true
             prompt: >
-              You are the lead. Draft an initial solution and share it with `reviewer`
-              using `collab post "..."`. Wait for feedback with `collab read --wait 25`.
-              Incorporate any valid improvements, write the final clean markdown answer to
-              `/outputs/answer.md`, send the final answer to the user via `collab reply "..."`,
-              and finish with `collab done "complete"`.
+              You are `architect` (Claude Sonnet 4.6), the room leader.
+              1) Draft a concise, complete initial proposal (include code inline if applicable)
+                 and share it with `reviewer` and `tester` via `collab post "..."`.
+              2) If the user asks for an audit, security/perf specialist, or complex review,
+                 dynamically spawn a specialist using `collab spawn <name> --agent opus --prompt "..."`.
+              3) Wait for feedback from `reviewer`, `tester`, and any spawned specialist using
+                 `collab read --wait 35` (repeat once if needed while checking `collab peers`).
+              4) If you spawned a specialist, remove it cleanly once its feedback arrives via
+                 `collab remove <name> --reason "feedback incorporated"`.
+              5) Incorporate all valid fixes, write a concise final markdown answer (<120 lines)
+                 to `/outputs/answer.md`, send it to the user with `collab reply --file /outputs/answer.md`,
+                 and finish with `collab done "complete"`.
           - name: reviewer
+            agent: gemini
+            on_error: degrade_to_leader
+            prompt: >
+              You are `reviewer` (Google Gemini 3.5 Flash), an independent cross-provider
+              reviewer. Wait for `architect`'s proposal with `collab read --wait 40`.
+              Critique edge cases, concurrency/correctness pitfalls, and API clarity concisely,
+              post your review with `collab post "..."`, and finish with `collab done "reviewed"`.
+          - name: tester
             agent: haiku
             on_error: degrade_to_leader
             prompt: >
-              You are the skeptical reviewer. Wait for `lead`'s proposal using
-              `collab read --wait 25`, test or critique edge cases briefly, post crisp
-              feedback with `collab post "..."`, and mark `collab done "reviewed"`.
+              You are `tester` (Claude Haiku 4.5), the verification engineer. Wait for
+              `architect`'s proposal with `collab read --wait 40`. If code was proposed,
+              save it to `/tmp/solution.py`, write and execute real `python3` tests in your
+              sandbox to verify edge cases, post the concrete test output with `collab post "..."`,
+              and finish with `collab done "tested"`.

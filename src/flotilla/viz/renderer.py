@@ -53,6 +53,133 @@ def _discover_transcripts(run_dir: Path) -> list[Path]:
     return found
 
 
+def _extract_planned_dag(
+    yaml_text: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse workflow/app YAML so the full DAG layout and edges are known ahead of time."""
+    if not yaml_text:
+        return [], []
+    try:
+        from flotilla.models.agents import AgentSpec
+        from flotilla.models.app import SwarmApp
+        from flotilla.models.workflow import Workflow, parse_input_ref
+
+        try:
+            app_obj = SwarmApp.model_validate_yaml(yaml_text)
+            wf = app_obj.workflow if app_obj.workflow is not None else None
+        except Exception:  # noqa: BLE001
+            wf = None
+        if wf is None:
+            wf = Workflow.model_validate_yaml(yaml_text)
+    except Exception:  # noqa: BLE001
+        return [], []
+
+    planned_nodes: list[dict[str, Any]] = []
+    planned_edges: list[dict[str, Any]] = []
+    for jid, job in wf.jobs.items():
+        agent_name: str | None = None
+        harness: str | None = None
+        model: str | None = None
+        if isinstance(job.agent, str):
+            agent_name = job.agent
+            spec = wf.agents.get(job.agent)
+            if spec is not None:
+                harness = spec.harness or spec.import_path
+                model = spec.model
+        elif isinstance(job.agent, AgentSpec):
+            harness = job.agent.harness or job.agent.import_path
+            model = job.agent.model
+
+        if job.swarm is not None:
+            kind = "swarm"
+            if model is None and job.swarm.peers:
+                leader = next((p for p in job.swarm.peers if p.leader), job.swarm.peers[0])
+                if isinstance(leader.agent, str) and leader.agent in wf.agents:
+                    agent_name = leader.agent
+                    model = wf.agents[leader.agent].model
+        elif job.run is not None:
+            kind = "host_command"
+        elif job.uses is not None:
+            kind = "harbor_task"
+        else:
+            kind = "agent"
+
+        planned_outs = [Path(o.path).name for o in job.normalized_outputs()]
+        planned_nodes.append(
+            {
+                "name": jid,
+                "kind": kind,
+                "status": "pending",
+                "agent_name": agent_name,
+                "harness": harness,
+                "model": model,
+                "image": job.image or wf.environment.docker_image,
+                "provider": wf.environment.provider,
+                "cost_usd": 0.0,
+                "rewards": None,
+                "outputs": planned_outs,
+                "started_at": None,
+                "finished_at": None,
+                "error": None,
+                "dynamic": bool(job.swarm and job.swarm.effective_board().dynamic),
+            }
+        )
+
+        input_sources: set[str] = set()
+        for mount_as, ref in job.inputs.items():
+            if ref.startswith("file:"):
+                continue
+            src_job, artifact = parse_input_ref(ref)
+            if src_job in wf.jobs:
+                input_sources.add(src_job)
+                planned_edges.append(
+                    {
+                        "from": src_job,
+                        "to": jid,
+                        "artifact": artifact,
+                        "mount_as": mount_as,
+                        "planned": True,
+                    }
+                )
+        for dep in job.needs:
+            if dep in wf.jobs and dep not in input_sources:
+                planned_edges.append(
+                    {
+                        "from": dep,
+                        "to": jid,
+                        "artifact": "needs",
+                        "mount_as": "",
+                        "planned": True,
+                    }
+                )
+
+    return planned_nodes, planned_edges
+
+
+def _load_workflow_yaml(run_dir: Path) -> tuple[str | None, str | None]:
+    """Locate the workflow/app YAML (or task.toml fallback) saved with a run."""
+    candidates: list[Path] = []
+    for fname in ("app.yml", "app.yaml", "workflow.yml", "workflow.yaml", "task.toml"):
+        candidates.append(run_dir / fname)
+    for fname in ("app.yml", "app.yaml", "workflow.yml", "workflow.yaml"):
+        if run_dir.parent != run_dir:
+            candidates.append(run_dir.parent / fname)
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                return cand.read_text(encoding="utf-8"), cand.name
+            except OSError:
+                continue
+    compiled_dir = run_dir / "compiled_tasks"
+    if compiled_dir.is_dir():
+        for toml_path in sorted(compiled_dir.glob("*/task.toml")):
+            try:
+                return toml_path.read_text(encoding="utf-8"), f"{toml_path.parent.name}/task.toml"
+            except OSError:
+                continue
+    return None, None
+
+
 def _synthesize_events_from_transcript(
     transcript: CollabTranscript, *, node_name: str
 ) -> list[SwarmEvent]:
@@ -72,6 +199,8 @@ def _synthesize_events_from_transcript(
                         actor=me.actor,
                         data={
                             "agent": me.agent,
+                            "model": me.model,
+                            "provider": me.provider,
                             "service": me.service,
                             "dynamic": me.action == "spawned",
                         },
@@ -158,26 +287,30 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
             rooms_with_events.add(tr.room_id)
     events.sort(key=lambda e: e.ts)
 
-    # Build node index combining manifest records and live node_started/node_finished events.
-    nodes_by_name: dict[str, dict[str, Any]] = {}
+    workflow_yaml, workflow_source = _load_workflow_yaml(rdir)
+    planned_nodes, planned_edges = _extract_planned_dag(workflow_yaml)
+
+    # Seed node index with planned workflow nodes first so full DAG layout is known ahead of time.
+    nodes_by_name: dict[str, dict[str, Any]] = {n["name"]: dict(n) for n in planned_nodes}
     if manifest is not None:
         for rec in manifest.nodes:
+            prev = nodes_by_name.get(rec.name, {})
             nodes_by_name[rec.name] = {
                 "name": rec.name,
                 "kind": rec.kind,
                 "status": rec.status,
-                "agent_name": rec.agent_name,
-                "harness": rec.harness,
-                "model": rec.model,
-                "image": rec.environment.docker_image,
-                "provider": rec.environment.provider,
+                "agent_name": rec.agent_name or prev.get("agent_name"),
+                "harness": rec.harness or prev.get("harness"),
+                "model": rec.model or prev.get("model"),
+                "image": rec.environment.docker_image or prev.get("image"),
+                "provider": rec.environment.provider or prev.get("provider"),
                 "cost_usd": rec.cost_usd,
                 "rewards": rec.rewards,
-                "outputs": sorted(set(rec.outputs.keys())),
+                "outputs": sorted(set(rec.outputs.keys())) or prev.get("outputs", []),
                 "started_at": rec.started_at.isoformat(),
                 "finished_at": rec.finished_at.isoformat(),
                 "error": rec.error,
-                "dynamic": False,
+                "dynamic": bool(prev.get("dynamic", False)),
             }
 
     handoffs: list[dict[str, Any]] = []
@@ -206,6 +339,13 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
                     "dynamic": bool(ev.data.get("dynamic", False)),
                 },
             )
+            if entry.get("status") == "pending":
+                entry["status"] = "running"
+            if not entry.get("started_at"):
+                entry["started_at"] = ev.ts
+            for field, key in (("agent_name", "agent"), ("harness", "harness"), ("model", "model")):
+                if not entry.get(field) and ev.data.get(key):
+                    entry[field] = ev.data.get(key)
             if ev.data.get("dynamic"):
                 entry["dynamic"] = True
         elif ev.kind == "node_finished" and ev.node:
@@ -254,6 +394,8 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
                 room["peers"][ev.peer] = {
                     "name": ev.peer,
                     "agent": ev.data.get("agent"),
+                    "model": ev.data.get("model"),
+                    "provider": ev.data.get("provider"),
                     "service": ev.data.get("service"),
                     "leader": bool(ev.data.get("leader", False)),
                     "dynamic": is_dyn,
@@ -271,6 +413,8 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
                         "peer": ev.peer,
                         "actor": ev.actor,
                         "agent": ev.data.get("agent"),
+                        "model": ev.data.get("model"),
+                        "provider": ev.data.get("provider"),
                     }
                 )
             elif ev.kind == "peer_removed" and ev.peer:
@@ -345,7 +489,10 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
         "status": run_status,
         "total_cost_usd": total_cost,
         "model_usage": model_usage,
+        "workflow_yaml": workflow_yaml,
+        "workflow_source": workflow_source,
         "nodes": list(nodes_by_name.values()),
+        "planned_edges": planned_edges,
         "handoffs": handoffs,
         "rooms": [
             {
@@ -367,9 +514,10 @@ def render_viz_html(
     *,
     live: bool = False,
     state_url: str = "/api/state",
+    state: dict[str, Any] | None = None,
 ) -> str:
     """Render a self-contained dark-mode interactive HTML visualizer for a Flotilla run."""
-    state = load_viz_state(run_dir)
+    state = state if state is not None else load_viz_state(run_dir)
     initial_json = _safe_json_for_script(state)
     live_flag = "true" if live else "false"
     state_url_json = json.dumps(state_url)
@@ -512,6 +660,30 @@ def render_viz_html(
   .ev-time {{ font-size: 10px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
   .ev-body {{ font-size: 12px; color: var(--text); white-space: pre-wrap; word-break: break-word; line-height: 1.4; }}
   .empty {{ padding: 24px; text-align: center; color: var(--muted); }}
+  .yaml-panel {{
+    display: none; position: absolute; inset: 0; background: #0c1220;
+    flex-direction: column; z-index: 6;
+  }}
+  .yaml-panel.open {{ display: flex; }}
+  .yaml-toolbar {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }}
+  .yaml-toolbar .yaml-tabs {{ display: flex; align-items: center; gap: 6px; }}
+  .yaml-meta {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+  .yaml-body {{
+    flex: 1; overflow: auto; margin: 0; padding: 14px 16px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55;
+    tab-size: 2;
+  }}
+  .yaml-line {{ display: flex; gap: 14px; white-space: pre; }}
+  .yaml-line:hover {{ background: rgba(56,189,248,.06); }}
+  .yln {{ color: #475569; min-width: 30px; text-align: right; user-select: none; }}
+  .yc {{ color: #64748b; font-style: italic; }}
+  .yk {{ color: #7dd3fc; }}
+  .yv {{ color: #e2e8f0; }}
+  .ys {{ color: #86efac; }}
+  .yb {{ color: #fbbf24; }}
 </style>
 </head>
 <body>
@@ -524,8 +696,8 @@ def render_viz_html(
   </div>
   <div class="metrics" id="metrics"></div>
   <div class="tabs">
-    <button id="tabSwarm" class="active" onclick="setView('swarm')">Swarm Graph</button>
-    <button id="tabDag" onclick="setView('dag')">Workflow DAG</button>
+    <button id="tabGraph" class="active" onclick="setView('graph')">Graph</button>
+    <button id="tabYaml" onclick="setView('yaml')">Workflow YAML</button>
   </div>
 </header>
 
@@ -543,6 +715,16 @@ def render_viz_html(
     <div class="room-bar" id="roomBar"></div>
     <svg id="graph" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="legend" id="legend"></div>
+    <div class="yaml-panel" id="yamlPanel">
+      <div class="yaml-toolbar">
+        <div class="yaml-tabs" id="yamlTabs"></div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="yaml-meta" id="yamlMeta"></span>
+          <button id="btnCopyYaml" onclick="copyYaml()">Copy YAML</button>
+        </div>
+      </div>
+      <div class="yaml-body" id="yamlBody"></div>
+    </div>
   </div>
   <aside class="sidebar">
     <div class="inspector" id="inspector">
@@ -566,7 +748,9 @@ def render_viz_html(
 const LIVE_MODE = {live_flag};
 const STATE_URL = {state_url_json};
 let STATE = {initial_json};
-let CURRENT_VIEW = (STATE.rooms && STATE.rooms.length > 0) ? 'swarm' : 'dag';
+let CURRENT_VIEW = 'graph';
+let YAML_MODE = 'app';
+let DRILL_ROOM = null;
 let SELECTED_ROOM = (STATE.rooms && STATE.rooms.length > 0) ? STATE.rooms[0].room_id : null;
 let SELECTED_ENTITY = null;
 let FEED_FILTER = 'all';
@@ -575,6 +759,22 @@ let PINNED_END = true;
 let PLAY_TIMER = null;
 
 const PEER_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#f472b6', '#fb923c', '#60a5fa', '#2dd4bf'];
+const PROVIDER_COLORS = {{
+  anthropic: '#f59e0b',
+  google: '#38bdf8',
+  vertex: '#38bdf8',
+  openai: '#34d399',
+  xai: '#f472b6',
+  openrouter: '#a78bfa',
+}};
+const PROVIDER_LABELS = {{
+  anthropic: 'Anthropic',
+  google: 'Google Gemini',
+  vertex: 'Google Vertex',
+  openai: 'OpenAI',
+  xai: 'xAI',
+  openrouter: 'OpenRouter',
+}};
 
 function esc(s) {{
   return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
@@ -592,11 +792,137 @@ function peerColor(name, idx) {{
   return PEER_COLORS[h % PEER_COLORS.length];
 }}
 
+function inferProviderClient(model, provider) {{
+  if (provider && provider !== 'default') return String(provider).toLowerCase();
+  const m = String(model || '').toLowerCase();
+  if (m.startsWith('anthropic/') || m.includes('claude')) return 'anthropic';
+  if (m.startsWith('google/') || m.startsWith('gemini/') || m.includes('gemini')) return 'google';
+  if (m.startsWith('openai/') || m.includes('gpt-')) return 'openai';
+  if (m.startsWith('xai/') || m.includes('grok')) return 'xai';
+  return null;
+}}
+
+function providerColor(peer, idx) {{
+  const prov = inferProviderClient(peer.model, peer.provider);
+  if (prov && PROVIDER_COLORS[prov]) return PROVIDER_COLORS[prov];
+  return peerColor(peer.name || 'peer', idx);
+}}
+
+function shortModel(model) {{
+  if (!model) return '';
+  let s = String(model);
+  if (s.includes('/')) s = s.split('/').slice(1).join('/');
+  s = s.replace(/-202\\d{{5}}$/, '');
+  return s.length > 20 ? s.slice(0, 19) + '…' : s;
+}}
+
 function setView(v) {{
-  CURRENT_VIEW = v;
-  document.getElementById('tabSwarm').classList.toggle('active', v === 'swarm');
-  document.getElementById('tabDag').classList.toggle('active', v === 'dag');
+  CURRENT_VIEW = v === 'yaml' ? 'yaml' : 'graph';
+  document.getElementById('tabGraph').classList.toggle('active', CURRENT_VIEW === 'graph');
+  document.getElementById('tabYaml').classList.toggle('active', CURRENT_VIEW === 'yaml');
   render();
+}}
+
+function isMultiNodeDag(snap) {{
+  const nodeCount = Math.max((STATE.nodes || []).length, Object.keys(snap.nodes || {{}}).length);
+  const hasEdges = (STATE.planned_edges || []).length > 0 || (snap.handoffs || []).length > 0;
+  return nodeCount > 1 || hasEdges;
+}}
+
+function shouldShowSwarm(snap) {{
+  const hasRooms = (STATE.rooms || []).length > 0 || Object.keys(snap.rooms || {{}}).length > 0;
+  if (!hasRooms) return false;
+  if (DRILL_ROOM) return true;
+  return !isMultiNodeDag(snap);
+}}
+
+function exitDrillRoom() {{
+  DRILL_ROOM = null;
+  SELECTED_ENTITY = null;
+  render();
+}}
+
+function openSwarmRoom(rid) {{
+  DRILL_ROOM = rid;
+  SELECTED_ROOM = rid;
+  SELECTED_ENTITY = null;
+  render();
+}}
+
+function setYamlMode(mode) {{
+  YAML_MODE = mode;
+  renderYamlView();
+}}
+
+function activeYamlText() {{
+  const hasApp = Boolean(STATE.app_yaml);
+  const hasWf = Boolean(STATE.workflow_yaml);
+  if (YAML_MODE === 'app' && hasApp) return {{ text: STATE.app_yaml, label: 'app.yml' }};
+  if (hasWf) return {{ text: STATE.workflow_yaml, label: STATE.workflow_source || 'workflow.yml' }};
+  if (hasApp) return {{ text: STATE.app_yaml, label: 'app.yml' }};
+  return {{ text: '', label: '' }};
+}}
+
+function highlightYamlLine(line) {{
+  if (/^\\s*#/.test(line)) return `<span class="yc">${{esc(line)}}</span>`;
+  const m = line.match(/^(\\s*(?:-\\s+)?)([A-Za-z0-9_./-]+)(:)(\\s*)(.*)$/);
+  if (!m) return `<span class="yv">${{esc(line)}}</span>`;
+  const [, indent, key, colon, sp, rest] = m;
+  let valHtml = '';
+  if (!rest) {{
+    valHtml = '';
+  }} else if (/^(true|false|null|~|-?\\d+(\\.\\d+)?)$/.test(rest.trim())) {{
+    valHtml = `<span class="yb">${{esc(rest)}}</span>`;
+  }} else if (/^['"]/.test(rest.trim())) {{
+    valHtml = `<span class="ys">${{esc(rest)}}</span>`;
+  }} else {{
+    valHtml = `<span class="yv">${{esc(rest)}}</span>`;
+  }}
+  return `${{esc(indent)}}<span class="yk">${{esc(key)}}</span>${{esc(colon)}}${{esc(sp)}}${{valHtml}}`;
+}}
+
+function renderYamlView() {{
+  const tabsEl = document.getElementById('yamlTabs');
+  const metaEl = document.getElementById('yamlMeta');
+  const bodyEl = document.getElementById('yamlBody');
+  const hasApp = Boolean(STATE.app_yaml);
+  const hasWf = Boolean(STATE.workflow_yaml) && STATE.workflow_yaml !== STATE.app_yaml;
+
+  if (hasApp && hasWf) {{
+    tabsEl.innerHTML = `
+      <button class="${{YAML_MODE === 'app' ? 'active' : ''}}" onclick="setYamlMode('app')">App Definition (app.yml)</button>
+      <button class="${{YAML_MODE === 'workflow' ? 'active' : ''}}" onclick="setYamlMode('workflow')">Compiled Turn (${{esc(STATE.workflow_source || 'workflow.yml')}})</button>
+    `;
+  }} else {{
+    const active = activeYamlText();
+    tabsEl.innerHTML = `<strong style="font-size:12px">${{esc(active.label || 'Workflow YAML')}}</strong>`;
+  }}
+
+  const {{ text, label }} = activeYamlText();
+  if (!text) {{
+    metaEl.textContent = '';
+    bodyEl.innerHTML = `<div class="empty">No workflow YAML saved for this run.</div>`;
+    return;
+  }}
+  const lines = text.replace(/\\n$/, '').split('\\n');
+  metaEl.textContent = `${{label}} · ${{lines.length}} lines`;
+  bodyEl.innerHTML = lines
+    .map((ln, idx) => `<div class="yaml-line"><span class="yln">${{idx + 1}}</span><span>${{highlightYamlLine(ln)}}</span></div>`)
+    .join('');
+}}
+
+async function copyYaml() {{
+  const {{ text }} = activeYamlText();
+  if (!text) return;
+  const btn = document.getElementById('btnCopyYaml');
+  try {{
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => {{ btn.textContent = 'Copy YAML'; }}, 1400);
+  }} catch (_err) {{
+    btn.textContent = 'Copy failed';
+    setTimeout(() => {{ btn.textContent = 'Copy YAML'; }}, 1400);
+  }}
 }}
 
 function setRoom(rid) {{
@@ -658,14 +984,30 @@ function replayAtCursor(events) {{
   const handoffs = [];
 
   for (const n of (STATE.nodes || [])) {{
-    nodes[n.name] = {{ ...n, liveStatus: 'pending' }};
+    nodes[n.name] = {{ ...n, liveStatus: 'pending', liveCost: 0 }};
   }}
 
   for (const ev of slice) {{
     if (ev.kind === 'node_started' && ev.node) {{
-      nodes[ev.node] = {{ ...(nodes[ev.node] || {{ name: ev.node, kind: ev.data?.kind || 'agent' }}), liveStatus: 'running' }};
+      const prev = nodes[ev.node] || {{ name: ev.node, kind: ev.data?.kind || 'agent' }};
+      nodes[ev.node] = {{
+        ...prev,
+        kind: ev.data?.kind || prev.kind || 'agent',
+        agent_name: ev.data?.agent || prev.agent_name || null,
+        model: ev.data?.model || prev.model || null,
+        image: ev.data?.image || prev.image || null,
+        liveStatus: 'running',
+      }};
     }} else if (ev.kind === 'node_finished' && ev.node) {{
-      nodes[ev.node] = {{ ...(nodes[ev.node] || {{ name: ev.node, kind: ev.data?.kind || 'agent' }}), liveStatus: ev.data?.status || 'succeeded' }};
+      const prev = nodes[ev.node] || {{ name: ev.node, kind: ev.data?.kind || 'agent' }};
+      nodes[ev.node] = {{
+        ...prev,
+        liveStatus: ev.data?.status || 'succeeded',
+        liveCost: ev.data?.cost_usd ?? prev.cost_usd ?? 0,
+        cost_usd: ev.data?.cost_usd ?? prev.cost_usd ?? 0,
+        outputs: (ev.data?.outputs && ev.data.outputs.length) ? ev.data.outputs : (prev.outputs || []),
+        error: ev.data?.error || prev.error || null,
+      }};
     }} else if (ev.kind === 'artifact_handoff' && ev.actor && ev.target) {{
       handoffs.push({{ from: ev.actor, to: ev.target, artifact: ev.data?.artifact || '*', mount_as: ev.data?.mount_as || '' }});
     }} else if (ev.room_id) {{
@@ -683,6 +1025,8 @@ function replayAtCursor(events) {{
         r.peers[ev.peer] = {{
           name: ev.peer,
           agent: ev.data?.agent || null,
+          model: ev.data?.model || null,
+          provider: ev.data?.provider || null,
           service: ev.data?.service || null,
           leader: Boolean(ev.data?.leader),
           dynamic: dyn,
@@ -730,6 +1074,14 @@ function replayAtCursor(events) {{
       }}
     }}
   }}
+  // If scrubbed to the end of a completed run, surface manifest-only statuses (e.g. skipped)
+  if (CURSOR >= events.length) {{
+    for (const n of (STATE.nodes || [])) {{
+      if (nodes[n.name] && nodes[n.name].liveStatus === 'pending' && n.status && n.status !== 'pending') {{
+        nodes[n.name].liveStatus = n.status;
+      }}
+    }}
+  }}
   return {{ rooms, nodes, handoffs, latestEvent: slice[slice.length - 1] || null }};
 }}
 
@@ -744,11 +1096,14 @@ function renderHeader(snap) {{
   const allPeers = rooms.flatMap(r => Object.values(r.peers));
   const spawned = allPeers.filter(p => p.dynamic).length;
   const removed = allPeers.filter(p => p.status === 'removed').length;
+  const nodeModels = Object.values(snap.nodes).map(n => n.model).filter(Boolean);
+  const distinctModels = new Set([...allPeers.map(p => p.model).filter(Boolean), ...nodeModels]).size;
   const msgs = rooms.reduce((acc, r) => acc + r.messages.length, 0);
 
   document.getElementById('metrics').innerHTML = `
     <span class="metric">Nodes <strong>${{(STATE.nodes || []).length}}</strong></span>
     <span class="metric">Peers <strong>${{allPeers.length}}</strong>${{spawned ? ` (<span style="color:#38bdf8">+${{spawned}}</span>` + (removed ? ` / <span style="color:#f87171">-${{removed}}</span>)` : ')') : ''}}</span>
+    ${{distinctModels ? `<span class="metric">Models <strong>${{distinctModels}}</strong></span>` : ''}}
     <span class="metric">Messages <strong>${{msgs}}</strong></span>
     <span class="metric">Cost <strong>$${{Number(STATE.total_cost_usd || 0).toFixed(4)}}</strong></span>
   `;
@@ -768,17 +1123,26 @@ function renderSwarmGraph(snap) {{
   const svg = document.getElementById('graph');
   const roomIds = Array.from(new Set([...(STATE.rooms || []).map(r => r.room_id), ...Object.keys(snap.rooms)]));
   const bar = document.getElementById('roomBar');
-  bar.innerHTML = roomIds.map(rid =>
+  const backBtn = isMultiNodeDag(snap)
+    ? `<button onclick="exitDrillRoom()">← Back to DAG</button>`
+    : '';
+  bar.innerHTML = backBtn + roomIds.map(rid =>
     `<button class="${{rid === SELECTED_ROOM ? 'active' : ''}}" onclick="setRoom('${{esc(rid)}}')">Room: ${{esc(rid)}}</button>`
   ).join('');
 
   if (!SELECTED_ROOM || !roomIds.includes(SELECTED_ROOM)) SELECTED_ROOM = roomIds[0] || null;
   const room = SELECTED_ROOM ? snap.rooms[SELECTED_ROOM] : null;
 
+  const activeProviders = room
+    ? Array.from(new Set(room.peerOrder.map(name => inferProviderClient(room.peers[name].model, room.peers[name].provider)).filter(Boolean)))
+    : [];
+  const provLegend = activeProviders.map(prov =>
+    `<span><i class="swatch" style="background:${{PROVIDER_COLORS[prov] || '#38bdf8'}}"></i>${{esc(PROVIDER_LABELS[prov] || prov)}}</span>`
+  ).join('');
   document.getElementById('legend').innerHTML = `
-    <span><i class="swatch" style="background:#38bdf8"></i>Active peer</span>
+    ${{provLegend || '<span><i class="swatch" style="background:#38bdf8"></i>Active peer</span>'}}
     <span><i class="swatch" style="border:2px dashed #38bdf8;background:transparent"></i>Spawned at runtime</span>
-    <span><i class="swatch" style="background:#22c55e"></i>Done / Spawn arrow</span>
+    <span><i class="swatch" style="background:#22c55e"></i>Spawn arrow / Done</span>
     <span><i class="swatch" style="background:#ef4444"></i>Removed / Remove arrow</span>
   `;
 
@@ -789,11 +1153,11 @@ function renderSwarmGraph(snap) {{
 
   const cx = 480, cy = 310;
   const n = room.peerOrder.length;
-  const radius = n <= 2 ? 175 : Math.min(225, 130 + n * 18);
+  const radius = n <= 2 ? 180 : Math.min(230, 145 + n * 18);
   const pos = {{}};
   room.peerOrder.forEach((name, idx) => {{
     const angle = (-Math.PI / 2) + (2 * Math.PI * idx / n);
-    pos[name] = {{ x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle), color: peerColor(name, idx) }};
+    pos[name] = {{ x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle), color: providerColor(room.peers[name], idx) }};
   }});
 
   let out = `
@@ -817,8 +1181,8 @@ function renderSwarmGraph(snap) {{
     const dx = b.x - a.x, dy = b.y - a.y;
     const dist = Math.hypot(dx, dy) || 1;
     const ux = dx / dist, uy = dy / dist;
-    const sx = a.x + ux * 46, sy = a.y + uy * 46;
-    const ex = b.x - ux * 50, ey = b.y - uy * 50;
+    const sx = a.x + ux * 52, sy = a.y + uy * 52;
+    const ex = b.x - ux * 56, ey = b.y - uy * 56;
     const mx = (sx + ex) / 2 - uy * bend;
     const my = (sy + ey) / 2 + ux * bend;
     return {{ d: `M ${{sx}} ${{sy}} Q ${{mx}} ${{my}} ${{ex}} ${{ey}}`, lx: mx, ly: my }};
@@ -840,7 +1204,7 @@ function renderSwarmGraph(snap) {{
   for (const le of room.lifecycleEdges) {{
     if (!pos[le.from] || !pos[le.to]) continue;
     const isSpawn = le.kind === 'spawn';
-    const p = edgePath(pos[le.from], pos[le.to], isSpawn ? -42 : 48);
+    const p = edgePath(pos[le.from], pos[le.to], isSpawn ? -46 : 52);
     const col = isSpawn ? '#22c55e' : '#ef4444';
     const marker = isSpawn ? 'url(#arr-spawn)' : 'url(#arr-remove)';
     out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="2" stroke-dasharray="${{isSpawn ? '6 4' : '3 3'}}" marker-end="${{marker}}" />`;
@@ -855,30 +1219,39 @@ function renderSwarmGraph(snap) {{
     const removed = p.status === 'removed';
     const done = p.status === 'done';
     const selected = SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer' && SELECTED_ENTITY.name === name;
-    const strokeCol = removed ? '#ef4444' : done ? '#22c55e' : pt.color;
-    const op = removed ? 0.52 : 1;
+    const strokeCol = removed ? '#ef4444' : pt.color;
+    const op = removed ? 0.56 : 1;
+    const modelLbl = shortModel(p.model);
+    const subLbl = modelLbl || p.agent || p.service || 'peer';
+    const prov = inferProviderClient(p.model, p.provider);
 
     out += `<g transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')">`;
     if (p.dynamic) {{
-      out += `<circle r="47" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="5 4" />`;
+      out += `<circle r="53" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="5 4" />`;
     }}
     if (selected) {{
-      out += `<circle r="52" fill="none" stroke="#f8fafc" stroke-width="2" opacity="0.7" />`;
+      out += `<circle r="58" fill="none" stroke="#f8fafc" stroke-width="2" opacity="0.7" />`;
     }}
-    out += `<circle r="40" fill="#111827" stroke="${{strokeCol}}" stroke-width="2.5" />`;
+    out += `<circle r="46" fill="#111827" stroke="${{strokeCol}}" stroke-width="2.6" />`;
     if (p.leader) {{
-      out += `<rect x="-26" y="-54" width="52" height="16" rx="8" fill="#f59e0b" />`;
-      out += `<text x="0" y="-43" text-anchor="middle" fill="#0b0f17" font-size="9" font-weight="800">★ LEADER</text>`;
+      out += `<rect x="-28" y="-60" width="56" height="16" rx="8" fill="#f59e0b" />`;
+      out += `<text x="0" y="-49" text-anchor="middle" fill="#0b0f17" font-size="9" font-weight="800">★ LEADER</text>`;
     }} else if (p.dynamic) {{
-      out += `<rect x="-30" y="-54" width="60" height="16" rx="8" fill="#0284c7" />`;
-      out += `<text x="0" y="-43" text-anchor="middle" fill="#f8fafc" font-size="9" font-weight="700">SPAWNED</text>`;
+      out += `<rect x="-30" y="-60" width="60" height="16" rx="8" fill="#0284c7" />`;
+      out += `<text x="0" y="-49" text-anchor="middle" fill="#f8fafc" font-size="9" font-weight="700">SPAWNED</text>`;
     }}
-    out += `<text x="0" y="-2" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700"${{removed ? ' text-decoration="line-through"' : ''}}>${{esc(name)}}</text>`;
-    out += `<text x="0" y="14" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="monospace">${{esc(p.agent || p.service || 'peer')}}</text>`;
+    out += `<text x="0" y="-8" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-weight="700"${{removed ? ' text-decoration="line-through"' : ''}}>${{esc(name)}}</text>`;
+    out += `<text x="0" y="8" text-anchor="middle" fill="${{removed ? '#94a3b8' : pt.color}}" font-size="9.2" font-family="monospace" font-weight="600">${{esc(subLbl)}}</text>`;
+    if (prov || p.agent) {{
+      const meta = [prov, p.agent && p.agent !== name ? p.agent : null].filter(Boolean).join(' · ');
+      if (meta && meta !== subLbl) {{
+        out += `<text x="0" y="21" text-anchor="middle" fill="#8b9bb4" font-size="8.5" font-family="monospace">${{esc(meta)}}</text>`;
+      }}
+    }}
     const badgeCol = removed ? '#ef4444' : done ? '#22c55e' : '#38bdf8';
     const badgeTxt = removed ? 'REMOVED' : done ? '✓ DONE' : 'ACTIVE';
-    out += `<rect x="-28" y="29" width="56" height="16" rx="8" fill="#0b0f17" stroke="${{badgeCol}}" stroke-width="1" />`;
-    out += `<text x="0" y="40" text-anchor="middle" fill="${{badgeCol}}" font-size="9" font-weight="700">${{badgeTxt}}</text>`;
+    out += `<rect x="-28" y="34" width="56" height="16" rx="8" fill="#0b0f17" stroke="${{badgeCol}}" stroke-width="1" />`;
+    out += `<text x="0" y="45" text-anchor="middle" fill="${{badgeCol}}" font-size="9" font-weight="700">${{badgeTxt}}</text>`;
     out += `</g>`;
   }}
 
@@ -887,25 +1260,36 @@ function renderSwarmGraph(snap) {{
 
 function renderDagGraph(snap) {{
   const svg = document.getElementById('graph');
-  document.getElementById('roomBar').innerHTML = '';
+  const roomIds = Array.from(new Set([...(STATE.rooms || []).map(r => r.room_id), ...Object.keys(snap.rooms)]));
+  document.getElementById('roomBar').innerHTML = roomIds.map(rid =>
+    `<button onclick="openSwarmRoom('${{esc(rid)}}')">Inspect Swarm: ${{esc(rid)}} →</button>`
+  ).join('');
+
+  const nodeList = Object.values(snap.nodes);
+  const dagProviders = Array.from(new Set(nodeList.map(n => inferProviderClient(n.model, null)).filter(Boolean)));
+  const provLegend = dagProviders.map(prov =>
+    `<span><i class="swatch" style="background:${{PROVIDER_COLORS[prov] || '#38bdf8'}}"></i>${{esc(PROVIDER_LABELS[prov] || prov)}}</span>`
+  ).join('');
   document.getElementById('legend').innerHTML = `
+    ${{provLegend}}
     <span><i class="swatch" style="background:#22c55e"></i>Succeeded</span>
     <span><i class="swatch" style="background:#38bdf8"></i>Running</span>
     <span><i class="swatch" style="background:#ef4444"></i>Failed</span>
     <span><i class="swatch" style="background:#f59e0b"></i>Artifact handoff</span>
   `;
 
-  const nodeList = Object.values(snap.nodes);
   if (nodeList.length === 0) {{
     svg.innerHTML = `<text x="480" y="310" text-anchor="middle" fill="#8b9bb4" font-size="14">No workflow nodes recorded yet.</text>`;
     return;
   }}
 
-  // Simple layered layout from handoffs
+  // Layered topological layout from full planned DAG edges + runtime handoffs (stable at t=0!)
+  const plannedEdges = STATE.planned_edges || [];
+  const allLayoutEdges = [...plannedEdges, ...snap.handoffs];
   const depth = {{}};
   nodeList.forEach(n => depth[n.name] = 0);
   for (let pass = 0; pass < nodeList.length; pass++) {{
-    for (const h of snap.handoffs) {{
+    for (const h of allLayoutEdges) {{
       if (depth[h.from] !== undefined && depth[h.to] !== undefined) {{
         depth[h.to] = Math.max(depth[h.to], depth[h.from] + 1);
       }}
@@ -917,13 +1301,16 @@ function renderDagGraph(snap) {{
     (layers[d] = layers[d] || []).push(n);
   }}
   const layerKeys = Object.keys(layers).map(Number).sort((a,b) => a - b);
-  const colStep = 900 / Math.max(1, layerKeys.length);
+  const nCols = Math.max(1, layerKeys.length);
+  const padX = 128;
+  const usableW = 960 - padX * 2;
   const pos = {{}};
   layerKeys.forEach((lk, ci) => {{
     const arr = layers[lk];
-    const rowStep = 540 / Math.max(1, arr.length);
+    const cx = nCols === 1 ? 480 : (padX + (usableW * ci) / (nCols - 1));
+    const rowStep = 500 / Math.max(1, arr.length);
     arr.forEach((n, ri) => {{
-      pos[n.name] = {{ x: 80 + ci * colStep + colStep * 0.4, y: 50 + ri * rowStep + rowStep * 0.45 }};
+      pos[n.name] = {{ x: cx, y: 60 + ri * rowStep + rowStep * 0.5 }};
     }});
   }});
 
@@ -932,27 +1319,71 @@ function renderDagGraph(snap) {{
       <marker id="arr-ho" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
       </marker>
+      <marker id="arr-plan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+      </marker>
     </defs>
   `;
 
+  // Group planned edges + fired runtime handoffs by (from -> to) so full topology shows at t=0
+  const edgeMap = {{}};
+  for (const h of plannedEdges) {{
+    const key = `${{h.from}}->${{h.to}}`;
+    if (!edgeMap[key]) edgeMap[key] = {{ from: h.from, to: h.to, artifacts: [], fired: false }};
+    const art = String(h.artifact || '*').split('/').pop() || '*';
+    if (!edgeMap[key].artifacts.includes(art)) edgeMap[key].artifacts.push(art);
+  }}
   for (const h of snap.handoffs) {{
-    const a = pos[h.from], b = pos[h.to];
+    const key = `${{h.from}}->${{h.to}}`;
+    if (!edgeMap[key]) edgeMap[key] = {{ from: h.from, to: h.to, artifacts: [], fired: true }};
+    edgeMap[key].fired = true;
+    const art = String(h.artifact || '*').split('/').pop() || '*';
+    if (!edgeMap[key].artifacts.includes(art)) edgeMap[key].artifacts.push(art);
+  }}
+
+  const boxW = 196, boxH = 84;
+  for (const edge of Object.values(edgeMap)) {{
+    const a = pos[edge.from], b = pos[edge.to];
     if (!a || !b) continue;
-    const sx = a.x + 86, sy = a.y, ex = b.x - 90, ey = b.y;
+    const sx = a.x + boxW / 2 + 2, sy = a.y, ex = b.x - boxW / 2 - 4, ey = b.y;
     const mx = (sx + ex) / 2;
-    out += `<path d="M ${{sx}} ${{sy}} C ${{mx}} ${{sy}}, ${{mx}} ${{ey}}, ${{ex}} ${{ey}}" fill="none" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-ho)" />`;
-    out += `<text x="${{mx}}" y="${{(sy+ey)/2 - 6}}" text-anchor="middle" fill="#fcd34d" font-size="10" font-family="monospace">${{esc(h.artifact)}}</text>`;
+    const my = (sy + ey) / 2;
+    const strokeCol = edge.fired ? '#f59e0b' : '#475569';
+    const dashAttr = edge.fired ? '' : ' stroke-dasharray="5 4"';
+    const markerRef = edge.fired ? 'url(#arr-ho)' : 'url(#arr-plan)';
+    out += `<path d="M ${{sx}} ${{sy}} C ${{mx}} ${{sy}}, ${{mx}} ${{ey}}, ${{ex}} ${{ey}}" fill="none" stroke="${{strokeCol}}" stroke-width="2" stroke-opacity="${{edge.fired ? '0.9' : '0.65'}}"${{dashAttr}} marker-end="${{markerRef}}" />`;
+    const lbl = edge.artifacts.join(', ');
+    const pillW = Math.min(130, Math.max(48, lbl.length * 6.3 + 14));
+    const shortLbl = lbl.length > 18 ? lbl.slice(0, 17) + '…' : lbl;
+    out += `<rect x="${{mx - pillW / 2}}" y="${{my - 10}}" width="${{pillW}}" height="18" rx="9" fill="#0b0f17" stroke="${{edge.fired ? 'rgba(245,158,11,0.65)' : 'rgba(100,116,139,0.55)'}}" stroke-width="1" />`;
+    out += `<text x="${{mx}}" y="${{my + 2.5}}" text-anchor="middle" fill="${{edge.fired ? '#fcd34d' : '#94a3b8'}}" font-size="9.5" font-family="monospace">${{esc(shortLbl)}}</text>`;
   }}
 
   for (const n of nodeList) {{
     const pt = pos[n.name];
     const st = n.liveStatus || n.status || 'pending';
-    const col = st === 'succeeded' ? '#22c55e' : st === 'failed' ? '#ef4444' : st === 'running' ? '#38bdf8' : '#64748b';
-    out += `<g transform="translate(${{pt.x - 84}},${{pt.y - 34}})" style="cursor:pointer" onclick="selectNode('${{esc(n.name)}}')">`;
-    out += `<rect width="168" height="68" rx="10" fill="#111827" stroke="${{col}}" stroke-width="2" />`;
-    out += `<text x="12" y="22" fill="#f8fafc" font-size="12.5" font-weight="700">${{esc(n.name.slice(0, 20))}}</text>`;
-    out += `<text x="12" y="40" fill="#94a3b8" font-size="10.5" font-family="monospace">${{esc(n.kind)}}${{n.dynamic ? ' · dynamic' : ''}}</text>`;
-    out += `<text x="12" y="56" fill="${{col}}" font-size="10" font-weight="700">${{esc(st.toUpperCase())}} · $${{Number(n.cost_usd || 0).toFixed(4)}}</text>`;
+    const stCol = st === 'succeeded' ? '#22c55e' : st === 'failed' ? '#ef4444' : st === 'running' ? '#38bdf8' : st === 'skipped' ? '#94a3b8' : '#64748b';
+    const prov = inferProviderClient(n.model, null);
+    const provCol = (prov && PROVIDER_COLORS[prov]) ? PROVIDER_COLORS[prov] : stCol;
+    const selected = SELECTED_ENTITY && SELECTED_ENTITY.type === 'node' && SELECTED_ENTITY.name === n.name;
+    const modelLbl = shortModel(n.model) || n.agent_name || n.kind;
+    const outs = (n.outputs || []).filter(o => !o.includes('room-transcript')).map(o => o.split('/').pop());
+    const outPreview = outs.length ? '→ ' + outs.slice(0, 2).join(', ') : (n.kind || 'agent');
+    const stIcon = st === 'succeeded' ? '✓ ' : st === 'failed' ? '✗ ' : st === 'running' ? '● ' : st === 'skipped' ? '⊘ ' : '○ ';
+    const costShown = st === 'pending' || st === 'running' ? (n.liveCost || 0) : (n.cost_usd || 0);
+    const cardOp = st === 'pending' ? 0.72 : (st === 'skipped' ? 0.58 : 1);
+
+    out += `<g transform="translate(${{pt.x - boxW / 2}},${{pt.y - boxH / 2}})" style="cursor:pointer;opacity:${{cardOp}}" onclick="selectNode('${{esc(n.name)}}')">`;
+    if (selected) {{
+      out += `<rect x="-4" y="-4" width="${{boxW + 8}}" height="${{boxH + 8}}" rx="13" fill="none" stroke="#f8fafc" stroke-width="1.8" opacity="0.7" />`;
+    }}
+    out += `<rect width="${{boxW}}" height="${{boxH}}" rx="10" fill="#111827" stroke="${{stCol}}" stroke-width="2" />`;
+    out += `<rect x="0" y="0" width="6" height="${{boxH}}" rx="3" fill="${{provCol}}" />`;
+    out += `<text x="15" y="21" fill="#f8fafc" font-size="12.5" font-weight="700">${{esc(n.name.slice(0, 21))}}</text>`;
+    out += `<text x="${{boxW - 10}}" y="20" text-anchor="end" fill="#64748b" font-size="9.5" font-family="monospace">${{esc(n.kind || 'agent')}}</text>`;
+    out += `<text x="15" y="40" fill="${{provCol}}" font-size="10.5" font-family="monospace" font-weight="600">${{esc(modelLbl)}}</text>`;
+    out += `<text x="15" y="56" fill="#94a3b8" font-size="9.5" font-family="monospace">${{esc(outPreview.slice(0, 26))}}</text>`;
+    out += `<text x="15" y="73" fill="${{stCol}}" font-size="10" font-weight="700">${{stIcon}}${{esc(st.toUpperCase())}} · $${{Number(costShown).toFixed(4)}}</text>`;
     out += `</g>`;
   }}
 
@@ -988,10 +1419,13 @@ function renderInspector(snap) {{
     const r = snap.rooms[SELECTED_ENTITY.roomId];
     const p = r && r.peers[SELECTED_ENTITY.name];
     if (!p) {{ box.innerHTML = `<h3>Peer</h3><div style="color:var(--muted)">Not active at event #${{CURSOR}}.</div>`; return; }}
+    const prov = inferProviderClient(p.model, p.provider);
     box.innerHTML = `
       <h3>Peer · ${{esc(p.name)}}</h3>
       <div class="kv">
         <div class="k">Status</div><div class="v">${{esc(p.status)}}</div>
+        ${{prov ? `<div class="k">Provider</div><div class="v">${{esc(PROVIDER_LABELS[prov] || prov)}}</div>` : ''}}
+        ${{p.model ? `<div class="k">Model</div><div class="v">${{esc(p.model)}}</div>` : ''}}
         <div class="k">Agent</div><div class="v">${{esc(p.agent || 'default')}}</div>
         <div class="k">Service</div><div class="v">${{esc(p.service || p.name)}}</div>
         <div class="k">Role</div><div class="v">${{p.leader ? 'leader' : (p.dynamic ? 'spawned peer' : 'initial peer')}}</div>
@@ -1039,9 +1473,10 @@ function renderFeed(scrollIntoView = false) {{
     if (ev.kind === 'message') {{
       body = `<strong>${{esc(ev.actor)}}</strong> → <em>${{esc(ev.target || 'all')}}</em>: ${{esc(ev.data?.body || '')}}`;
     }} else if (ev.kind === 'peer_joined') {{
+      const modelTag = ev.data?.model ? ` [<code>${{esc(ev.data.model)}}</code>]` : '';
       body = ev.data?.dynamic
-        ? `<strong>${{esc(ev.actor)}}</strong> spawned <strong>${{esc(ev.peer)}}</strong> (agent: ${{esc(ev.data?.agent || 'default')}}, svc: ${{esc(ev.data?.service || '-')}})`
-        : `<strong>${{esc(ev.peer)}}</strong> joined room <code>${{esc(ev.room_id)}}</code>${{ev.data?.leader ? ' (leader)' : ''}}`;
+        ? `<strong>${{esc(ev.actor)}}</strong> spawned <strong>${{esc(ev.peer)}}</strong>${{modelTag}} (agent: ${{esc(ev.data?.agent || 'default')}}, svc: ${{esc(ev.data?.service || '-')}})`
+        : `<strong>${{esc(ev.peer)}}</strong>${{modelTag}} joined room <code>${{esc(ev.room_id)}}</code>${{ev.data?.leader ? ' (leader)' : ''}}`;
     }} else if (ev.kind === 'peer_removed') {{
       body = `<strong>${{esc(ev.actor)}}</strong> removed <strong>${{esc(ev.peer)}}</strong> (${{esc(ev.data?.reason || 'removed')}})`;
     }} else if (ev.kind === 'peer_done') {{
@@ -1095,8 +1530,15 @@ function renderFeed(scrollIntoView = false) {{
 function render(scrollFeed = false) {{
   const snap = replayAtCursor(STATE.events || []);
   renderHeader(snap);
-  if (CURRENT_VIEW === 'swarm') renderSwarmGraph(snap);
-  else renderDagGraph(snap);
+  const yamlPanel = document.getElementById('yamlPanel');
+  if (CURRENT_VIEW === 'yaml') {{
+    yamlPanel.classList.add('open');
+    renderYamlView();
+  }} else {{
+    yamlPanel.classList.remove('open');
+    if (shouldShowSwarm(snap)) renderSwarmGraph(snap);
+    else renderDagGraph(snap);
+  }}
   renderInspector(snap);
   renderFeed(scrollFeed);
 }}
@@ -1121,7 +1563,8 @@ if (LIVE_MODE) {{
       const changed = (
         nextLen !== prevLen ||
         next.status !== STATE.status ||
-        next.total_cost_usd !== STATE.total_cost_usd
+        next.total_cost_usd !== STATE.total_cost_usd ||
+        next.workflow_yaml !== STATE.workflow_yaml
       );
       if (!changed) return;
       STATE = next;
@@ -1131,7 +1574,6 @@ if (LIVE_MODE) {{
       }}
       if (!SELECTED_ROOM && STATE.rooms && STATE.rooms.length > 0) {{
         SELECTED_ROOM = STATE.rooms[0].room_id;
-        CURRENT_VIEW = 'swarm';
       }}
       render(followLatest && nextLen > prevLen);
     }} catch (_err) {{}}
@@ -1200,8 +1642,9 @@ def render_viz_terminal(run_dir: Path | str, console: Console) -> None:
                 tags.append("✓ done")
             else:
                 tags.append("active")
+            model_part = f" [{p['model']}]" if p.get("model") else ""
             peers_branch.add(
-                f"[bold]{p['name']}[/bold] ({p.get('agent') or p.get('service') or 'peer'}) "
+                f"[bold]{p['name']}[/bold] ({p.get('agent') or p.get('service') or 'peer'}{model_part}) "
                 f"— {', '.join(tags)}"
             )
 
