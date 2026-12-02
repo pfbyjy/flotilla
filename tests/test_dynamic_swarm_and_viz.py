@@ -887,7 +887,8 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
     # FastAPI `/forum/{session_id}` endpoints, Lean 4 inline Dockerfile compilation, and v0.5.0 Viz UI
     app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
     swarm_app = SwarmApp.model_validate_yaml(app_yaml)
-    assert swarm_app.version == "0.8.0"
+    assert swarm_app.version == "0.9.0"
+    assert swarm_app.effective_spend_cap_usd() == 150.0
     assert swarm_app.modal_timeout_sec == 14400
     assert swarm_app.environment is not None and swarm_app.environment.inline_dockerfile is not None
     assert "lean --version" in swarm_app.environment.inline_dockerfile
@@ -977,6 +978,9 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
         "goNavBack",
         "pinnedCard",
         "replayLock",
+        "editSpendCap",
+        "pauseLiveSwarm",
+        "btnPauseSwarm",
     ):
         assert marker in html
     script_match = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
@@ -1170,3 +1174,69 @@ def test_dead_worker_reconciles_to_idle_and_steer_launches_next_turn(tmp_path: P
     art_names = [a["name"] for a in st_lean["artifacts"]]
     assert "shared/Proof.lean" in art_names
     assert not any("MathlibBig.lean" in n or ".lake" in n for n in art_names)
+
+    # 7. Unbounded agents + live spend cap + graceful operator pause
+    from flotilla.agents.shell_agent import AgentRuntimeContext, ShellToolAgent
+
+    free_agent = ShellToolAgent(logs_dir=tmp_path / "agent_logs")
+    assert free_agent._max_steps is None
+
+    cap_bridge = CollabBridge(
+        room_id="budget-room",
+        board=BoardConfig(dynamic=True, allow_spawn="any", stop_when="leader_done"),
+        participants=[CollabParticipant(name="lead", service="main", leader=True)],
+        service_envs={"lead": lead_env},
+        spend_cap_usd=10.0,
+        prior_spend_usd=2.0,
+    )
+    snap1 = cap_bridge.record_spend(
+        peer_name="worker-a",
+        model="anthropic/claude-opus-5-5",
+        n_input_tokens=100_000,
+        n_output_tokens=20_000,
+        delta_cost_usd=6.0,
+    )
+    assert snap1["total_spend_usd"] == 8.0
+    assert not cap_bridge.budget_cap_hit
+    assert "80%" in cap_bridge.format_budget_notice("worker-a", force=True)
+
+    snap2 = cap_bridge.record_spend(
+        peer_name="worker-a",
+        model="anthropic/claude-opus-5-5",
+        n_input_tokens=100_000,
+        n_output_tokens=10_000,
+        delta_cost_usd=2.5,
+    )
+    assert snap2["budget_cap_hit"] is True
+    assert cap_bridge.pause_requested is True
+
+    worker_ctx = AgentRuntimeContext(
+        peer_name="worker-a", is_leader=False, room_id="budget-room", bridge=cap_bridge
+    )
+    lead_ctx = AgentRuntimeContext(
+        peer_name="lead", is_leader=True, room_id="budget-room", bridge=cap_bridge
+    )
+    # Non-leader stops immediately when spend cap hits; leader gets 1 wrap-up step.
+    assert free_agent._check_loop_gate(worker_ctx, step_idx=200, grace_used=0)[0] is True
+    stop0, g1 = free_agent._check_loop_gate(lead_ctx, step_idx=200, grace_used=0)
+    assert stop0 is False and g1 == 1
+    assert free_agent._check_loop_gate(lead_ctx, step_idx=201, grace_used=g1)[0] is True
+
+    # Raising spend cap mid-run clears budget_cap_hit and resumes cleanly!
+    cap_bridge.set_spend_cap(25.0)
+    assert cap_bridge.budget_cap_hit is False
+    assert cap_bridge.pause_requested is False
+    assert free_agent._check_loop_gate(worker_ctx, step_idx=201, grace_used=0) == (False, 0)
+
+    # API set_budget & pause controls work cleanly on the session endpoint
+    b_resp = client.post(
+        "/builder/sessions/sess-stuck/control",
+        json={"op": "set_budget", "spend_cap_usd": 75.0},
+    )
+    assert b_resp.status_code == 200
+    assert b_resp.json()["spend_cap_usd"] == 75.0
+    p_resp = client.post(
+        "/builder/sessions/sess-stuck/control",
+        json={"op": "pause", "body": "wrap up cleanly"},
+    )
+    assert p_resp.status_code == 200

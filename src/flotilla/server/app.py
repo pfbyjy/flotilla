@@ -36,13 +36,14 @@ class SendMessageRequest(BaseModel):
 
 
 class BuilderControlRequest(BaseModel):
-    op: str = Field(description="steer | spawn | remove | cancel")
+    op: str = Field(description="steer | spawn | remove | pause | set_budget | cancel")
     target: str = "lead"
     body: str = ""
     peer: str | None = None
     prompt: str | None = None
     agent: str | None = None
     reason: str | None = None
+    spend_cap_usd: float | None = None
 
 
 class PromoteSessionRequest(BaseModel):
@@ -430,7 +431,7 @@ def create_app(
         "/builder/sessions/{session_id}/control", dependencies=[Depends(_require_builder_auth)]
     )
     async def builder_control(session_id: str, req: BuilderControlRequest) -> dict[str, Any]:
-        if req.op not in {"steer", "spawn", "remove", "cancel"}:
+        if req.op not in {"steer", "spawn", "remove", "pause", "set_budget", "cancel"}:
             raise HTTPException(status_code=422, detail=f"Unsupported op '{req.op}'.")
         try:
             rec, action = await manager.send_builder_control(
@@ -444,6 +445,7 @@ def create_app(
                     prompt=req.prompt,
                     agent=req.agent,
                     reason=req.reason,
+                    spend_cap_usd=req.spend_cap_usd,
                 ),
             )
         except KeyError as exc:
@@ -456,6 +458,7 @@ def create_app(
             "op": req.op,
             "action": action,
             "status": rec.status,
+            "spend_cap_usd": rec.spend_cap_usd,
         }
 
     @api.post(

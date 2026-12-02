@@ -798,6 +798,8 @@ class CollabBridge:
         initial_ledger: list[dict[str, Any]] | None = None,
         initial_shared_dir: Path | None = None,
         initial_messages: list[dict[str, Any]] | None = None,
+        spend_cap_usd: float | None = None,
+        prior_spend_usd: float = 0.0,
     ) -> None:
         self.room_id = board.room_id or room_id
         self.board = board
@@ -886,6 +888,26 @@ class CollabBridge:
         self._stop_reason: str = "running"
         self._relay_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._spend_cap_usd: float | None = (
+            float(spend_cap_usd)
+            if spend_cap_usd is not None and spend_cap_usd > 0
+            else (
+                float(board.spend_cap_usd)
+                if board.spend_cap_usd is not None and board.spend_cap_usd > 0
+                else None
+            )
+        )
+        self._prior_spend_usd: float = max(0.0, float(prior_spend_usd or 0.0))
+        self._turn_spend_usd: float = 0.0
+        self._peer_spend_usd: dict[str, float] = {}
+        self._model_usage_live: dict[str, dict[str, Any]] = {}
+        self._last_spend_emit_mono: float = 0.0
+        self._last_spend_emit_usd: float = self._prior_spend_usd
+        self._peer_last_budget_notice_usd: dict[str, float] = {}
+        self._budget_warned_tiers: set[int] = set()
+        self._pause_requested: bool = False
+        self._pause_reason: str | None = None
+        self._budget_cap_hit: bool = False
 
     @property
     def container_room_dir(self) -> str:
@@ -914,6 +936,215 @@ class CollabBridge:
     @property
     def stop_reason(self) -> str:
         return self._stop_reason
+
+    @property
+    def total_spend_usd(self) -> float:
+        return round(self._prior_spend_usd + self._turn_spend_usd, 6)
+
+    @property
+    def turn_spend_usd(self) -> float:
+        return round(self._turn_spend_usd, 6)
+
+    @property
+    def spend_cap_usd(self) -> float | None:
+        return self._spend_cap_usd
+
+    @property
+    def pause_requested(self) -> bool:
+        return self._pause_requested
+
+    @property
+    def pause_reason(self) -> str | None:
+        return self._pause_reason
+
+    @property
+    def budget_cap_hit(self) -> bool:
+        return self._budget_cap_hit
+
+    def budget_snapshot(self, peer_name: str | None = None) -> dict[str, Any]:
+        total = self.total_spend_usd
+        cap = self._spend_cap_usd
+        remaining = round(max(0.0, cap - total), 4) if cap is not None else None
+        pct = round((total / cap) * 100.0, 1) if (cap is not None and cap > 0) else None
+        snap: dict[str, Any] = {
+            "total_spend_usd": round(total, 4),
+            "turn_spend_usd": round(self._turn_spend_usd, 4),
+            "spend_cap_usd": round(cap, 2) if cap is not None else None,
+            "remaining_usd": remaining,
+            "pct_used": pct,
+            "pause_requested": self._pause_requested,
+            "pause_reason": self._pause_reason,
+            "budget_cap_hit": self._budget_cap_hit,
+        }
+        if peer_name:
+            snap["peer_spend_usd"] = round(self._peer_spend_usd.get(peer_name, 0.0), 4)
+        else:
+            snap["per_peer_spend_usd"] = {
+                k: round(v, 4) for k, v in sorted(self._peer_spend_usd.items())
+            }
+        return snap
+
+    def _emit_spend_event(self, *, force: bool = False) -> None:
+        if self._event_log is None:
+            return
+        now = time.monotonic()
+        total = self.total_spend_usd
+        if (
+            not force
+            and abs(total - self._last_spend_emit_usd) < 0.25
+            and (now - self._last_spend_emit_mono) < 4.0
+        ):
+            return
+        self._last_spend_emit_mono = now
+        self._last_spend_emit_usd = total
+        self._event_log.emit(
+            "spend_update",
+            node=self._node_name,
+            room_id=self.room_id,
+            data={
+                "total_cost_usd": round(total, 6),
+                "turn_cost_usd": round(self._turn_spend_usd, 6),
+                "spend_cap_usd": self._spend_cap_usd,
+                "budget_cap_hit": self._budget_cap_hit,
+                "pause_requested": self._pause_requested,
+                "model_usage": {
+                    k: {
+                        "n_input_tokens": int(v["n_input_tokens"]),
+                        "n_output_tokens": int(v["n_output_tokens"]),
+                        "cost_usd": round(float(v["cost_usd"]), 6),
+                    }
+                    for k, v in self._model_usage_live.items()
+                },
+            },
+        )
+
+    def record_spend(
+        self,
+        *,
+        peer_name: str,
+        model: str,
+        n_input_tokens: int,
+        n_output_tokens: int,
+        delta_cost_usd: float,
+    ) -> dict[str, Any]:
+        """Record live incremental LLM spend and enforce the shared swarm spend cap."""
+        delta = max(0.0, float(delta_cost_usd or 0.0))
+        self._turn_spend_usd = round(self._turn_spend_usd + delta, 8)
+        self._peer_spend_usd[peer_name] = round(self._peer_spend_usd.get(peer_name, 0.0) + delta, 8)
+        mu = self._model_usage_live.setdefault(
+            model, {"n_input_tokens": 0, "n_output_tokens": 0, "cost_usd": 0.0}
+        )
+        mu["n_input_tokens"] += max(0, int(n_input_tokens or 0))
+        mu["n_output_tokens"] += max(0, int(n_output_tokens or 0))
+        mu["cost_usd"] = round(float(mu["cost_usd"]) + delta, 8)
+
+        milestone_hit = False
+        cap = self._spend_cap_usd
+        total = self.total_spend_usd
+        if cap is not None and cap > 0:
+            pct = (total / cap) * 100.0
+            for tier in (50, 75, 90):
+                if pct >= tier and tier not in self._budget_warned_tiers:
+                    self._budget_warned_tiers.add(tier)
+                    milestone_hit = True
+                    rem = max(0.0, cap - total)
+                    self._append_system_message(
+                        f"Swarm spend reached {tier}% (${total:.2f} / ${cap:.2f}, "
+                        f"${rem:.2f} remaining). Factor remaining budget into model choices and spawns.",
+                        tag="budget",
+                    )
+            if total >= cap and not self._budget_cap_hit:
+                self._budget_cap_hit = True
+                self._pause_requested = True
+                self._pause_reason = f"Spend cap reached (${total:.2f} / ${cap:.2f})"
+                self._budget_warned_tiers.add(100)
+                milestone_hit = True
+                self._append_system_message(
+                    f"Spend cap reached (${total:.2f} / ${cap:.2f}). Wrap up cleanly: save current "
+                    "artifacts to /outputs/ and shared files, record findings in Ledger/Forum, "
+                    "and pause. The operator can raise the spend cap anytime to resume.",
+                    tag="budget_cap",
+                )
+        self._emit_spend_event(force=milestone_hit)
+        return self.budget_snapshot(peer_name)
+
+    def set_spend_cap(
+        self, new_cap_usd: float | None, *, actor: str = "operator"
+    ) -> dict[str, Any]:
+        """Update or clear the live swarm spend cap mid-run."""
+        eff = float(new_cap_usd) if (new_cap_usd is not None and float(new_cap_usd) > 0) else None
+        self._spend_cap_usd = eff
+        total = self.total_spend_usd
+        if eff is None or total < eff:
+            self._budget_cap_hit = False
+            if self._pause_reason and self._pause_reason.startswith("Spend cap reached"):
+                self._pause_requested = False
+                self._pause_reason = None
+            if eff is not None and eff > 0:
+                pct = (total / eff) * 100.0
+                self._budget_warned_tiers = {t for t in self._budget_warned_tiers if pct >= t}
+            else:
+                self._budget_warned_tiers.clear()
+        else:
+            self._budget_cap_hit = True
+            self._pause_requested = True
+            self._pause_reason = f"Spend cap reached (${total:.2f} / ${eff:.2f})"
+        desc = f"${eff:.2f}" if eff is not None else "unlimited"
+        rem_txt = f" (${max(0.0, eff - total):.2f} remaining)" if eff is not None else ""
+        self._append_system_message(
+            f"Operator ({actor}) updated swarm spend cap to {desc} "
+            f"(current spend: ${total:.2f}{rem_txt}).",
+            tag="budget",
+        )
+        self._emit_spend_event(force=True)
+        return self.budget_snapshot()
+
+    def request_pause(self, *, reason: str | None = None, actor: str = "operator") -> None:
+        """Ask all active peers to save state and pause cleanly without hard-killing sandboxes."""
+        self._pause_requested = True
+        self._pause_reason = (reason or "").strip() or f"Pause requested by {actor}"
+        self._append_system_message(
+            f"Operator Pause Request ({actor}): {self._pause_reason}. "
+            "Save work-in-progress to /outputs/ and shared files, log current findings to "
+            "Ledger/Forum, send a summary via reply_user if you are lead, and call finish_room "
+            "to pause cleanly — you can be woken up later with full memory.",
+            tag="pause",
+        )
+        self._emit_spend_event(force=True)
+
+    def format_budget_notice(self, peer_name: str, *, force: bool = False) -> str:
+        """Return a concise live spend/pause status banner for piggybacking onto tool results."""
+        total = self.total_spend_usd
+        cap = self._spend_cap_usd
+        mine = self._peer_spend_usd.get(peer_name, 0.0)
+        last_seen = self._peer_last_budget_notice_usd.get(peer_name)
+        delta_threshold = max(0.75, (cap * 0.05) if cap else 2.0)
+        urgent = self._pause_requested or self._budget_cap_hit
+        if (
+            not urgent
+            and not force
+            and last_seen is not None
+            and (total - last_seen) < delta_threshold
+        ):
+            return ""
+        self._peer_last_budget_notice_usd[peer_name] = total
+        if cap is not None and cap > 0:
+            pct = (total / cap) * 100.0
+            rem = max(0.0, cap - total)
+            line = (
+                f"[Swarm Spend: ${total:.2f} / ${cap:.2f} ({pct:.0f}% used, "
+                f"${rem:.2f} left) · your spend: ${mine:.2f}]"
+            )
+            if pct >= 85.0 and not urgent:
+                line += " Approaching spend cap — favor cheaper models or wrap up cleanly."
+        else:
+            line = f"[Swarm Spend: ${total:.2f} (no cap set) · your spend: ${mine:.2f}]"
+        if urgent:
+            line += (
+                f"\n[PAUSE ACTIVE: {self._pause_reason or 'Pause requested'}. "
+                "Save artifacts/Ledger/Forum now and call finish_room to pause cleanly.]"
+            )
+        return line
 
     @staticmethod
     def _recipient_set(to_field: str) -> set[str]:
@@ -1098,6 +1329,19 @@ class CollabBridge:
                 reqs.append(f"at least {self.board.min_ledger_entries} Research Ledger entries")
             lines.append(
                 f"Room exploration floor before `{cli} done` / `finish_room`: {' and '.join(reqs)}."
+            )
+        if self._spend_cap_usd is not None:
+            rem = max(0.0, self._spend_cap_usd - self.total_spend_usd)
+            lines.append(
+                f"Swarm Spend Cap: ${self._spend_cap_usd:.2f} "
+                f"(spent so far: ${self.total_spend_usd:.2f}, remaining: ${rem:.2f}). "
+                "There is no artificial step limit — work freely, collaborate directly with peers, "
+                "watch live spend updates, and pause cleanly if the cap is reached or the operator asks."
+            )
+        else:
+            lines.append(
+                f"Live Swarm Spend: ${self.total_spend_usd:.2f} (no spend cap set, no artificial step limit). "
+                "Work freely, collaborate directly with peers, and pause cleanly if the operator asks."
             )
         return "\n".join(lines) + "\n"
 
@@ -1532,9 +1776,9 @@ class CollabBridge:
         active = self.active_participants
         if not active:
             return True, "empty_room"
-        if len(self._messages) >= self.board.max_rounds * max(1, len(active)):
-            return True, "max_rounds"
         if self.board.stop_when == "max_rounds":
+            if len(self._messages) >= self.board.max_rounds * max(1, len(active)):
+                return True, "max_rounds"
             return False, None
         if self.board.stop_when == "leader_done":
             leader = self.leader_name
@@ -1695,6 +1939,14 @@ class CollabBridge:
                 self._append_system_message(f"Session cancelled by {ext.actor}.", tag="control")
                 self._stop_event.set()
                 return added
+            if ext.op == "pause":
+                self.request_pause(reason=ext.body or ext.reason, actor=ext.actor)
+                added += 1
+                continue
+            if ext.op == "set_budget":
+                self.set_spend_cap(ext.spend_cap_usd, actor=ext.actor)
+                added += 1
+                continue
             if ext.op in ("user_message", "steer"):
                 target = ext.target
                 if target == "lead":
@@ -1923,7 +2175,7 @@ class CollabBridge:
         peer_name = str(data.get("peer", "")).strip()
         if not peer_name or peer_name in self._done_peers:
             return False
-        if peer_name == self.leader_name:
+        if peer_name == self.leader_name and not self._pause_requested and not self._budget_cap_hit:
             unmet: list[str] = []
             if (
                 self.board.min_ledger_entries > 0

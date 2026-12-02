@@ -271,6 +271,14 @@ class BoardConfig(BaseModel):
             "this many dynamic peers have been spawned to contribute."
         ),
     )
+    spend_cap_usd: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "Optional live USD spend cap for the swarm. Agents receive real-time spend updates "
+            "and gracefully pause once the cap is reached."
+        ),
+    )
 
 
 class PoolConfig(BaseModel):

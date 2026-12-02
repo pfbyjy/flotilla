@@ -52,6 +52,7 @@ class SessionRecord(BaseModel):
     latest_run_dir: str | None = None
     active_call_id: str | None = None
     total_cost_usd: float = 0.0
+    spend_cap_usd: float | None = None
     error: str | None = None
 
     def to_consumer_summary(self) -> dict[str, Any]:
@@ -501,7 +502,22 @@ class SessionManager:
         state["run_id"] = rec.session_id
         state["name"] = f"{self.swarm_app.name} · {rec.session_id}"
         state["status"] = rec.status
-        state["total_cost_usd"] = rec.total_cost_usd
+        live_cost = float(rec.total_cost_usd or 0.0)
+        live_cap = rec.spend_cap_usd
+        live_mu: dict[str, Any] | None = None
+        for ev in reversed(all_events):
+            if ev.kind == "spend_update":
+                d = ev.data or {}
+                ev_cost = float(d.get("total_cost_usd") or 0.0)
+                if ev_cost > live_cost:
+                    live_cost = ev_cost
+                if isinstance(d.get("model_usage"), dict) and d["model_usage"]:
+                    live_mu = d["model_usage"]
+                break
+        state["total_cost_usd"] = round(live_cost, 6)
+        state["spend_cap_usd"] = live_cap
+        if live_mu and (rec.status == "running" or not state.get("model_usage")):
+            state["model_usage"] = live_mu
         state["app_yaml"] = app_yaml
         if not state.get("workflow_yaml"):
             state["workflow_yaml"] = app_yaml
@@ -541,6 +557,7 @@ class SessionManager:
             status="running",
             inputs=validated_inputs,
             turns=1,
+            spend_cap_usd=self.swarm_app.effective_spend_cap_usd(),
             messages=[ChatMessage(role="user", content=message, turn=1)],
         )
         self._event_log(session_id).emit(
@@ -624,6 +641,27 @@ class SessionManager:
         msg: ControlMessage,
     ) -> tuple[SessionRecord, Literal["steered", "new_turn"]]:
         rec = self.load_session(session_id)
+        if msg.op == "set_budget":
+            eff_cap = (
+                round(float(msg.spend_cap_usd), 2)
+                if (msg.spend_cap_usd is not None and float(msg.spend_cap_usd) > 0)
+                else None
+            )
+            rec.spend_cap_usd = eff_cap
+            self.save_session(rec)
+            self._event_log(session_id).emit(
+                "spend_update",
+                actor=msg.actor,
+                data={
+                    "total_cost_usd": rec.total_cost_usd,
+                    "spend_cap_usd": eff_cap,
+                },
+            )
+            if rec.status == "running":
+                channel = self.dispatcher.control_channel_for(session_id)
+                channel.push(msg.model_copy(update={"spend_cap_usd": eff_cap}))
+            self.dispatcher.commit_storage()
+            return rec, "steered"
         if rec.status != "running":
             if msg.op in ("steer", "user_message") and msg.body.strip() and rec.mode == "session":
                 return await self.send_message(
@@ -631,11 +669,20 @@ class SessionManager:
                     message=msg.body.strip(),
                     target=msg.target if msg.target != "all" else "lead",
                 )
-            if msg.op == "cancel":
+            if msg.op in ("cancel", "pause"):
                 return rec, "steered"
             raise RuntimeError(
                 f"Session '{session_id}' is not currently running (status: {rec.status}). "
                 "Send a follow-up message to wake the swarm."
+            )
+        if msg.op == "pause":
+            self._event_log(session_id).emit(
+                "session_status",
+                actor=msg.actor,
+                data={
+                    "status": "running",
+                    "detail": msg.body or msg.reason or "Graceful pause requested by operator...",
+                },
             )
         channel = self.dispatcher.control_channel_for(session_id)
         channel.push(msg)
@@ -808,6 +855,8 @@ class SessionManager:
             initial_ledger=initial_ledger,
             initial_shared_dir=prior_outputs,
             initial_messages=initial_dms,
+            spend_cap_usd=rec.spend_cap_usd,
+            prior_spend_usd=rec.total_cost_usd,
         )
 
         channel = self.dispatcher.control_channel_for(session_id)

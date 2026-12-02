@@ -752,7 +752,32 @@ class FlotillaDagRunner:
             async def _run_participant(p: CollabParticipant) -> None:
                 svc_env = participant_envs[p.name]
                 base_prompt = self._resolve_prompt(step=step, participant=p)
-                full_prompt = base_prompt + bridge.prompt_preamble(p)
+                live_ctx_block = ""
+                if not p.leader:
+                    live_lines: list[str] = []
+                    active_siblings = [
+                        ag
+                        for ag in forum_store.list_agents()
+                        if ag.username != p.name
+                        and ag.status not in ("done", "removed", "failed", "paused")
+                    ]
+                    if active_siblings:
+                        live_lines.append("## Active Swarm Peers Right Now")
+                        for ag in active_siblings[:16]:
+                            par_txt = f" (under @{ag.spawned_by})" if ag.spawned_by else ""
+                            foc_txt = f": {ag.focus[:90]}" if ag.focus else ""
+                            live_lines.append(f"- `@{ag.username}`{par_txt}{foc_txt}")
+                    open_topics = forum_store.list_topics()
+                    if open_topics:
+                        live_lines.append("## Active Forum Threads (`forum_topics` / `forum_post`)")
+                        for t in open_topics[-6:]:
+                            live_lines.append(
+                                f"- Topic #{t['id']}: {str(t.get('title') or '')[:90]} "
+                                f"({t.get('posts_count', 0)} posts)"
+                            )
+                    if live_lines:
+                        live_ctx_block = "\n\n" + "\n".join(live_lines) + "\n"
+                full_prompt = base_prompt + live_ctx_block + bridge.prompt_preamble(p)
                 p_ref = p.agent if p.agent is not None else step.effective_agent_ref
                 p_override = p.agent_override or step.agent_override
                 p_cfg, _ = self.resolve_agent_config(agent_ref=p_ref, override=p_override)
@@ -991,6 +1016,8 @@ class FlotillaDagRunner:
                 initial_ledger=mem.initial_ledger if mem is not None else None,
                 initial_shared_dir=mem.initial_shared_dir if mem is not None else None,
                 initial_messages=mem.initial_messages if mem is not None else None,
+                spend_cap_usd=mem.spend_cap_usd if mem is not None else None,
+                prior_spend_usd=mem.prior_spend_usd if mem is not None else 0.0,
             )
             await bridge.setup()
             await bridge.start_relay()

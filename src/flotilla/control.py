@@ -12,7 +12,15 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-ControlOp = Literal["user_message", "steer", "spawn", "remove", "cancel"]
+ControlOp = Literal[
+    "user_message",
+    "steer",
+    "spawn",
+    "remove",
+    "pause",
+    "set_budget",
+    "cancel",
+]
 
 
 class ControlMessage(BaseModel):
@@ -34,6 +42,7 @@ class ControlMessage(BaseModel):
     prompt: str | None = None
     agent: str | None = None
     reason: str | None = None
+    spend_cap_usd: float | None = None
 
 
 class ControlChannel(Protocol):
@@ -94,12 +103,14 @@ def reset_active_control_channel(token) -> None:
 
 @dataclass
 class SessionMemory:
-    """Persistent cross-turn swarm memory (Forum, Research Ledger, Shared Files, DMs)."""
+    """Persistent cross-turn swarm memory (Forum, Research Ledger, Shared Files, DMs, Spend Cap)."""
 
     forum_dir: Path | None = None
     initial_ledger: list[dict[str, Any]] = field(default_factory=list)
     initial_shared_dir: Path | None = None
     initial_messages: list[dict[str, Any]] = field(default_factory=list)
+    spend_cap_usd: float | None = None
+    prior_spend_usd: float = 0.0
 
 
 _ACTIVE_SESSION_MEMORY: ContextVar[SessionMemory | None] = ContextVar(

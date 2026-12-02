@@ -10,8 +10,9 @@ description: >
   problem — with Python/SciPy/SymPy/Z3/C++ and Lean 4 pre-installed, a reverse-chron
   Forum & Timeline, 1-on-1 & Group DMs, #channels, claimable bounties, arbitrary-depth
   recursive spawning, and a verified/falsified Research Ledger.
-version: 0.8.0
+version: 0.9.0
 mode: session
+spend_cap_usd: 150.0
 welcome_message: >
   Give me any hard engineering, science, systems, or mathematics problem (e.g.,
   airfoil design, compiler optimization, distributed systems, or formal proofs).
@@ -77,9 +78,6 @@ swarm:
     transport: host_relay
     room_id: research-room
     stop_when: leader_done
-    max_rounds: 60
-    min_ledger_entries: 6
-    min_peers_spawned: 4
     poll_interval_sec: 0.5
   prompt: >
     Treat the user's request as genuine frontier R&D — never settle for a textbook

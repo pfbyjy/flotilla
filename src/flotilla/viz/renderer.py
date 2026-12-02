@@ -1086,6 +1086,14 @@ def render_viz_html(
   .metrics {{ display: flex; align-items: center; gap: 12px; white-space: nowrap; overflow: hidden; }}
   .metric {{ color: var(--muted); font-size: 11.5px; display: inline-flex; align-items: baseline; gap: 4px; }}
   .metric strong {{ color: var(--text2); font-family: var(--mono); font-weight: 600; font-size: 11.5px; }}
+  .metric-btn {{
+    display: inline-flex; align-items: baseline; gap: 4px;
+    padding: 3px 8px; border-radius: 7px; font-size: 11.5px; color: var(--muted2);
+    background: var(--panel2); border: 1px solid var(--border); cursor: pointer;
+  }}
+  .metric-btn:hover {{ background: var(--hover); color: var(--text); border-color: var(--border-strong); }}
+  .metric-btn.warn {{ border-color: rgba(251,191,36,.38); color: #fde68a; background: rgba(251,191,36,.08); }}
+  .metric-btn.hit {{ border-color: rgba(251,113,133,.45); color: #fda4af; background: rgba(251,113,133,.10); }}
   .btn-icon {{
     width: 28px; height: 28px; padding: 0; border-radius: 7px; flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center;
@@ -1956,6 +1964,7 @@ def render_viz_html(
         <div style="display:flex;align-items:center;gap:5px">
           <button id="btnWakeSwarm" style="display:none;border-color:rgba(52,211,153,.35);color:#6ee7b7;background:rgba(52,211,153,.09)" onclick="wakeSwarmNow()" title="Resume immediately with all prior Ledger, Forum, and shared files loaded">Wake &amp; Continue</button>
           <button id="btnToggleSpawn" onclick="toggleSpawnDrawer()" title="Spawn a specialist peer into this live swarm">+ Spawn</button>
+          <button id="btnPauseSwarm" style="display:none;border-color:rgba(251,191,36,.35);color:#fde68a;background:rgba(251,191,36,.09)" onclick="pauseLiveSwarm()" title="Ask all active peers to save artifacts and pause cleanly">Pause</button>
           <button id="btnStopSwarm" style="display:none;border-color:rgba(251,113,133,.32);color:#fda4af;background:rgba(251,113,133,.08)" onclick="stopLiveSwarm()">Stop</button>
         </div>
       </div>
@@ -3130,9 +3139,18 @@ function replayAtCursor(events) {{
   for (const n of (STATE.nodes || [])) {{
     nodes[n.name] = {{ ...n, liveStatus: 'pending', liveCost: 0 }};
   }}
+  const sharedFileOwner = {{}};
+  let replaySpendCost = 0;
 
   for (const ev of slice) {{
-    if (ev.kind === 'peer_thinking') {{
+    if (ev.kind === 'spend_update') {{
+      const c = Number(ev.data?.total_cost_usd || 0);
+      if (c > replaySpendCost) replaySpendCost = c;
+    }} else if (ev.kind === 'file_shared') {{
+      const fn = String(ev.data?.name || ev.data?.filename || '').trim();
+      const owner = String(ev.actor || ev.peer || '').trim();
+      if (fn && owner) sharedFileOwner[fn] = owner;
+    }} else if (ev.kind === 'peer_thinking') {{
       const who = String(ev.peer || ev.actor || '');
       if (who) {{
         const d = ev.data || {{}};
@@ -3148,15 +3166,26 @@ function replayAtCursor(events) {{
       const who = String(ev.peer || ev.actor || '');
       if (who) {{
         const d = ev.data || {{}};
+        const toolName = String(d.tool || 'tool');
+        const toolSum = String(d.summary || toolName || '');
         const arr = (peerTools[who] = peerTools[who] || []);
         arr.push({{
-          tool: String(d.tool || 'tool'),
-          summary: String(d.summary || d.tool || ''),
+          tool: toolName,
+          summary: toolSum,
           is_error: Boolean(d.is_error),
           exit_code: d.exit_code,
           ts: ev.ts,
         }});
         if (arr.length > 8) arr.shift();
+        if (toolName === 'fetch_file' && ev.room_id) {{
+          const fn = toolSum.replace(/^fetch_file:\\s*/, '').trim();
+          const owner = sharedFileOwner[fn];
+          if (owner && owner !== who) {{
+            const r = ensureRoom(ev.room_id, ev.node);
+            const k = `${{who}}->${{owner}}`;
+            r.collabEdges[k] = (r.collabEdges[k] || 0) + 1;
+          }}
+        }}
       }}
     }} else if (ev.kind === 'agent_registered') {{
       const d = ev.data || {{}};
@@ -3387,7 +3416,7 @@ function replayAtCursor(events) {{
   }}
   return {{
     rooms, nodes, handoffs, ledger, ledgerCollabEdges, forum,
-    dms, broadcasts, peerThinking, peerTools,
+    dms, broadcasts, peerThinking, peerTools, replaySpendCost,
     latestEvent: slice[slice.length - 1] || null,
   }};
 }}
@@ -3435,7 +3464,14 @@ function renderHeader(snap) {{
   const commsBadge = forumPostCount + dmCount + boardMsgCount + bountyCount;
   const outCount = getAvailableOutputs().length;
   const liveNodeCost = nodeListAll.reduce((acc, n) => acc + Number(n.liveCost || n.cost_usd || 0), 0);
-  const displayCost = Math.max(Number(STATE.total_cost_usd || 0), liveNodeCost);
+  const displayCost = Math.max(Number(STATE.total_cost_usd || 0), liveNodeCost, Number(snap.replaySpendCost || 0));
+  const capVal = STATE.spend_cap_usd != null && Number(STATE.spend_cap_usd) > 0 ? Number(STATE.spend_cap_usd) : null;
+  const capPct = capVal ? (displayCost / capVal) * 100 : 0;
+  const capCls = capVal ? (capPct >= 100 ? ' hit' : (capPct >= 80 ? ' warn' : '')) : '';
+  const capTxt = capVal ? ` / $${{capVal.toFixed(0)}} cap` : (LIVE_MODE && CONTROL_URL ? ' · Set cap' : '');
+  const costMetric = (LIVE_MODE && CONTROL_URL)
+    ? `<button class="metric-btn${{capCls}}" onclick="editSpendCap()" title="Click to set or adjust the swarm spend cap"><strong>${{fmtCost(displayCost)}}</strong><span>${{capTxt}}</span></button>`
+    : `<span class="metric"><strong>${{fmtCost(displayCost)}}</strong>${{capVal ? ` / $${{capVal.toFixed(0)}}` : ''}}</span>`;
 
   const bFor = document.getElementById('badgeForum');
   if (bFor) {{
@@ -3455,7 +3491,7 @@ function renderHeader(snap) {{
     : `<span class="metric"><strong>${{(STATE.nodes || []).length}}</strong> nodes</span>`;
   document.getElementById('metrics').innerHTML = `
     ${{peerMetric}}
-    <span class="metric"><strong>${{fmtCost(displayCost)}}</strong></span>
+    ${{costMetric}}
     <span class="metric"><strong>${{fmtCompact(evTotal)}}</strong> events</span>
   `;
 
@@ -4582,6 +4618,7 @@ function renderFeed(scrollIntoView = false) {{
 
   const items = [];
   events.forEach((ev, idx) => {{
+    if (ev.kind === 'spend_update' && ev.actor !== 'operator') return;
     if (FEED_FILTER === 'message' && !['message', 'user_message', 'user_reply', 'forum_post', 'forum_like', 'bounty_event'].includes(ev.kind)) return;
     if (FEED_FILTER === 'ledger' && !['ledger_entry', 'file_shared'].includes(ev.kind)) return;
     if (FEED_FILTER === 'tools' && !['tool_activity', 'peer_thinking'].includes(ev.kind)) return;
@@ -4690,6 +4727,12 @@ function renderFeed(scrollIntoView = false) {{
         makeMdPreview(ev.data?.body || '', `App Reply (${{ev.actor || 'app'}})`, `Event #${{stepNum}} · ${{shortTs(ev.ts)}}`);
     }} else if (ev.kind === 'session_status') {{
       body = `Session status → <strong>${{esc(ev.data?.status || '')}}</strong> ${{esc(ev.data?.detail || '')}}`;
+    }} else if (ev.kind === 'spend_update') {{
+      compact = true;
+      const cap = ev.data?.spend_cap_usd;
+      body = cap != null
+        ? `Spend cap set to <strong>$${{Number(cap).toFixed(2)}}</strong>`
+        : `Spend cap cleared (<strong>unlimited</strong>)`;
     }}
 
     const baseCls = compact ? 'ev-card compact' : 'ev-card';
@@ -5770,6 +5813,7 @@ function renderLiveBar(snap) {{
   const sendBtn = document.getElementById('btnSendSteer');
   const wakeBtn = document.getElementById('btnWakeSwarm');
   const spawnBtn = document.getElementById('btnToggleSpawn');
+  const pauseBtn = document.getElementById('btnPauseSwarm');
   const stopBtn = document.getElementById('btnStopSwarm');
   const targetSel = document.getElementById('steerTarget');
   const agentSel = document.getElementById('spawnAgent');
@@ -5792,6 +5836,7 @@ function renderLiveBar(snap) {{
   }}
   if (wakeBtn) wakeBtn.style.display = (!isRunning && (MESSAGE_URL || CONTROL_URL)) ? 'inline-block' : 'none';
   if (spawnBtn) spawnBtn.style.display = (isRunning && CONTROL_URL) ? 'inline-block' : 'none';
+  if (pauseBtn) pauseBtn.style.display = (isRunning && CONTROL_URL) ? 'inline-block' : 'none';
   if (stopBtn) stopBtn.style.display = (isRunning && STOP_URL) ? 'inline-block' : 'none';
   if (!isRunning) toggleSpawnDrawer(false);
 
@@ -5971,6 +6016,55 @@ async function removeLivePeer(name) {{
   }}
 }}
 
+async function pauseLiveSwarm() {{
+  if (!CONTROL_URL) return;
+  try {{
+    const res = await fetch(CONTROL_URL, {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ op: 'pause', body: 'Operator asked the swarm to wrap up and pause cleanly.' }}),
+    }});
+    if (!res.ok) throw new Error(await res.text());
+    showLiveToast('Graceful pause sent — peers are saving state & wrapping up ✓');
+    await refreshStateNow();
+  }} catch (err) {{
+    showLiveToast(`Pause failed: ${{err.message || err}}`, true);
+  }}
+}}
+
+async function editSpendCap() {{
+  if (!CONTROL_URL) return;
+  const cur = STATE.spend_cap_usd != null ? String(STATE.spend_cap_usd) : '';
+  const spent = Number(STATE.total_cost_usd || 0).toFixed(2);
+  const raw = window.prompt(
+    `Set swarm spend cap in USD (current spend: $${{spent}}). Leave blank for unlimited:`,
+    cur
+  );
+  if (raw === null) return;
+  const trimmed = raw.trim().replace(/^\\$/, '');
+  let cap = null;
+  if (trimmed !== '') {{
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) {{
+      showLiveToast('Enter a positive USD amount (or leave blank for unlimited).', true);
+      return;
+    }}
+    cap = parsed;
+  }}
+  try {{
+    const res = await fetch(CONTROL_URL, {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ op: 'set_budget', spend_cap_usd: cap }}),
+    }});
+    if (!res.ok) throw new Error(await res.text());
+    showLiveToast(cap != null ? `Spend cap set to $${{cap.toFixed(2)}} ✓` : 'Spend cap removed (unlimited) ✓');
+    await refreshStateNow();
+  }} catch (err) {{
+    showLiveToast(`Spend cap update failed: ${{err.message || err}}`, true);
+  }}
+}}
+
 async function stopLiveSwarm() {{
   if (!STOP_URL) return;
   if (!window.confirm('Stop this live swarm session? Active sandboxes will be cancelled.')) return;
@@ -6060,6 +6154,7 @@ if (LIVE_MODE) {{
         nextLen !== prevLen ||
         next.status !== STATE.status ||
         next.total_cost_usd !== STATE.total_cost_usd ||
+        next.spend_cap_usd !== STATE.spend_cap_usd ||
         next.workflow_yaml !== STATE.workflow_yaml ||
         (next.ledger || []).length !== (STATE.ledger || []).length ||
         forumSig(next.forum) !== forumSig(STATE.forum) ||

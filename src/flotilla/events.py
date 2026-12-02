@@ -30,6 +30,7 @@ EventKind = Literal[
     "user_message",
     "user_reply",
     "session_status",
+    "spend_update",
 ]
 
 

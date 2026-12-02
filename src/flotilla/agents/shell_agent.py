@@ -30,7 +30,7 @@ from harbor.models.agent.context import AgentContext, ModelUsage
 from flotilla.events import EventLog
 
 _DEFAULT_MODEL = "anthropic/claude-haiku-4-5-20251001"
-_MAX_STEPS = 50
+_MAX_STEPS: int | None = None
 _MAX_TOKENS_ANTHROPIC = 16384
 _MAX_TOKENS_ANTHROPIC_THINKING = 24000
 _MAX_TOKENS_GEMINI = 16384
@@ -200,8 +200,13 @@ def _system_prompt_for(rt_ctx: AgentRuntimeContext | None) -> str:
             "(`share_file`, `fetch_file`): log every hypothesis, design, experiment, benchmark, "
             "finding, refutation, and dead end with `refs` linking to prior IDs, and share runnable "
             "code, models, or artifacts.",
-            "New Forum posts, `@mentions`, 1-on-1 DMs, `#channel` updates, open bounties, and "
-            "live human operator steering are pushed onto your tool results automatically.",
+            "New Forum posts, `@mentions`, 1-on-1 DMs, `#channel` updates, open bounties, live "
+            "swarm spend updates (`[Swarm Spend: ...]`), and operator steering or pause requests "
+            "are pushed onto your tool results automatically.",
+            "There is no artificial step limit — work freely, talk directly with peers to "
+            "compare ideas and cross-check results, keep an eye on live spend relative to any "
+            "spend cap when choosing models or spawning branches, and save artifacts + call "
+            "`finish_room` cleanly if the spend cap is reached or the operator asks you to pause.",
             "Write requested deliverables under `/outputs/`.",
         ]
         if rt_ctx.dynamic and rt_ctx.can_spawn:
@@ -926,6 +931,11 @@ def _collect_live_updates(rt_ctx: AgentRuntimeContext | None) -> str:
                         f"- #{m.seq} {m.sender} -> {m.to}{tag}: {m.body.replace(chr(10), ' ')[:280]}"
                     )
                 blocks.append("\n".join(lines))
+    if rt_ctx.bridge is not None and hasattr(rt_ctx.bridge, "format_budget_notice"):
+        with contextlib.suppress(Exception):
+            b_notice = rt_ctx.bridge.format_budget_notice(rt_ctx.peer_name)
+            if b_notice:
+                blocks.append(b_notice)
     return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
 
 
@@ -1047,6 +1057,12 @@ async def _dispatch_tool(
                             "active_sandboxes": active_count,
                             "remaining_sandboxes": max(0, rt_ctx.max_peers - active_count),
                         },
+                        **(
+                            {"spend_budget": rt_ctx.bridge.budget_snapshot(peer_user)}
+                            if rt_ctx.bridge is not None
+                            and hasattr(rt_ctx.bridge, "budget_snapshot")
+                            else {}
+                        ),
                         "your_lineage": {
                             "peer": peer_user,
                             "parent": rt_ctx.spawned_by,
@@ -1337,13 +1353,121 @@ class ShellToolAgent(BaseAgent):
         self,
         logs_dir: Path,
         model_name: str | None = None,
-        max_steps: int = _MAX_STEPS,
+        max_steps: int | None = _MAX_STEPS,
         reasoning_effort: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
-        self._max_steps = int(max_steps)
+        self._max_steps: int | None = (
+            int(max_steps) if (max_steps is not None and int(max_steps) > 0) else None
+        )
         self._reasoning_effort = reasoning_effort.lower() if reasoning_effort else None
+
+    @staticmethod
+    def _trim_tool_blob(text: str) -> str:
+        if len(text) <= 900:
+            return text
+        return (
+            f"{text[:420]}\n... [earlier tool output trimmed for context length] ...\n{text[-240:]}"
+        )
+
+    @classmethod
+    def _compact_anthropic_messages(
+        cls, messages: list[dict[str, Any]], keep_recent: int = 18
+    ) -> None:
+        cutoff = len(messages) - keep_recent
+        if cutoff <= 1:
+            return
+        for msg in messages[1:cutoff]:
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    raw = block.get("content")
+                    if isinstance(raw, str) and len(raw) > 900:
+                        block["content"] = cls._trim_tool_blob(raw)
+
+    @classmethod
+    def _compact_google_contents(
+        cls, contents: list[dict[str, Any]], keep_recent: int = 18
+    ) -> None:
+        cutoff = len(contents) - keep_recent
+        if cutoff <= 1:
+            return
+        for msg in contents[1:cutoff]:
+            for part in msg.get("parts") or []:
+                fr = part.get("functionResponse") if isinstance(part, dict) else None
+                if isinstance(fr, dict) and isinstance(fr.get("response"), dict):
+                    out = fr["response"].get("output")
+                    if isinstance(out, str) and len(out) > 900:
+                        fr["response"]["output"] = cls._trim_tool_blob(out)
+
+    @classmethod
+    def _compact_openai_messages(
+        cls, messages: list[dict[str, Any]], keep_recent: int = 18
+    ) -> None:
+        cutoff = len(messages) - keep_recent
+        if cutoff <= 2:
+            return
+        for msg in messages[2:cutoff]:
+            if (
+                msg.get("role") == "tool"
+                and isinstance(msg.get("content"), str)
+                and len(msg["content"]) > 900
+            ):
+                msg["content"] = cls._trim_tool_blob(msg["content"])
+
+    def _record_step_spend(
+        self,
+        rt_ctx: AgentRuntimeContext | None,
+        *,
+        provider: str,
+        model_id: str,
+        step_in: int,
+        step_out: int,
+    ) -> None:
+        if (
+            not rt_ctx
+            or not rt_ctx.peer_name
+            or rt_ctx.bridge is None
+            or not hasattr(rt_ctx.bridge, "record_spend")
+            or (step_in <= 0 and step_out <= 0)
+        ):
+            return
+        delta = _estimate_cost(model_id, step_in, step_out)
+        label = self.model_name or f"{provider}/{model_id}"
+        with contextlib.suppress(Exception):
+            rt_ctx.bridge.record_spend(
+                peer_name=rt_ctx.peer_name,
+                model=label,
+                n_input_tokens=step_in,
+                n_output_tokens=step_out,
+                delta_cost_usd=delta,
+            )
+
+    def _check_loop_gate(
+        self,
+        rt_ctx: AgentRuntimeContext | None,
+        *,
+        step_idx: int,
+        grace_used: int,
+    ) -> tuple[bool, int]:
+        """Decide whether to stop before the next LLM call (optional max_steps, spend cap, or pause)."""
+        if self._max_steps is not None and step_idx >= self._max_steps:
+            return True, grace_used
+        bridge = rt_ctx.bridge if rt_ctx is not None else None
+        if bridge is None:
+            return False, 0
+        if getattr(bridge, "budget_cap_hit", False):
+            if rt_ctx is not None and rt_ctx.is_leader and grace_used < 1:
+                return False, grace_used + 1
+            return True, grace_used
+        if getattr(bridge, "pause_requested", False):
+            if grace_used < 2:
+                return False, grace_used + 1
+            return True, grace_used
+        return False, 0
 
     @staticmethod
     def name() -> str:
@@ -1399,7 +1523,15 @@ class ShellToolAgent(BaseAgent):
             thinking_cfg = {"type": "enabled", "budget_tokens": budget}
             max_toks = _MAX_TOKENS_ANTHROPIC_THINKING
 
-        for step_idx in range(self._max_steps):
+        step_idx = 0
+        grace_used = 0
+        while True:
+            should_stop, grace_used = self._check_loop_gate(
+                rt_ctx, step_idx=step_idx, grace_used=grace_used
+            )
+            if should_stop:
+                break
+            self._compact_anthropic_messages(messages)
             payload: dict[str, Any] = {
                 "model": model_id,
                 "max_tokens": max_toks,
@@ -1424,8 +1556,13 @@ class ShellToolAgent(BaseAgent):
                 provider_label="Anthropic",
             )
             usage = data.get("usage") or {}
-            totals["in"] += int(usage.get("input_tokens") or 0)
-            totals["out"] += int(usage.get("output_tokens") or 0)
+            step_in = int(usage.get("input_tokens") or 0)
+            step_out = int(usage.get("output_tokens") or 0)
+            totals["in"] += step_in
+            totals["out"] += step_out
+            self._record_step_spend(
+                rt_ctx, provider="anthropic", model_id=model_id, step_in=step_in, step_out=step_out
+            )
 
             content_blocks = data.get("content") or []
             messages.append({"role": "assistant", "content": content_blocks})
@@ -1455,6 +1592,7 @@ class ShellToolAgent(BaseAgent):
                 break
 
             stop_reason = data.get("stop_reason")
+            finished_cleanly = False
             tool_results: list[dict[str, Any]] = []
             for tu in tool_uses:
                 tname = str(tu.get("name") or "bash")
@@ -1466,6 +1604,8 @@ class ShellToolAgent(BaseAgent):
                     rt_ctx,
                     truncated=(stop_reason == "max_tokens"),
                 )
+                if tname == "finish_room" and not is_error and rc == 0:
+                    finished_cleanly = True
                 tool_results.append(
                     {
                         "type": "tool_result",
@@ -1483,20 +1623,24 @@ class ShellToolAgent(BaseAgent):
                         "output": output[:1000],
                     }
                 )
-            remaining = self._max_steps - 1 - step_idx
-            if remaining == 3 and tool_results:
+            if (
+                self._max_steps is not None
+                and (self._max_steps - 1 - step_idx) == 3
+                and tool_results
+            ):
                 tool_results.append(
                     {
                         "type": "text",
                         "text": (
-                            "[Step budget: 3 steps remaining. Synthesize your findings cleanly into "
-                            "/outputs/answer.md, call reply_user(file='/outputs/answer.md') if you "
-                            "are the leader, and call finish_room.]"
+                            "[Step limit: 3 steps remaining. Save your outputs and call finish_room.]"
                         ),
                     }
                 )
             messages.append({"role": "user", "content": tool_results})
             self._flush_trace(trace)
+            step_idx += 1
+            if finished_cleanly:
+                break
 
     async def _run_google(
         self,
@@ -1526,7 +1670,15 @@ class ShellToolAgent(BaseAgent):
             level = level_map.get(self._reasoning_effort or "", "LOW")
             gen_cfg["thinkingConfig"] = {"thinkingLevel": level, "includeThoughts": True}
 
-        for step_idx in range(self._max_steps):
+        step_idx = 0
+        grace_used = 0
+        while True:
+            should_stop, grace_used = self._check_loop_gate(
+                rt_ctx, step_idx=step_idx, grace_used=grace_used
+            )
+            if should_stop:
+                break
+            self._compact_google_contents(contents)
             data = await _post_with_retry(
                 client,
                 url,
@@ -1540,9 +1692,14 @@ class ShellToolAgent(BaseAgent):
                 provider_label="Google Gemini",
             )
             usage = data.get("usageMetadata") or {}
-            totals["in"] += int(usage.get("promptTokenCount") or 0)
-            totals["out"] += int(usage.get("candidatesTokenCount") or 0) + int(
+            step_in = int(usage.get("promptTokenCount") or 0)
+            step_out = int(usage.get("candidatesTokenCount") or 0) + int(
                 usage.get("thoughtsTokenCount") or 0
+            )
+            totals["in"] += step_in
+            totals["out"] += step_out
+            self._record_step_spend(
+                rt_ctx, provider="google", model_id=model_id, step_in=step_in, step_out=step_out
             )
 
             candidates = data.get("candidates") or []
@@ -1587,9 +1744,11 @@ class ShellToolAgent(BaseAgent):
                             ],
                         }
                     )
+                    step_idx += 1
                     continue
                 break
 
+            finished_cleanly = False
             response_parts: list[dict[str, Any]] = []
             for fc in function_calls:
                 tname = str(fc.get("name") or "bash")
@@ -1597,6 +1756,8 @@ class ShellToolAgent(BaseAgent):
                 output, is_error, rc = await _dispatch_tool(
                     tname, targs, environment, rt_ctx, truncated=truncated
                 )
+                if tname == "finish_room" and not is_error and rc == 0:
+                    finished_cleanly = True
                 response_parts.append(
                     {
                         "functionResponse": {
@@ -1616,6 +1777,9 @@ class ShellToolAgent(BaseAgent):
                 )
             contents.append({"role": "user", "parts": response_parts})
             self._flush_trace(trace)
+            step_idx += 1
+            if finished_cleanly:
+                break
 
     async def _run_openai_compat(
         self,
@@ -1654,7 +1818,15 @@ class ShellToolAgent(BaseAgent):
             {"role": "user", "content": instruction},
         ]
 
-        for step_idx in range(self._max_steps):
+        step_idx = 0
+        grace_used = 0
+        while True:
+            should_stop, grace_used = self._check_loop_gate(
+                rt_ctx, step_idx=step_idx, grace_used=grace_used
+            )
+            if should_stop:
+                break
+            self._compact_openai_messages(messages)
             data = await _post_with_retry(
                 client,
                 url,
@@ -1671,8 +1843,13 @@ class ShellToolAgent(BaseAgent):
                 provider_label=provider.upper(),
             )
             usage = data.get("usage") or {}
-            totals["in"] += int(usage.get("prompt_tokens") or 0)
-            totals["out"] += int(usage.get("completion_tokens") or 0)
+            step_in = int(usage.get("prompt_tokens") or 0)
+            step_out = int(usage.get("completion_tokens") or 0)
+            totals["in"] += step_in
+            totals["out"] += step_out
+            self._record_step_spend(
+                rt_ctx, provider=provider, model_id=model_id, step_in=step_in, step_out=step_out
+            )
 
             choices = data.get("choices") or []
             if not choices:
@@ -1699,6 +1876,7 @@ class ShellToolAgent(BaseAgent):
             if not tool_calls:
                 break
 
+            finished_cleanly = False
             truncated = choice.get("finish_reason") == "length"
             for tc in tool_calls:
                 fn = tc.get("function") or {}
@@ -1708,9 +1886,11 @@ class ShellToolAgent(BaseAgent):
                     targs = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                 except json.JSONDecodeError:
                     targs = {}
-                output, _is_error, rc = await _dispatch_tool(
+                output, is_err, rc = await _dispatch_tool(
                     tname, targs, environment, rt_ctx, truncated=truncated
                 )
+                if tname == "finish_room" and not is_err and rc == 0:
+                    finished_cleanly = True
                 messages.append(
                     {
                         "role": "tool",
@@ -1728,6 +1908,9 @@ class ShellToolAgent(BaseAgent):
                     }
                 )
             self._flush_trace(trace)
+            step_idx += 1
+            if finished_cleanly:
+                break
 
     async def run(
         self,

@@ -113,6 +113,18 @@ class SwarmApp(BaseModel):
     modal_secret_names: list[str] = Field(default_factory=lambda: ["flotilla-secrets"])
     modal_volume_name: str = "flotilla-runs"
     modal_timeout_sec: int = Field(default=3600, ge=60)
+    spend_cap_usd: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Optional default USD spend cap per session (adjustable live in the UI/API).",
+    )
+
+    def effective_spend_cap_usd(self) -> float | None:
+        if self.spend_cap_usd is not None:
+            return float(self.spend_cap_usd)
+        if self.swarm is not None and self.swarm.board.spend_cap_usd is not None:
+            return float(self.swarm.board.spend_cap_usd)
+        return None
 
     @model_validator(mode="after")
     def _validate_workflow_source(self) -> SwarmApp:
