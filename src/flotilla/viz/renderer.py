@@ -105,6 +105,27 @@ def _extract_planned_dag(
             kind = "agent"
 
         planned_outs = [Path(o.path).name for o in job.normalized_outputs()]
+        policy_bits: list[str] = []
+        if job.retry.max_attempts > 1:
+            policy_bits.append(f"retry {job.retry.max_attempts}x")
+        if job.on_error == "fallback":
+            fb_lbl = (
+                job.fallback_agent
+                if isinstance(job.fallback_agent, str)
+                else (
+                    job.fallback_agent.model or job.fallback_agent.harness
+                    if job.fallback_agent
+                    else ""
+                )
+            )
+            policy_bits.append(f"fallback → {fb_lbl}")
+        elif job.on_error == "continue":
+            policy_bits.append("on_error: continue")
+        if job.join.mode == "quorum":
+            policy_bits.append(f"quorum {job.join.min_succeeded}/{len(job.needs)}")
+        swarm_room_id = (
+            (job.swarm.effective_board().room_id or jid) if job.swarm is not None else None
+        )
         planned_nodes.append(
             {
                 "name": jid,
@@ -122,6 +143,8 @@ def _extract_planned_dag(
                 "finished_at": None,
                 "error": None,
                 "dynamic": bool(job.swarm and job.swarm.effective_board().dynamic),
+                "policy": " · ".join(policy_bits) if policy_bits else None,
+                "room_id": swarm_room_id,
             }
         )
 
@@ -311,6 +334,8 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
                 "finished_at": rec.finished_at.isoformat(),
                 "error": rec.error,
                 "dynamic": bool(prev.get("dynamic", False)),
+                "policy": prev.get("policy"),
+                "room_id": prev.get("room_id"),
             }
 
     handoffs: list[dict[str, Any]] = []
@@ -1096,16 +1121,19 @@ function renderHeader(snap) {{
   const allPeers = rooms.flatMap(r => Object.values(r.peers));
   const spawned = allPeers.filter(p => p.dynamic).length;
   const removed = allPeers.filter(p => p.status === 'removed').length;
-  const nodeModels = Object.values(snap.nodes).map(n => n.model).filter(Boolean);
+  const nodeListAll = Object.values(snap.nodes);
+  const nodeModels = nodeListAll.map(n => n.model).filter(Boolean);
   const distinctModels = new Set([...allPeers.map(p => p.model).filter(Boolean), ...nodeModels]).size;
   const msgs = rooms.reduce((acc, r) => acc + r.messages.length, 0);
+  const liveNodeCost = nodeListAll.reduce((acc, n) => acc + Number(n.liveCost || n.cost_usd || 0), 0);
+  const displayCost = Math.max(Number(STATE.total_cost_usd || 0), liveNodeCost);
 
   document.getElementById('metrics').innerHTML = `
     <span class="metric">Nodes <strong>${{(STATE.nodes || []).length}}</strong></span>
     <span class="metric">Peers <strong>${{allPeers.length}}</strong>${{spawned ? ` (<span style="color:#38bdf8">+${{spawned}}</span>` + (removed ? ` / <span style="color:#f87171">-${{removed}}</span>)` : ')') : ''}}</span>
     ${{distinctModels ? `<span class="metric">Models <strong>${{distinctModels}}</strong></span>` : ''}}
     <span class="metric">Messages <strong>${{msgs}}</strong></span>
-    <span class="metric">Cost <strong>$${{Number(STATE.total_cost_usd || 0).toFixed(4)}}</strong></span>
+    <span class="metric">Cost <strong>$${{displayCost.toFixed(4)}}</strong></span>
   `;
 
   const max = (STATE.events || []).length;
@@ -1367,11 +1395,12 @@ function renderDagGraph(snap) {{
     const provCol = (prov && PROVIDER_COLORS[prov]) ? PROVIDER_COLORS[prov] : stCol;
     const selected = SELECTED_ENTITY && SELECTED_ENTITY.type === 'node' && SELECTED_ENTITY.name === n.name;
     const modelLbl = shortModel(n.model) || n.agent_name || n.kind;
-    const outs = (n.outputs || []).filter(o => !o.includes('room-transcript')).map(o => o.split('/').pop());
+    const outs = Array.from(new Set((n.outputs || []).filter(o => !o.includes('room-transcript')).map(o => o.split('/').pop())));
     const outPreview = outs.length ? '→ ' + outs.slice(0, 2).join(', ') : (n.kind || 'agent');
     const stIcon = st === 'succeeded' ? '✓ ' : st === 'failed' ? '✗ ' : st === 'running' ? '● ' : st === 'skipped' ? '⊘ ' : '○ ';
     const costShown = st === 'pending' || st === 'running' ? (n.liveCost || 0) : (n.cost_usd || 0);
     const cardOp = st === 'pending' ? 0.72 : (st === 'skipped' ? 0.58 : 1);
+    const kindBadge = n.kind === 'swarm' ? 'swarm ↗' : (n.kind || 'agent');
 
     out += `<g transform="translate(${{pt.x - boxW / 2}},${{pt.y - boxH / 2}})" style="cursor:pointer;opacity:${{cardOp}}" onclick="selectNode('${{esc(n.name)}}')">`;
     if (selected) {{
@@ -1379,8 +1408,8 @@ function renderDagGraph(snap) {{
     }}
     out += `<rect width="${{boxW}}" height="${{boxH}}" rx="10" fill="#111827" stroke="${{stCol}}" stroke-width="2" />`;
     out += `<rect x="0" y="0" width="6" height="${{boxH}}" rx="3" fill="${{provCol}}" />`;
-    out += `<text x="15" y="21" fill="#f8fafc" font-size="12.5" font-weight="700">${{esc(n.name.slice(0, 21))}}</text>`;
-    out += `<text x="${{boxW - 10}}" y="20" text-anchor="end" fill="#64748b" font-size="9.5" font-family="monospace">${{esc(n.kind || 'agent')}}</text>`;
+    out += `<text x="15" y="21" fill="#f8fafc" font-size="12.5" font-weight="700">${{esc(n.name.slice(0, 19))}}</text>`;
+    out += `<text x="${{boxW - 10}}" y="20" text-anchor="end" fill="${{n.kind === 'swarm' ? '#38bdf8' : '#64748b'}}" font-size="9.5" font-family="monospace">${{esc(kindBadge)}}</text>`;
     out += `<text x="15" y="40" fill="${{provCol}}" font-size="10.5" font-family="monospace" font-weight="600">${{esc(modelLbl)}}</text>`;
     out += `<text x="15" y="56" fill="#94a3b8" font-size="9.5" font-family="monospace">${{esc(outPreview.slice(0, 26))}}</text>`;
     out += `<text x="15" y="73" fill="${{stCol}}" font-size="10" font-weight="700">${{stIcon}}${{esc(st.toUpperCase())}} · $${{Number(costShown).toFixed(4)}}</text>`;
@@ -1439,6 +1468,9 @@ function renderInspector(snap) {{
 
   const n = snap.nodes[SELECTED_ENTITY.name];
   if (!n) return;
+  const matchingRoom = n.room_id && (snap.rooms[n.room_id] || (STATE.rooms || []).find(r => r.room_id === n.room_id))
+    ? n.room_id
+    : (n.kind === 'swarm' ? Object.keys(snap.rooms || {{}})[0] : null);
   box.innerHTML = `
     <h3>Node · ${{esc(n.name)}}</h3>
     <div class="kv">
@@ -1446,12 +1478,14 @@ function renderInspector(snap) {{
       <div class="k">Status</div><div class="v">${{esc(n.liveStatus || n.status)}}</div>
       <div class="k">Agent</div><div class="v">${{esc(n.agent_name || n.harness || 'default')}}</div>
       <div class="k">Model</div><div class="v">${{esc(n.model || '-')}}</div>
+      ${{n.policy ? `<div class="k">Policy</div><div class="v" style="color:#fcd34d">${{esc(n.policy)}}</div>` : ''}}
       <div class="k">Image</div><div class="v">${{esc(n.image || '-')}}</div>
       <div class="k">Cost</div><div class="v">$${{Number(n.cost_usd || 0).toFixed(4)}}</div>
-      <div class="k">Outputs</div><div class="v">${{esc((n.outputs || []).join(', ') || '-')}}</div>
+      <div class="k">Outputs</div><div class="v">${{esc(Array.from(new Set((n.outputs || []).map(o => o.split('/').pop()))).join(', ') || '-')}}</div>
       ${{n.rewards ? `<div class="k">Rewards</div><div class="v">${{esc(JSON.stringify(n.rewards))}}</div>` : ''}}
       ${{n.error ? `<div class="k">Error</div><div class="v" style="color:#fca5a5">${{esc(n.error)}}</div>` : ''}}
     </div>
+    ${{matchingRoom ? `<div style="margin-top:8px"><button class="active" onclick="openSwarmRoom('${{esc(matchingRoom)}}')">Open Swarm Room (${{esc(matchingRoom)}}) →</button></div>` : ''}}
   `;
 }}
 

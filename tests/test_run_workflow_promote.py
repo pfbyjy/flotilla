@@ -480,3 +480,88 @@ prompt = "do work"
         assert mres.ok
     q_manifest = RunManifest.load(q_run_dir / "run-manifest.json")
     assert q_manifest.status == "succeeded"
+
+
+async def test_workflow_node_failure_policies_fallback_continue_and_quorum(tmp_path: Path):
+    """Verify on_error=fallback, on_error=continue, and join=quorum tolerating failed inputs."""
+
+    class PolicyBackend(FakeSandboxBackend):
+        async def execute_trial(self, **kwargs):
+            model = kwargs["agent_config"].model_name or ""
+            tname = kwargs["trial_name"]
+            out = await super().execute_trial(**kwargs)
+            # Fail primary gemini call on `branch_fallback` so fallback_agent (`backup_sonnet`) runs
+            if "branch_fallback" in tname and "gemini" in model:
+                out.status = "failed"
+                out.outputs = {}
+                out.error = "simulated 429 on primary provider"
+                return out
+            # Always fail `optional_node` (on_error: continue) and `quorum_bad` (tolerated by quorum)
+            if "optional_node" in tname or "quorum_bad" in tname:
+                out.status = "failed"
+                out.outputs = {}
+                out.error = "simulated node failure"
+                return out
+            # Write requested artifact file so downstream input staging succeeds
+            for candidate in ("a.txt", "b.txt", "final.txt"):
+                p = kwargs["trial_dir"] / candidate
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"from {tname} ({model})", encoding="utf-8")
+                out.outputs[candidate] = p
+            return out
+
+    wf = Workflow.model_validate_yaml(
+        """
+name: policy-wf
+agents:
+  primary_gemini:
+    harness: gemini-cli
+    model: google/gemini-3.1-flash-lite
+  backup_sonnet:
+    harness: claude-code
+    model: anthropic/claude-sonnet-4-6
+jobs:
+  branch_fallback:
+    agent: primary_gemini
+    on_error: fallback
+    fallback_agent: backup_sonnet
+    prompt: "Primary fails, fallback succeeds."
+    outputs: [/outputs/a.txt]
+  optional_node:
+    agent: backup_sonnet
+    on_error: continue
+    prompt: "Optional node that fails gracefully."
+    outputs: [/outputs/b.txt]
+  quorum_bad:
+    agent: backup_sonnet
+    prompt: "Failing sibling tolerated by downstream quorum."
+    outputs: [/outputs/b.txt]
+  synth:
+    needs: [branch_fallback, optional_node, quorum_bad]
+    join:
+      mode: quorum
+      min_succeeded: 2
+      allow_failed_inputs: true
+    agent: backup_sonnet
+    inputs:
+      /inputs/a.txt: branch_fallback:a.txt
+      /inputs/b.txt: optional_node:b.txt
+      /inputs/q.txt: quorum_bad:b.txt
+    prompt: "Synthesize surviving inputs."
+    outputs: [/outputs/final.txt]
+"""
+    )
+    run_dir = tmp_path / "policy_run"
+    backend = PolicyBackend()
+    async with Flotilla.run("policy-test", run_dir=run_dir, backend=backend) as r:
+        results = await r.workflow(wf)
+        manifest = r.save_manifest()
+
+    assert results["branch_fallback"].ok is True
+    assert results["optional_node"].ok is False
+    assert results["quorum_bad"].ok is False
+    assert results["synth"].ok is True
+    assert manifest.status == "succeeded"
+    # Verify fallback actually invoked backup_sonnet after primary_gemini failed
+    fb_models = [c["model"] for c in backend.calls if "branch_fallback" in c["trial_name"]]
+    assert fb_models == ["google/gemini-3.1-flash-lite", "anthropic/claude-sonnet-4-6"]

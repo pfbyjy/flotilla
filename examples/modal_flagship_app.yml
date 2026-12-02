@@ -1,0 +1,148 @@
+# Unified Live Modal Flagship App (Hybrid DAG + Swarm + Single-Node Failure Policies):
+#   flotilla deploy examples/modal_flagship_app.yml --env testing
+#   flotilla call https://<org>-testing--flotilla-demo-web.modal.run "..."
+name: flotilla-demo
+description: >
+  Unified multi-provider DAG + Swarm workflow on Modal Sandboxes:
+  spec (Claude Haiku 4.5) -> parallel fan-out (Claude Sonnet 4.6, Gemini 3.1 Flash-Lite
+  with Sonnet fallback, & optional Haiku test suite) -> quorum judge_swarm room
+  (Claude Sonnet 4.6 + Gemini 3.1 Flash-Lite).
+version: 0.4.0
+mode: session
+welcome_message: >
+  Ask me to design and implement a Python utility. A 3-stage multi-provider DAG
+  drafts a spec, fans out in parallel across Anthropic & Google with automatic
+  fallback/quorum failure policies, and finishes inside a live 2-agent Judge Swarm
+  room that tests and critiques both candidates before replying.
+
+modal_app_name: flotilla-demo
+modal_secret_names:
+  - flotilla-demo-anthropic
+  - flotilla-demo-gemini
+modal_volume_name: flotilla-demo-runs
+modal_timeout_sec: 1200
+
+workflow:
+  name: hybrid-dag-swarm
+  environment:
+    docker_image: python:3.12-slim
+    provider: modal
+  agents:
+    haiku:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-haiku-4-5-20251001
+    sonnet:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-sonnet-4-6
+    gemini:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: google/gemini-3.1-flash-lite
+  jobs:
+    spec:
+      agent: haiku
+      retry:
+        max_attempts: 2
+        backoff_sec: 3.0
+      prompt: >
+        Analyze the user request and write a concise, unambiguous JSON specification (<60 lines) to
+        `/outputs/spec.json` specifying exact class/function names, method signatures,
+        edge cases, and constraints (standard library Python only).
+        Verify valid JSON with `python3 -m json.tool /outputs/spec.json >/dev/null` and finish.
+      outputs:
+        - /outputs/spec.json
+
+    impl_claude:
+      needs: [spec]
+      agent: sonnet
+      retry:
+        max_attempts: 2
+        backoff_sec: 3.0
+      inputs:
+        /inputs/spec.json: spec:spec.json
+      prompt: >
+        Read `/inputs/spec.json` and implement the requested Python module cleanly and concisely
+        (<110 lines, stdlib-only, edge-case guards) in `/outputs/impl_claude.py`.
+        Verify with `python3 -m py_compile /outputs/impl_claude.py` and finish.
+      outputs:
+        - /outputs/impl_claude.py
+
+    impl_gemini:
+      needs: [spec]
+      agent: gemini
+      retry:
+        max_attempts: 2
+        backoff_sec: 3.0
+      on_error: fallback
+      fallback_agent: sonnet
+      inputs:
+        /inputs/spec.json: spec:spec.json
+      prompt: >
+        In 2-3 bash calls: read `/inputs/spec.json`, write a clean concise (<110 lines, stdlib-only)
+        implementation to `/outputs/impl_gemini.py` and verify with
+        `python3 -m py_compile /outputs/impl_gemini.py`, then finish.
+      outputs:
+        - /outputs/impl_gemini.py
+
+    test_suite:
+      needs: [spec]
+      agent: haiku
+      on_error: continue
+      inputs:
+        /inputs/spec.json: spec:spec.json
+      prompt: >
+        Read `/inputs/spec.json` and write a concise `unittest` suite (<100 lines, 8-10 tests)
+        to `/outputs/test_suite.py` loading the candidate dynamically via
+        `mod = importlib.import_module(os.environ.get("TARGET_MODULE", "impl_claude"))`.
+        Ensure all exception assertions match the exact exception types raised.
+        Verify syntax with `python3 -m py_compile /outputs/test_suite.py` and finish.
+      outputs:
+        - /outputs/test_suite.py
+
+    judge_swarm:
+      needs: [impl_claude, impl_gemini, test_suite]
+      join:
+        mode: quorum
+        min_succeeded: 2
+        allow_failed_inputs: true
+      inputs:
+        /inputs/impl_claude.py: impl_claude:impl_claude.py
+        /inputs/impl_gemini.py: impl_gemini:impl_gemini.py
+        /inputs/test_suite.py: test_suite:test_suite.py
+      outputs:
+        - /outputs/verdict.json
+        - /outputs/answer.md
+      swarm:
+        board:
+          transport: host_relay
+          room_id: judge-room
+          stop_when: leader_done
+          max_rounds: 12
+          poll_interval_sec: 0.5
+        prompt: >
+          Evaluate the candidate implementations in `/inputs/` for the user request:
+          ${{ app.message }}
+        peers:
+          - name: judge
+            agent: sonnet
+            leader: true
+            prompt: >
+              You are `judge` (Claude Sonnet 4.6), the room leader.
+              1) Inspect `/inputs/` and run `/inputs/test_suite.py` (if present) against both
+                 `impl_claude` and `impl_gemini`:
+                 `PYTHONPATH=/inputs TARGET_MODULE=impl_claude python3 -m unittest -v /inputs/test_suite.py`
+                 and `TARGET_MODULE=impl_gemini`.
+              2) Post the exact test results summary to `auditor` via `collab post "..."`.
+              3) Wait for `auditor`'s critique via `collab read --wait 45`.
+              4) Write `/outputs/verdict.json` (with `winner`, `claude_passed`, `gemini_passed`,
+                 `summary`) and a concise markdown report (<110 lines, comparison table + winning
+                 code) to `/outputs/answer.md`, send it with `collab reply --file /outputs/answer.md`,
+                 and finish with `collab done "verdict delivered"`.
+          - name: auditor
+            agent: gemini
+            on_error: degrade_to_leader
+            prompt: >
+              You are `auditor` (Google Gemini 3.1 Flash-Lite). In 2-3 bash calls:
+              1) Inspect `/inputs/impl_claude.py` and `/inputs/impl_gemini.py` and wait for `judge`'s
+                 test summary with `collab read --wait 45`.
+              2) Post a crisp 4-bullet edge-case & concurrency comparison via `collab post "..."`,
+                 then finish with `collab done "audited"`.

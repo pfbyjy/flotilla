@@ -1501,6 +1501,7 @@ class Run:
 
         job_results: dict[str, NodeResult | MapResult] = {}
         succeeded: set[str] = set()
+        tolerated_failed: set[str] = set()
         failed: set[str] = set()
         terminal: set[str] = set()
         pending: set[str] = set(plan.order)
@@ -1511,10 +1512,11 @@ class Run:
             job = wf.jobs[jid]
             if not job.needs:
                 return True
+            hard_failed = failed - tolerated_failed
             if job.join.mode == "all":
-                return not any(d in failed for d in job.needs)
+                return not any(d in hard_failed for d in job.needs)
             min_req = job.join.min_succeeded or len(job.needs)
-            return sum(1 for d in job.needs if d not in failed) >= min_req
+            return sum(1 for d in job.needs if d not in hard_failed) >= min_req
 
         def _is_ready(jid: str) -> bool:
             job = wf.jobs[jid]
@@ -1522,10 +1524,11 @@ class Run:
                 return True
             if not all(d in terminal for d in job.needs):
                 return False
+            effective_ok = succeeded | tolerated_failed
             if job.join.mode == "all":
-                return all(d in succeeded for d in job.needs)
+                return all(d in effective_ok for d in job.needs)
             min_req = job.join.min_succeeded or len(job.needs)
-            return sum(1 for d in job.needs if d in succeeded) >= min_req
+            return sum(1 for d in job.needs if d in effective_ok) >= min_req
 
         def _resolve_job_inputs(jid: str, job: JobSpec) -> dict[str, Path | str | NodeResult]:
             resolved: dict[str, Path | str | NodeResult] = {}
@@ -1538,10 +1541,34 @@ class Run:
                     continue
                 src_job, artifact = parse_input_ref(ref)
                 up = job_results.get(src_job)
-                if up is None:
-                    if job.join.allow_failed_inputs:
+                tolerate_missing = (
+                    (job.join.mode == "quorum" and job.join.allow_failed_inputs)
+                    or (src_job in tolerated_failed)
+                    or (src_job in wf.jobs and wf.jobs[src_job].on_error == "continue")
+                )
+                if up is None or not up.ok:
+                    if tolerate_missing:
                         continue
-                    raise FileNotFoundError(f"Upstream job '{src_job}' produced no outputs.")
+                    raise FileNotFoundError(
+                        f"Upstream job '{src_job}' failed or produced no outputs."
+                    )
+                if artifact == "*":
+                    target_path: Path = up.outputs_dir
+                elif isinstance(up, NodeResult):
+                    try:
+                        target_path = up.output(artifact)
+                    except FileNotFoundError:
+                        if tolerate_missing:
+                            continue
+                        raise
+                else:
+                    cand = up.outputs_dir / artifact
+                    if not cand.exists():
+                        matches = sorted(up.outputs_dir.rglob(artifact))
+                        cand = matches[0] if matches else cand
+                    if not cand.exists() and tolerate_missing:
+                        continue
+                    target_path = cand
                 self.event_log.emit(
                     "artifact_handoff",
                     node=jid,
@@ -1549,16 +1576,7 @@ class Run:
                     target=jid,
                     data={"artifact": artifact, "mount_as": mount_as},
                 )
-                if artifact == "*":
-                    resolved[mount_as] = up.outputs_dir
-                elif isinstance(up, NodeResult):
-                    resolved[mount_as] = up.output(artifact)
-                else:
-                    cand = up.outputs_dir / artifact
-                    if not cand.exists():
-                        matches = sorted(up.outputs_dir.rglob(artifact))
-                        cand = matches[0] if matches else cand
-                    resolved[mount_as] = cand
+                resolved[mount_as] = target_path
             return resolved
 
         async def _execute_job_inner(jid: str, job: JobSpec) -> NodeResult | MapResult:
@@ -1761,11 +1779,18 @@ class Run:
                 timeout_sec=job.timeout_sec,
             )
 
+        def _mark_tolerated(res: NodeResult | MapResult) -> None:
+            if isinstance(res, NodeResult):
+                res.record.quorum_tolerated = True
+            else:
+                for child in res.failed:
+                    child.record.quorum_tolerated = True
+
         async def _execute_job_safe(jid: str, job: JobSpec) -> NodeResult | MapResult:
             started_at = datetime.now(UTC)
             async with job_sem:
                 try:
-                    return await _execute_job_inner(jid, job)
+                    res = await _execute_job_inner(jid, job)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -1779,9 +1804,39 @@ class Run:
                         error=f"{type(exc).__name__}: {exc}",
                     )
                     await self._record(rec)
-                    return NodeResult(
+                    res = NodeResult(
                         record=rec, outputs_dir=self.run_dir / "outputs" / slugify(jid)
                     )
+
+                if not res.ok and job.on_error == "fallback" and job.fallback_agent is not None:
+                    _mark_tolerated(res)
+                    self.save_manifest()
+                    fb_job = job.model_copy(
+                        update={"agent": job.fallback_agent, "on_error": "fail"}
+                    )
+                    try:
+                        res = await _execute_job_inner(jid, fb_job)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        now = datetime.now(UTC)
+                        rec = NodeRecord(
+                            name=jid,
+                            kind="agent",
+                            status="failed",
+                            started_at=started_at,
+                            finished_at=now,
+                            error=f"Fallback failed ({type(exc).__name__}): {exc}",
+                        )
+                        await self._record(rec)
+                        res = NodeResult(
+                            record=rec, outputs_dir=self.run_dir / "outputs" / slugify(jid)
+                        )
+
+                if not res.ok and job.on_error == "continue":
+                    _mark_tolerated(res)
+                    self.save_manifest()
+                return res
 
         try:
             while pending or running:
@@ -1829,8 +1884,16 @@ class Run:
                     job_results[jid] = res
                     if res.ok:
                         succeeded.add(jid)
+                        if wf.jobs[jid].join.mode == "quorum":
+                            for dep in wf.jobs[jid].needs:
+                                if dep in failed and dep in job_results:
+                                    _mark_tolerated(job_results[dep])
+                                    tolerated_failed.add(dep)
+                            self.save_manifest()
                     else:
                         failed.add(jid)
+                        if wf.jobs[jid].on_error == "continue":
+                            tolerated_failed.add(jid)
         finally:
             self.default_env = prev_default_env
 

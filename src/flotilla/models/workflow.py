@@ -183,6 +183,18 @@ class JobSpec(BaseModel):
     outputs: list[str | StepOutput] = Field(default_factory=list)
     retry: StepRetryConfig = Field(default_factory=StepRetryConfig)
     join: StepJoinConfig = Field(default_factory=StepJoinConfig)
+    on_error: Literal["fail", "continue", "fallback"] = Field(
+        default="fail",
+        description=(
+            "Single-node failure policy: 'fail' (default) fails the run and skips join=all "
+            "descendants; 'continue' tolerates failure so downstream jobs can run without its "
+            "outputs; 'fallback' re-runs the job on `fallback_agent`."
+        ),
+    )
+    fallback_agent: AgentRef | None = Field(
+        default=None,
+        description="Backup named agent or inline AgentSpec used when `on_error: fallback`.",
+    )
     verify: bool | None = None
     timeout_sec: float | None = Field(default=None, gt=0)
 
@@ -206,6 +218,8 @@ class JobSpec(BaseModel):
             raise ValueError(
                 "JobSpec must set only one execution kind ('uses', 'prompt', 'run', 'steps', or 'swarm')."
             )
+        if self.on_error == "fallback" and self.fallback_agent is None:
+            raise ValueError("JobSpec with on_error='fallback' requires 'fallback_agent'.")
         return self
 
     def normalized_outputs(self) -> list[StepOutput]:
@@ -331,6 +345,10 @@ def validate_workflow(wf: Workflow) -> WorkflowPlan:
             )
         if isinstance(job.agent, str) and job.agent not in wf.agents:
             raise DagValidationError(f"Job '{jid}' references unknown agent '{job.agent}'.")
+        if isinstance(job.fallback_agent, str) and job.fallback_agent not in wf.agents:
+            raise DagValidationError(
+                f"Job '{jid}' references unknown fallback_agent '{job.fallback_agent}'."
+            )
         if (
             isinstance(job.agent, AgentSpec)
             and isinstance(job.agent.environment, str)
