@@ -871,6 +871,86 @@ def chat(
 
 
 @app.command()
+def sessions(
+    url: str = typer.Argument(
+        ..., help="Deployed Flotilla app base URL (e.g. https://...modal.run)"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", envvar="FLOTILLA_BUILDER_KEY", help="Optional builder/API key"
+    ),
+    status: str | None = typer.Option(
+        None, "--status", help="Filter by status (running, idle, completed, failed, cancelled)"
+    ),
+    limit: int = typer.Option(25, "--limit", "-n", help="Max sessions to display"),
+) -> None:
+    """List running and past swarm sessions on a deployed Flotilla server."""
+    base = url.rstrip("/")
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.get(f"{base}/builder/sessions", headers=headers)
+        resp.raise_for_status()
+        rows = resp.json()
+
+    if status:
+        rows = [r for r in rows if r.get("status") == status]
+    rows = rows[: max(1, limit)]
+
+    table = Table(title=f"Flotilla Swarms · {base}/builder")
+    table.add_column("Session ID", style="bold cyan")
+    table.add_column("Status")
+    table.add_column("Turns", justify="right")
+    table.add_column("Cost", justify="right")
+    table.add_column("Prompt")
+    table.add_column("Viz URL", style="dim")
+    for r in rows:
+        sid = str(r.get("session_id", ""))
+        st = str(r.get("status", ""))
+        st_fmt = (
+            f"[green]{st}[/green]" if st in {"running", "idle", "completed"} else f"[red]{st}[/red]"
+        )
+        msgs = r.get("messages") or []
+        first_user = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
+        prompt_prev = str(first_user).replace("\n", " ")[:48]
+        table.add_row(
+            sid,
+            st_fmt,
+            str(r.get("turns", 1)),
+            f"${float(r.get('total_cost_usd') or 0.0):.4f}",
+            prompt_prev,
+            f"{base}/builder/sessions/{sid}/viz",
+        )
+    console.print(table)
+    console.print(f"[dim]Dashboard: {base}/builder[/dim]")
+
+
+@app.command()
+def stop(
+    url: str = typer.Argument(..., help="Deployed Flotilla app base URL"),
+    session_id: str = typer.Argument(..., help="Session ID to stop"),
+    api_key: str | None = typer.Option(
+        None, "--api-key", envvar="FLOTILLA_API_KEY", help="Optional API key"
+    ),
+    force: bool = typer.Option(False, "--force", help="Force-cancel the underlying Modal worker"),
+) -> None:
+    """Stop a running swarm session on a deployed Flotilla server."""
+    base = url.rstrip("/")
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.post(
+            f"{base}/sessions/{session_id}/stop",
+            params={"force": "true" if force else "false"},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        rec = resp.json()
+    console.print(f"[yellow]Stopped[/yellow] {rec['session_id']} → status={rec['status']}")
+
+
+@app.command()
 def patterns(
     name: str | None = typer.Argument(
         None,

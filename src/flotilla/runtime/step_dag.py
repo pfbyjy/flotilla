@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import shutil
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -53,6 +54,11 @@ from flotilla.models.dag import (
     StepRetryConfig,
 )
 from flotilla.models.run import ModelUsageRecord
+from flotilla.runtime.modal_sandbox import (
+    ElasticModalPeerEnv,
+    can_spawn_elastic_modal,
+    create_elastic_modal_peer_env,
+)
 from flotilla.runtime.service_env import ServiceEnvironment
 from flotilla.runtime.usage import aggregate_step_usage
 from flotilla.settings import FlotillaSettings
@@ -683,7 +689,21 @@ class FlotillaDagRunner:
             peer_services: dict[str, str] = {
                 name: env.service for name, env in participant_envs.items()
             }
+            elastic_envs: dict[str, ElasticModalPeerEnv] = {}
+            pending_spawns: set[str] = set()
+            elastic_counter = 0
             spawned_peers: list[str] = []
+
+            async def _cleanup_remaining_elastic() -> None:
+                if elastic_envs:
+                    envs_to_close = list(elastic_envs.values())
+                    elastic_envs.clear()
+                    await asyncio.gather(
+                        *(el.terminate() for el in envs_to_close),
+                        return_exceptions=True,
+                    )
+
+            stack.push_async_callback(_cleanup_remaining_elastic)
 
             participant_contexts: dict[str, AgentContext] = {}
             participant_models: dict[str, str] = {}
@@ -691,6 +711,17 @@ class FlotillaDagRunner:
             p_tasks: dict[str, asyncio.Task[None]] = {}
             roster_changed = asyncio.Event()
             membership_lock = asyncio.Lock()
+
+            async def _harvest_and_release_elastic(peer_name: str) -> None:
+                el = elastic_envs.pop(peer_name, None)
+                if el is None:
+                    return
+                with contextlib.suppress(Exception):
+                    exists, is_dir = await el.path_exists("/outputs")
+                    if exists and is_dir:
+                        dest = self._artifacts_root / step.name / "peers" / peer_name
+                        await el.download_dir("/outputs", dest)
+                await el.terminate()
 
             async def _run_participant(p: CollabParticipant) -> None:
                 svc_env = participant_envs[p.name]
@@ -707,6 +738,7 @@ class FlotillaDagRunner:
                     node_name=step.name,
                     room_id=bridge.room_id,
                     peer_name=p.name,
+                    is_leader=p.leader,
                     dynamic=step.board.dynamic,
                     can_spawn=(
                         step.board.allow_spawn == "any"
@@ -741,18 +773,31 @@ class FlotillaDagRunner:
                     participant_errors[p.name] = exc
                     with contextlib.suppress(Exception):
                         await bridge.notify_peer_exited(p.name, error=str(exc))
+                finally:
+                    if not p.leader and p.name in elastic_envs:
+                        await _harvest_and_release_elastic(p.name)
 
             async def _handle_spawn(req: ControlRequest) -> None:
+                nonlocal elastic_counter
+                leased_stack: contextlib.AsyncExitStack | None = None
+                use_elastic = False
+                svc: str = ""
                 async with membership_lock:
-                    active_names = {p.name for p in bridge.active_participants}
-                    if not req.peer or req.peer in active_names:
+                    running_names = {
+                        p.name
+                        for p in bridge.active_participants
+                        if p.name not in bridge.done_peers
+                    }
+                    all_known = {p.name for p in bridge.active_participants} | pending_spawns
+                    if not req.peer or req.peer in all_known:
                         raise ValueError(
-                            f"Peer '{req.peer}' is empty or already active in this swarm."
+                            f"Peer '{req.peer}' is empty or already exists in this swarm "
+                            "(use a new unique peer name)."
                         )
-                    if len(active_names) >= step.board.max_peers:
+                    if len(running_names) + len(pending_spawns) >= step.board.max_peers:
                         raise RuntimeError(
-                            f"Swarm is at max_peers={step.board.max_peers}; "
-                            "remove a peer before spawning another."
+                            f"Swarm is at max_peers={step.board.max_peers} active sandboxes; "
+                            "wait for peers to finish or remove a peer before spawning another."
                         )
                     if req.agent is not None and req.agent not in self.config.agents:
                         raise ValueError(
@@ -761,7 +806,7 @@ class FlotillaDagRunner:
                         )
 
                     has_leader = any(p.leader for p in bridge.active_participants)
-                    # Validate peer slug & fields before reserving or touching a standby container.
+                    # Validate peer slug & fields before provisioning any sandbox.
                     candidate_peer = CollabParticipant(
                         name=req.peer,
                         service="__pending__",
@@ -775,7 +820,6 @@ class FlotillaDagRunner:
                         on_error="degrade_to_leader" if has_leader else "fail_step",
                     )
 
-                    leased_stack: contextlib.AsyncExitStack | None = None
                     if standby_queue:
                         svc = standby_queue.pop(0)
                     elif step.board.standby_pool is not None:
@@ -783,29 +827,48 @@ class FlotillaDagRunner:
                         svc = await leased_stack.enter_async_context(
                             self._pools.lease(step.board.standby_pool, timeout_sec=10.0)
                         )
+                    elif can_spawn_elastic_modal(self.base_env):
+                        elastic_counter += 1
+                        svc = f"elastic-{elastic_counter}-{candidate_peer.name}"
+                        use_elastic = True
                     else:
                         raise RuntimeError(
                             "No standby container available; remove a peer or raise max_peers."
                         )
+                    pending_spawns.add(candidate_peer.name)
 
-                    try:
+                # Boot sandbox & stage inputs OUTSIDE `membership_lock` so batch spawns run in parallel!
+                created_elastic: ElasticModalPeerEnv | None = None
+                try:
+                    if use_elastic:
+                        created_elastic = await create_elastic_modal_peer_env(
+                            self.base_env, service=svc
+                        )
+                        svc_env: ServiceEnvironment = created_elastic
+                        self._service_envs[svc] = svc_env
+                    else:
                         svc_env = self._service_env(svc)
                         reset_targets = ["/outputs"]
                         if step.board.transport == "host_relay":
                             reset_targets.append(bridge.container_room_dir)
                         await svc_env.clean_paths(reset_targets)
-                        await self._stage_inputs_and_files(step, [svc_env])
-                        await self._ensure_harness_installed(
-                            service=svc,
-                            agent_ref=(
-                                req.agent if req.agent is not None else step.effective_agent_ref
-                            ),
-                            override=step.agent_override,
-                        )
-                        new_peer = candidate_peer.model_copy(update={"service": svc})
+
+                    await self._stage_inputs_and_files(step, [svc_env])
+                    await self._ensure_harness_installed(
+                        service=svc,
+                        agent_ref=(
+                            req.agent if req.agent is not None else step.effective_agent_ref
+                        ),
+                        override=step.agent_override,
+                    )
+                    new_peer = candidate_peer.model_copy(update={"service": svc})
+                    async with membership_lock:
+                        pending_spawns.discard(candidate_peer.name)
                         all_participants[new_peer.name] = new_peer
                         participant_envs[new_peer.name] = svc_env
                         peer_services[new_peer.name] = svc
+                        if created_elastic is not None:
+                            elastic_envs[new_peer.name] = created_elastic
                         if leased_stack is not None:
                             peer_stacks[new_peer.name] = leased_stack
                         spawned_peers.append(new_peer.name)
@@ -813,12 +876,16 @@ class FlotillaDagRunner:
                         await bridge.add_peer(new_peer, svc_env, spawned_by=req.requested_by)
                         p_tasks[new_peer.name] = asyncio.create_task(_run_participant(new_peer))
                         roster_changed.set()
-                    except Exception:
-                        if leased_stack is not None:
-                            await leased_stack.aclose()
-                        elif svc not in standby_queue:
-                            standby_queue.insert(0, svc)
-                        raise
+                except Exception:
+                    async with membership_lock:
+                        pending_spawns.discard(candidate_peer.name)
+                    if created_elastic is not None:
+                        await created_elastic.terminate()
+                    elif leased_stack is not None:
+                        await leased_stack.aclose()
+                    elif svc and not use_elastic and svc not in standby_queue:
+                        standby_queue.insert(0, svc)
+                    raise
 
             async def _handle_remove(req: ControlRequest) -> None:
                 async with membership_lock:
@@ -839,13 +906,16 @@ class FlotillaDagRunner:
                         with contextlib.suppress(asyncio.CancelledError):
                             await task
 
-                    leased = peer_stacks.pop(req.peer, None)
-                    if leased is not None:
-                        await leased.aclose()
+                    if req.peer in elastic_envs:
+                        await elastic_envs.pop(req.peer).terminate()
                     else:
-                        recycled = peer_services.get(req.peer)
-                        if recycled and recycled not in standby_queue:
-                            standby_queue.append(recycled)
+                        leased = peer_stacks.pop(req.peer, None)
+                        if leased is not None:
+                            await leased.aclose()
+                        else:
+                            recycled = peer_services.get(req.peer)
+                            if recycled and recycled not in standby_queue:
+                                standby_queue.append(recycled)
                     roster_changed.set()
 
             agent_models: dict[str, str] = {}
@@ -946,19 +1016,56 @@ class FlotillaDagRunner:
                         f"{first_err}"
                     ) from first_err
 
-            all_used_envs = list({env.service: env for env in participant_envs.values()}.values())
-            ordered_envs = sorted(
-                all_used_envs,
-                key=lambda e: (
-                    0
-                    if any(
-                        p.leader and participant_envs[p.name].service == e.service
-                        for p in all_participants.values()
+            try:
+                all_used_envs = [
+                    env
+                    for env in {e.service: e for e in participant_envs.values()}.values()
+                    if not getattr(env, "terminated", False)
+                ]
+                ordered_envs = sorted(
+                    all_used_envs,
+                    key=lambda e: (
+                        0
+                        if any(
+                            p.leader and participant_envs[p.name].service == e.service
+                            for p in all_participants.values()
+                        )
+                        else 1
+                    ),
+                )
+                try:
+                    await self._collect_outputs(step, ordered_envs)
+                except OutputValidationError:
+                    # Fallback: check outputs harvested from already-terminated elastic peers.
+                    peers_dir = self._artifacts_root / step.name / "peers"
+                    if peers_dir.is_dir():
+                        step_out_dir = self._artifacts_root / step.name
+                        collected_fallback = self._collected_outputs.setdefault(step.name, {})
+                        for out in step.outputs:
+                            if out.logical_name in collected_fallback:
+                                continue
+                            for cand in sorted(peers_dir.glob(f"*/{out.logical_name}")):
+                                if cand.is_file():
+                                    dest = step_out_dir / out.logical_name
+                                    shutil.copy2(cand, dest)
+                                    collected_fallback[out.logical_name] = dest
+                                    collected_fallback[out.path] = dest
+                                    break
+                    missing = [
+                        o.path
+                        for o in step.outputs
+                        if o.required
+                        and o.logical_name not in self._collected_outputs.get(step.name, {})
+                    ]
+                    if missing:
+                        raise
+            finally:
+                if elastic_envs:
+                    await asyncio.gather(
+                        *(el.terminate() for el in elastic_envs.values()),
+                        return_exceptions=True,
                     )
-                    else 1
-                ),
-            )
-            await self._collect_outputs(step, ordered_envs)
+                    elastic_envs.clear()
 
             sub_results = [
                 StepResult(step_name=f"{step.name}__{name}", agent_result=ctx)

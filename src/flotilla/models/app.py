@@ -10,8 +10,20 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from flotilla.models.dag import DagValidationError, strip_none
-from flotilla.models.workflow import Workflow
+from flotilla.models.agents import AgentSpec
+from flotilla.models.dag import DagValidationError, StepOutput, strip_none
+from flotilla.models.run import EnvironmentSpec
+from flotilla.models.workflow import JobSpec, JobSwarmConfig, Workflow
+
+
+class AppSwarmConfig(JobSwarmConfig):
+    """Top-level `swarm:` block for single-swarm apps without `workflow.jobs` boilerplate."""
+
+    outputs: list[str | StepOutput] = Field(
+        default_factory=list,
+        description="Deliverable container paths exported from the swarm (e.g. '/outputs/answer.md').",
+    )
+
 
 _APP_VAR_RE = re.compile(r"\$\{\{\s*app\.([a-zA-Z0-9_.-]+)\s*\}\}")
 
@@ -74,11 +86,27 @@ class SwarmApp(BaseModel):
     )
     workflow: Workflow | None = Field(
         default=None,
-        description="Inline Flotilla Workflow implementing this app.",
+        description="Inline Flotilla Workflow (multi-job DAG) implementing this app.",
     )
     workflow_file: Path | None = Field(
         default=None,
         description="Relative path to a workflow.yml/.toml file implementing this app.",
+    )
+    swarm: AppSwarmConfig | None = Field(
+        default=None,
+        description="Top-level autonomous swarm configuration (no `workflow:`/`jobs:` boilerplate needed).",
+    )
+    environment: EnvironmentSpec = Field(
+        default_factory=EnvironmentSpec,
+        description="Default container environment when using top-level `swarm:`.",
+    )
+    agents: dict[str, AgentSpec] = Field(
+        default_factory=dict,
+        description="Named agent pool when using top-level `swarm:`.",
+    )
+    outputs: list[str | StepOutput] = Field(
+        default_factory=list,
+        description="Default exported outputs when using top-level `swarm:`.",
     )
     # Modal deployment configuration (used by `flotilla deploy`)
     modal_app_name: str | None = None
@@ -88,12 +116,34 @@ class SwarmApp(BaseModel):
 
     @model_validator(mode="after")
     def _validate_workflow_source(self) -> SwarmApp:
-        if (self.workflow is None) == (self.workflow_file is None):
-            raise ValueError("SwarmApp must define exactly one of 'workflow' or 'workflow_file'.")
+        provided = sum(x is not None for x in (self.workflow, self.workflow_file, self.swarm))
+        if provided != 1:
+            raise ValueError(
+                "SwarmApp must define exactly one of 'swarm', 'workflow', or 'workflow_file'."
+            )
         return self
 
     def resolve_workflow(self, base_dir: Path | None = None) -> Workflow:
-        """Return the validated internal `Workflow`, loading `workflow_file` if needed."""
+        """Return the validated internal `Workflow`, loading `workflow_file` or synthesizing from `swarm`."""
+        if self.swarm is not None:
+            merged_outputs = list(self.outputs) + list(self.swarm.outputs)
+            job_swarm = JobSwarmConfig.model_validate(
+                self.swarm.model_dump(exclude={"outputs"}, mode="python")
+            )
+            wf = Workflow(
+                name=self.name,
+                description=self.description,
+                environment=self.environment,
+                agents=self.agents,
+                jobs={
+                    "research": JobSpec(
+                        swarm=job_swarm,
+                        outputs=merged_outputs,
+                    )
+                },
+            )
+            wf.validate_workflow()
+            return wf
         if self.workflow is not None:
             self.workflow.validate_workflow()
             return self.workflow
@@ -107,6 +157,9 @@ class SwarmApp(BaseModel):
 
     def inlined(self, base_dir: Path | None = None) -> SwarmApp:
         """Return a self-contained copy with `workflow_file` materialized inline (for deploy)."""
+        if self.swarm is not None:
+            self.resolve_workflow(base_dir)
+            return self
         wf = self.resolve_workflow(base_dir)
         return self.model_copy(update={"workflow": wf, "workflow_file": None})
 

@@ -1,82 +1,92 @@
-# Open-Ended Autonomous Research Swarm on Modal:
+# Elastic 50-Sandbox Autonomous Frontier Research Swarm on Modal:
 #   flotilla deploy examples/modal_autonomous_swarm.yml --env testing
 #   flotilla call https://<org>-testing--flotilla-swarm-web.modal.run "..."
+#   flotilla sessions https://<org>-testing--flotilla-swarm-web.modal.run
+#   Dashboard: https://<org>-testing--flotilla-swarm-web.modal.run/builder
 name: flotilla-swarm
 description: >
-  Unscripted single-seed open-ended research & engineering swarm on Modal Sandboxes.
-  One seed agent starts with a 5-sandbox concurrency budget, 4 models across Anthropic &
-  Google (including extended thinking), a shared Research Ledger with refutation tracking,
-  and cross-sandbox file sharing — with full autonomy over what topology it invents.
-version: 0.2.0
+  Unscripted single-seed elastic research swarm on Modal Sandboxes.
+  One seed agent starts with an elastic 50-sandbox cloud budget, frontier models
+  (Claude Opus 5.5, Claude Fable 5.2, Claude Sonnet 5.5, Claude Haiku 5.5, and
+  Gemini 3.5 Flash), a shared Research Ledger with refutation tracking, and
+  cross-sandbox file sharing — inventing its own multi-level topology on the fly.
+version: 0.3.2
 mode: session
 welcome_message: >
-  Give me an open-ended research, mathematics, or hard engineering problem. A single seed
-  agent starts with a 5-sandbox budget across Claude Opus 4.6, Claude Sonnet 4.6,
-  Gemini 3.1 Flash-Lite, and Claude Haiku 4.5, a shared Research Ledger, and cross-sandbox
-  file sharing — deciding its own topology to explore, test, falsify, and synthesize.
+  Give me a frontier mathematics, science, or hard systems research problem.
+  A single seed agent on Claude Opus 5.5 has an elastic 50-sandbox cloud budget
+  across Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5, and Gemini 3.5 Flash, a shared
+  Research Ledger, and cross-sandbox file sharing — scaling out as broadly or deeply
+  as the problem demands.
 
 modal_app_name: flotilla-swarm
 modal_secret_names:
   - flotilla-demo-anthropic
   - flotilla-demo-gemini
 modal_volume_name: flotilla-swarm-runs
-modal_timeout_sec: 1500
+modal_timeout_sec: 1800
 
-workflow:
-  name: research-swarm
-  environment:
-    docker_image: python:3.12-slim
-    provider: modal
-  agents:
-    sonnet:
-      import_path: flotilla.agents.shell_agent:ShellToolAgent
-      model: anthropic/claude-sonnet-4-6
-      reasoning_effort: medium
-    opus:
-      import_path: flotilla.agents.shell_agent:ShellToolAgent
-      model: anthropic/claude-opus-4-6
-      reasoning_effort: high
-    gemini:
-      import_path: flotilla.agents.shell_agent:ShellToolAgent
-      model: google/gemini-3.1-flash-lite
-      reasoning_effort: medium
-    haiku:
-      import_path: flotilla.agents.shell_agent:ShellToolAgent
-      model: anthropic/claude-haiku-4-5-20251001
-  jobs:
-    swarm:
-      outputs:
-        - /outputs/answer.md
-      swarm:
-        dynamic: true
-        max_peers: 5
-        allow_spawn: any
-        allow_remove: any
-        board:
-          transport: host_relay
-          room_id: research-room
-          stop_when: leader_done
-          max_rounds: 35
-          min_ledger_entries: 4
-          min_peers_spawned: 2
-          poll_interval_sec: 0.5
-        prompt: >
-          Treat the user's request as genuine open-ended research — never settle for a
-          textbook survey or conclude "this is open / requires new mathematics" as a stopping
-          point. Known barriers are the starting line, not the answer. Push forward by
-          formulating concrete, falsifiable intermediate lemmas, novel constructions, modified
-          mechanisms, or sharp obstructions; test every conjecture computationally in Python
-          via `bash` and adversarially try to break your own proposals. You have full autonomy
-          over your 5-sandbox cluster across `opus`, `sonnet`, `gemini`, and `haiku`: use
-          `spawn_peer` to recruit independent explorers, computational experimenters, or
-          adversarial falsifiers in parallel sandboxes, `share_file`/`fetch_file` to exchange
-          executable scripts and data, and `record_ledger`/`read_ledger` to log every
-          hypothesis, lemma, experiment, refutation, dead end, and surviving result. When
-          ready, write a thorough, clearly structured Markdown research report (including what
-          survived, what broke and why, reproducible scripts/numbers, and the sharpest open
-          gap isolated) to `/outputs/answer.md`, send it with `reply_user(file="/outputs/answer.md")`,
-          and finish with `finish_room`.
-        peers:
-          - name: lead
-            agent: sonnet
-            leader: true
+environment:
+  docker_image: python:3.12-slim
+  provider: modal
+
+agents:
+  opus:
+    import_path: flotilla.agents.shell_agent:ShellToolAgent
+    model: anthropic/claude-opus-5-5
+    reasoning_effort: high
+  fable:
+    import_path: flotilla.agents.shell_agent:ShellToolAgent
+    model: anthropic/claude-fable-5-2
+    reasoning_effort: high
+  sonnet:
+    import_path: flotilla.agents.shell_agent:ShellToolAgent
+    model: anthropic/claude-sonnet-5-5
+    reasoning_effort: high
+  gemini:
+    import_path: flotilla.agents.shell_agent:ShellToolAgent
+    model: google/gemini-3.5-flash
+    reasoning_effort: medium
+  haiku:
+    import_path: flotilla.agents.shell_agent:ShellToolAgent
+    model: anthropic/claude-haiku-5-5
+    reasoning_effort: low
+
+outputs:
+  - /outputs/answer.md
+
+swarm:
+  dynamic: true
+  max_peers: 50
+  allow_spawn: any
+  allow_remove: any
+  board:
+    transport: host_relay
+    room_id: research-room
+    stop_when: leader_done
+    max_rounds: 60
+    min_ledger_entries: 6
+    min_peers_spawned: 4
+    poll_interval_sec: 0.5
+  prompt: >
+    Treat the user's request as genuine frontier research — never settle for a textbook
+    survey or conclude "this is open / requires new mathematics" as a stopping point.
+    Known barriers are the starting line, not the answer. Push forward by formulating
+    concrete, falsifiable intermediate lemmas, novel constructions, algebraic reductions,
+    or large-scale computational search heuristics; test every proposal rigorously in
+    Python via `bash` and adversarially try to break your own claims. You have full
+    autonomy over an elastic 50-sandbox cloud cluster across `opus` (Opus 5.5), `fable`
+    (Fable 5.2), `sonnet` (Sonnet 5.5), `gemini` (Gemini 3.5 Flash), and `haiku`
+    (Haiku 5.5): use `spawn_peers` (batch) or `spawn_peer` to fan out independent
+    research tracks, parallel search seeds, and adversarial falsifiers (and spawned
+    sub-leads may spawn their own sub-specialists), `share_file`/`fetch_file` to exchange
+    executable code and witnesses across sandboxes, and `record_ledger`/`read_ledger` to
+    log every hypothesis, lemma, computational experiment, refutation, dead end, and
+    surviving result. When ready, write a complete, clearly structured Markdown research
+    report (what survived, exact scores/witnesses, what broke and why, reproducible code,
+    and the sharpest open gap isolated) to `/outputs/answer.md`, send it via
+    `reply_user(file="/outputs/answer.md")`, and finish with `finish_room`.
+  peers:
+    - name: lead
+      agent: opus
+      leader: true

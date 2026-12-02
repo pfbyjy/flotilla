@@ -214,7 +214,11 @@ def _extract_planned_dag(
 
         try:
             app_obj = SwarmApp.model_validate_yaml(yaml_text)
-            wf = app_obj.workflow if app_obj.workflow is not None else None
+            wf = (
+                app_obj.resolve_workflow()
+                if (app_obj.workflow is not None or app_obj.swarm is not None)
+                else None
+            )
         except Exception:  # noqa: BLE001
             wf = None
         if wf is None:
@@ -728,6 +732,7 @@ def render_viz_html(
     *,
     live: bool = False,
     state_url: str = "/api/state",
+    sessions_url: str | None = None,
     state: dict[str, Any] | None = None,
 ) -> str:
     """Render a self-contained dark-mode interactive HTML visualizer for a Flotilla run."""
@@ -736,6 +741,13 @@ def render_viz_html(
     live_flag = "true" if live else "false"
     state_url_json = json.dumps(state_url)
     title = f"Flotilla Viz — {state['name']}"
+    back_link_html = (
+        f'<a href="{sessions_url}" style="text-decoration:none;padding:4px 9px;border-radius:6px;'
+        f'border:1px solid var(--border);background:var(--panel2);color:#bae6fd;font-size:11.5px;font-weight:600">'
+        f"← All Swarms</a>"
+        if sessions_url
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1067,6 +1079,7 @@ def render_viz_html(
 <body>
 <header>
   <div class="brand">
+    {back_link_html}
     <span class="logo">F</span>
     <span id="runTitle">Flotilla</span>
     <span id="statusPill" class="pill">running</span>
@@ -1976,36 +1989,98 @@ function renderSwarmGraph(snap) {{
 
   const cx = 480, cy = 310;
   const n = room.peerOrder.length;
-  const radius = n <= 2 ? 180 : Math.min(230, 145 + n * 18);
+  const dense = n > 7;
+  const nodeR = n <= 7 ? 46 : (n <= 13 ? 35 : (n <= 26 ? 27 : 22));
   const pos = {{}};
-  room.peerOrder.forEach((name, idx) => {{
-    const angle = (-Math.PI / 2) + (2 * Math.PI * idx / n);
-    pos[name] = {{ x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle), color: providerColor(room.peers[name], idx) }};
-  }});
+  const ringRadii = [];
+
+  if (!dense) {{
+    svg.setAttribute('viewBox', '0 0 960 620');
+    const radius = n <= 2 ? 180 : Math.min(230, 145 + n * 18);
+    ringRadii.push(radius);
+    room.peerOrder.forEach((name, idx) => {{
+      const angle = (-Math.PI / 2) + (2 * Math.PI * idx / n);
+      pos[name] = {{
+        x: cx + radius * Math.cos(angle),
+        y: cy + radius * Math.sin(angle),
+        r: nodeR,
+        color: providerColor(room.peers[name], idx),
+      }};
+    }});
+  }} else {{
+    // Hierarchical multi-ring layout scaling smoothly from 8 to 50+ concurrent peers
+    const leaderName = room.peerOrder.find(name => room.peers[name]?.leader) || room.peerOrder[0];
+    const others = room.peerOrder.filter(name => name !== leaderName);
+    const direct = others.filter(name => !room.peers[name]?.spawnedBy || room.peers[name].spawnedBy === leaderName);
+    const sub = others.filter(name => !direct.includes(name));
+    const ordered = [...direct, ...sub];
+
+    pos[leaderName] = {{
+      x: cx,
+      y: cy,
+      r: Math.max(nodeR + 6, 34),
+      color: providerColor(room.peers[leaderName], 0),
+    }};
+
+    const ringSpecs = [
+      {{ cap: 12, radius: 175 }},
+      {{ cap: 22, radius: 300 }},
+      {{ cap: 34, radius: 415 }},
+    ];
+    let offset = 0;
+    let maxR = 175;
+    ringSpecs.forEach((spec, rIdx) => {{
+      if (offset >= ordered.length) return;
+      const chunk = ordered.slice(offset, offset + spec.cap);
+      offset += chunk.length;
+      ringRadii.push(spec.radius);
+      maxR = spec.radius;
+      const phase = rIdx % 2 === 1 ? (Math.PI / Math.max(1, chunk.length)) : 0;
+      chunk.forEach((name, i) => {{
+        const ang = (-Math.PI / 2) + phase + (2 * Math.PI * i / chunk.length);
+        pos[name] = {{
+          x: cx + spec.radius * Math.cos(ang),
+          y: cy + spec.radius * Math.sin(ang),
+          r: nodeR,
+          color: providerColor(room.peers[name], offset + i + 1),
+        }};
+      }});
+    }});
+    const pad = nodeR + 64;
+    const vbW = Math.max(960, Math.round((maxR + pad) * 2.15));
+    const vbH = Math.max(620, Math.round((maxR + pad) * 2.05));
+    svg.setAttribute('viewBox', `${{Math.round(cx - vbW / 2)}} ${{Math.round(cy - vbH / 2)}} ${{vbW}} ${{vbH}}`);
+  }}
 
   let out = `
     <defs>
       <marker id="arr-msg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
       </marker>
-      <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
       </marker>
-      <marker id="arr-remove" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <marker id="arr-remove" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
       </marker>
     </defs>
-    <circle cx="${{cx}}" cy="${{cy}}" r="${{radius}}" fill="none" stroke="#1e293b" stroke-dasharray="4 6" stroke-width="1.5" />
-    <text x="${{cx}}" y="${{cy - 6}}" text-anchor="middle" fill="#64748b" font-size="11" font-weight="700" letter-spacing="1.2">ROOM</text>
-    <text x="${{cx}}" y="${{cy + 13}}" text-anchor="middle" fill="#94a3b8" font-size="13" font-family="monospace">${{esc(room.room_id)}}</text>
   `;
+  for (const rr of ringRadii) {{
+    out += `<circle cx="${{cx}}" cy="${{cy}}" r="${{rr}}" fill="none" stroke="#1e293b" stroke-dasharray="4 6" stroke-width="1.4" />`;
+  }}
+  if (!dense) {{
+    out += `
+      <text x="${{cx}}" y="${{cy - 6}}" text-anchor="middle" fill="#64748b" font-size="11" font-weight="700" letter-spacing="1.2">ROOM</text>
+      <text x="${{cx}}" y="${{cy + 13}}" text-anchor="middle" fill="#94a3b8" font-size="13" font-family="monospace">${{esc(room.room_id)}}</text>
+    `;
+  }}
 
   function edgePath(a, b, bend) {{
     const dx = b.x - a.x, dy = b.y - a.y;
     const dist = Math.hypot(dx, dy) || 1;
     const ux = dx / dist, uy = dy / dist;
-    const sx = a.x + ux * 52, sy = a.y + uy * 52;
-    const ex = b.x - ux * 56, ey = b.y - uy * 56;
+    const sx = a.x + ux * (a.r + 5), sy = a.y + uy * (a.r + 5);
+    const ex = b.x - ux * (b.r + 8), ey = b.y - uy * (b.r + 8);
     const mx = (sx + ex) / 2 - uy * bend;
     const my = (sy + ey) / 2 + ux * bend;
     return {{ d: `M ${{sx}} ${{sy}} Q ${{mx}} ${{my}} ${{ex}} ${{ey}}`, lx: mx, ly: my }};
@@ -2016,29 +2091,35 @@ function renderSwarmGraph(snap) {{
     const [src, dst] = k.split('->');
     if (!pos[src] || !pos[dst]) continue;
     const isLatest = room.latestMsg && room.latestMsg.sender === src && (room.latestMsg.to === 'all' || room.latestMsg.to === dst);
-    const p = edgePath(pos[src], pos[dst], 24);
-    const w = Math.min(5, 1.4 + count * 0.7);
-    out += `<path d="${{p.d}}" fill="none" stroke="${{isLatest ? '#7dd3fc' : 'rgba(56,189,248,0.45)'}}" stroke-width="${{isLatest ? w + 1.2 : w}}" marker-end="url(#arr-msg)" />`;
-    out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 9}}" width="22" height="17" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />`;
-    out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#bae6fd" font-size="10" font-family="monospace">${{count}}</text>`;
+    const p = edgePath(pos[src], pos[dst], dense ? 14 : 24);
+    const w = dense ? (isLatest ? 2.4 : 1.1) : Math.min(5, 1.4 + count * 0.7);
+    const col = isLatest ? '#7dd3fc' : (dense ? 'rgba(56,189,248,0.22)' : 'rgba(56,189,248,0.45)');
+    out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{isLatest && !dense ? w + 1.2 : w}}" marker-end="url(#arr-msg)" />`;
+    if (!dense || isLatest) {{
+      out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 9}}" width="22" height="17" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />`;
+      out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#bae6fd" font-size="10" font-family="monospace">${{count}}</text>`;
+    }}
   }}
 
   // Dynamic spawn / remove lifecycle arrows
   for (const le of room.lifecycleEdges) {{
     if (!pos[le.from] || !pos[le.to]) continue;
     const isSpawn = le.kind === 'spawn';
-    const p = edgePath(pos[le.from], pos[le.to], isSpawn ? -46 : 52);
+    const p = edgePath(pos[le.from], pos[le.to], dense ? (isSpawn ? -16 : 18) : (isSpawn ? -46 : 52));
     const col = isSpawn ? '#22c55e' : '#ef4444';
     const marker = isSpawn ? 'url(#arr-spawn)' : 'url(#arr-remove)';
-    out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="2" stroke-dasharray="${{isSpawn ? '6 4' : '3 3'}}" marker-end="${{marker}}" />`;
-    out += `<rect x="${{p.lx - 26}}" y="${{p.ly - 9}}" width="52" height="17" rx="4" fill="#0b0f17" stroke="${{col}}" stroke-width="1" />`;
-    out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="${{col}}" font-size="9.5" font-weight="700">${{isSpawn ? '+ SPAWN' : '× REMOVE'}}</text>`;
+    out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{dense ? 1.5 : 2}}" stroke-opacity="${{dense ? 0.65 : 1}}" stroke-dasharray="${{isSpawn ? '5 3' : '3 3'}}" marker-end="${{marker}}" />`;
+    if (!dense) {{
+      out += `<rect x="${{p.lx - 26}}" y="${{p.ly - 9}}" width="52" height="17" rx="4" fill="#0b0f17" stroke="${{col}}" stroke-width="1" />`;
+      out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="${{col}}" font-size="9.5" font-weight="700">${{isSpawn ? '+ SPAWN' : '× REMOVE'}}</text>`;
+    }}
   }}
 
   // Peer nodes
   for (const name of room.peerOrder) {{
     const p = room.peers[name];
     const pt = pos[name];
+    const r = pt.r;
     const removed = p.status === 'removed';
     const done = p.status === 'done';
     const selected = SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer' && SELECTED_ENTITY.name === name;
@@ -2047,34 +2128,43 @@ function renderSwarmGraph(snap) {{
     const modelLbl = shortModel(p.model);
     const subLbl = modelLbl || p.agent || p.service || 'peer';
     const prov = inferProviderClient(p.model, p.provider);
+    const compactNode = r < 32;
 
     out += `<g transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')">`;
+    out += `<title>${{esc(name)}} (${{esc(p.model || p.agent || 'peer')}}) · ${{esc(p.status)}}${{p.spawnedBy ? ' · spawned by ' + esc(p.spawnedBy) : ''}}</title>`;
     if (p.dynamic) {{
-      out += `<circle r="53" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="5 4" />`;
+      out += `<circle r="${{r + 5}}" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4 3" />`;
     }}
     if (selected) {{
-      out += `<circle r="58" fill="none" stroke="#f8fafc" stroke-width="2" opacity="0.7" />`;
+      out += `<circle r="${{r + 9}}" fill="none" stroke="#f8fafc" stroke-width="2" opacity="0.8" />`;
     }}
-    out += `<circle r="46" fill="#111827" stroke="${{strokeCol}}" stroke-width="2.6" />`;
+    out += `<circle r="${{r}}" fill="#111827" stroke="${{strokeCol}}" stroke-width="${{compactNode ? 2 : 2.6}}" />`;
     if (p.leader) {{
-      out += `<rect x="-28" y="-60" width="56" height="16" rx="8" fill="#f59e0b" />`;
-      out += `<text x="0" y="-49" text-anchor="middle" fill="#0b0f17" font-size="9" font-weight="800">★ LEADER</text>`;
-    }} else if (p.dynamic) {{
-      out += `<rect x="-30" y="-60" width="60" height="16" rx="8" fill="#0284c7" />`;
-      out += `<text x="0" y="-49" text-anchor="middle" fill="#f8fafc" font-size="9" font-weight="700">SPAWNED</text>`;
+      out += `<rect x="-26" y="${{-r - 12}}" width="52" height="15" rx="7.5" fill="#f59e0b" />`;
+      out += `<text x="0" y="${{-r - 1.5}}" text-anchor="middle" fill="#0b0f17" font-size="8.5" font-weight="800">★ LEADER</text>`;
+    }} else if (p.dynamic && !compactNode) {{
+      out += `<rect x="-28" y="${{-r - 12}}" width="56" height="15" rx="7.5" fill="#0284c7" />`;
+      out += `<text x="0" y="${{-r - 1.5}}" text-anchor="middle" fill="#f8fafc" font-size="8.5" font-weight="700">SPAWNED</text>`;
     }}
-    out += `<text x="0" y="-8" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-weight="700"${{removed ? ' text-decoration="line-through"' : ''}}>${{esc(name)}}</text>`;
-    out += `<text x="0" y="8" text-anchor="middle" fill="${{removed ? '#94a3b8' : pt.color}}" font-size="9.2" font-family="monospace" font-weight="600">${{esc(subLbl)}}</text>`;
-    if (prov || p.agent) {{
+    const nameTxt = compactNode ? name.slice(0, 11) : name.slice(0, 16);
+    out += `<text x="0" y="${{compactNode ? -2 : -8}}" text-anchor="middle" fill="#f8fafc" font-size="${{compactNode ? 9.5 : 12}}" font-weight="700"${{removed ? ' text-decoration="line-through"' : ''}}>${{esc(nameTxt)}}</text>`;
+    out += `<text x="0" y="${{compactNode ? 9 : 8}}" text-anchor="middle" fill="${{removed ? '#94a3b8' : pt.color}}" font-size="${{compactNode ? 7.5 : 9}}" font-family="monospace" font-weight="600">${{esc(subLbl.slice(0, compactNode ? 10 : 17))}}</text>`;
+    if (!compactNode && (prov || p.agent)) {{
       const meta = [prov, p.agent && p.agent !== name ? p.agent : null].filter(Boolean).join(' · ');
       if (meta && meta !== subLbl) {{
         out += `<text x="0" y="21" text-anchor="middle" fill="#8b9bb4" font-size="8.5" font-family="monospace">${{esc(meta)}}</text>`;
       }}
     }}
     const badgeCol = removed ? '#ef4444' : done ? '#22c55e' : '#38bdf8';
-    const badgeTxt = removed ? 'REMOVED' : done ? '✓ DONE' : 'ACTIVE';
-    out += `<rect x="-28" y="34" width="56" height="16" rx="8" fill="#0b0f17" stroke="${{badgeCol}}" stroke-width="1" />`;
-    out += `<text x="0" y="45" text-anchor="middle" fill="${{badgeCol}}" font-size="9" font-weight="700">${{badgeTxt}}</text>`;
+    const badgeTxt = removed ? 'RM' : done ? '✓' : '●';
+    if (compactNode) {{
+      out += `<circle cx="0" cy="${{r}}" r="6.5" fill="#0b0f17" stroke="${{badgeCol}}" stroke-width="1.3" />`;
+      out += `<text x="0" y="${{r + 2.5}}" text-anchor="middle" fill="${{badgeCol}}" font-size="7.5" font-weight="800">${{badgeTxt}}</text>`;
+    }} else {{
+      const fullBadge = removed ? 'REMOVED' : done ? '✓ DONE' : 'ACTIVE';
+      out += `<rect x="-26" y="${{r - 11}}" width="52" height="15" rx="7.5" fill="#0b0f17" stroke="${{badgeCol}}" stroke-width="1" />`;
+      out += `<text x="0" y="${{r - 0.5}}" text-anchor="middle" fill="${{badgeCol}}" font-size="8.5" font-weight="700">${{fullBadge}}</text>`;
+    }}
     out += `</g>`;
   }}
 
@@ -2083,6 +2173,7 @@ function renderSwarmGraph(snap) {{
 
 function renderDagGraph(snap) {{
   const svg = document.getElementById('graph');
+  svg.setAttribute('viewBox', '0 0 960 620');
   const roomIds = Array.from(new Set([...(STATE.rooms || []).map(r => r.room_id), ...Object.keys(snap.rooms)]));
   document.getElementById('roomBar').innerHTML = roomIds.map(rid =>
     `<button onclick="openSwarmRoom('${{esc(rid)}}')">Inspect Swarm: ${{esc(rid)}} →</button>`

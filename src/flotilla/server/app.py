@@ -19,7 +19,7 @@ from flotilla.models.run import VerifierSpec
 from flotilla.run import SandboxBackend
 from flotilla.runtime.promote import promote_run_to_eval
 from flotilla.server.session import SessionManager, TurnDispatcher, project_consumer_event
-from flotilla.server.ui import render_consumer_ui
+from flotilla.server.ui import render_builder_dashboard, render_consumer_ui
 from flotilla.settings import FlotillaSettings
 from flotilla.viz.renderer import render_viz_html
 
@@ -265,6 +265,13 @@ def create_app(
     # BUILDER / OPERATOR SURFACE (full swarm internals, viz, overrides, promote)
     # =========================================================================
 
+    @api.get("/builder", response_class=HTMLResponse, include_in_schema=False)
+    @api.get("/builder/", response_class=HTMLResponse, include_in_schema=False)
+    async def builder_dashboard() -> HTMLResponse:
+        return HTMLResponse(
+            render_builder_dashboard(swarm_app, requires_auth=bool(eff_builder_key or eff_api_key))
+        )
+
     @api.get("/builder/sessions", dependencies=[Depends(_require_builder_auth)])
     async def builder_list_sessions() -> list[dict[str, Any]]:
         return [s.to_builder_dict() for s in manager.list_sessions()]
@@ -294,6 +301,7 @@ def create_app(
             target if target.is_dir() else manager.session_dir(session_id),
             live=True,
             state_url=f"/builder/sessions/{session_id}/state{qs}",
+            sessions_url=f"/builder{qs}",
             state=state,
         )
         return HTMLResponse(html)

@@ -38,6 +38,10 @@ _MAX_TOKENS_OPENAI = 16384
 
 # Approximate USD per 1M tokens (input, output) for cost attribution.
 _MODEL_PRICING: list[tuple[str, tuple[float, float]]] = [
+    ("claude-opus-5", (15.0, 75.0)),
+    ("claude-fable-5", (15.0, 75.0)),
+    ("claude-sonnet-5", (3.0, 15.0)),
+    ("claude-haiku-5", (1.0, 5.0)),
     ("claude-haiku-4-5", (1.0, 5.0)),
     ("claude-sonnet-4-6", (3.0, 15.0)),
     ("claude-sonnet-4-5", (3.0, 15.0)),
@@ -69,6 +73,7 @@ class AgentRuntimeContext:
     node_name: str | None = None
     room_id: str | None = None
     peer_name: str | None = None
+    is_leader: bool = False
     dynamic: bool = False
     can_spawn: bool = False
     can_remove: bool = False
@@ -182,11 +187,18 @@ def _system_prompt_for(rt_ctx: AgentRuntimeContext | None) -> str:
         if rt_ctx.dynamic and rt_ctx.can_spawn:
             models_desc = ", ".join(f"`{k}` ({m})" for k, m in sorted(rt_ctx.agent_models.items()))
             lines.append(
-                f"You have a live sandbox cluster budget of up to {rt_ctx.max_peers} active peers "
-                f"(available `--agent` keys: {models_desc or 'default'}). "
-                "When a problem benefits from parallel exploration, independent perspectives "
-                "across model families, computational verification, or adversarial falsification, "
-                "use `spawn_peer` to recruit focused specialists into parallel sandboxes."
+                f"You have an elastic cloud cluster budget of up to {rt_ctx.max_peers} concurrent "
+                f"independent sandboxes (available agent keys: {models_desc or 'default'}). "
+                "When a problem benefits from parallel exploration, sub-teams, independent model "
+                "families, large-scale computational search, or adversarial falsification, use "
+                "`spawn_peer` or `spawn_peers` (batch) to fan out across parallel sandboxes — "
+                "spawned peers can also spawn their own sub-specialists."
+            )
+        if not rt_ctx.is_leader:
+            lines.append(
+                "Report your findings, counterexamples, and shared scripts via `record_ledger`, "
+                "`share_file`, and `post_message` (leave `reply_user` to the room leader), then "
+                "call `finish_room` when your sub-investigation is complete."
             )
         return " ".join(lines)
 
@@ -222,7 +234,7 @@ def _canonical_tools(rt_ctx: AgentRuntimeContext | None) -> list[dict[str, Any]]
                 "name": "spawn_peer",
                 "description": (
                     "Dynamically boot a new specialist peer into its own parallel sandbox "
-                    f"container (max active peers: {rt_ctx.max_peers}). "
+                    f"container (up to {rt_ctx.max_peers} concurrent sandboxes). "
                     f"Available agent keys: {avail or 'default'}."
                 ),
                 "properties": {
@@ -240,6 +252,35 @@ def _canonical_tools(rt_ctx: AgentRuntimeContext | None) -> list[dict[str, Any]]
                     },
                 },
                 "required": ["name", "prompt"],
+            }
+        )
+        tools.append(
+            {
+                "name": "spawn_peers",
+                "description": (
+                    "Batch-spawn multiple specialist peers into independent parallel sandboxes "
+                    f"simultaneously (up to {rt_ctx.max_peers} concurrent sandboxes). "
+                    f"Available agent keys: {avail or 'default'}."
+                ),
+                "properties": {
+                    "peers": {
+                        "type": "array",
+                        "description": "List of peers to launch concurrently.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Unique peer slug."},
+                                "prompt": {"type": "string", "description": "Focused assignment."},
+                                "agent": {
+                                    "type": "string",
+                                    "description": f"Optional agent key ({avail or 'default'}).",
+                                },
+                            },
+                            "required": ["name", "prompt"],
+                        },
+                    },
+                },
+                "required": ["peers"],
             }
         )
     if rt_ctx.dynamic and rt_ctx.can_remove:
@@ -424,6 +465,10 @@ def _to_gemini_schema_prop(prop: dict[str, Any]) -> dict[str, Any]:
         out["description"] = prop["description"]
     if "items" in prop:
         out["items"] = _to_gemini_schema_prop(prop["items"])
+    if "properties" in prop:
+        out["properties"] = {k: _to_gemini_schema_prop(v) for k, v in prop["properties"].items()}
+    if "required" in prop:
+        out["required"] = list(prop["required"])
     return out
 
 
@@ -497,8 +542,9 @@ def _b64_tmp_cmd(text: str, cmd_template: str) -> str:
     """Safely pass arbitrary multi-line UTF-8 text into a container command via base64 temp file."""
     tmp = f"/tmp/.fl_{uuid.uuid4().hex[:10]}.txt"
     b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    py = f"import base64, pathlib; pathlib.Path({tmp!r}).write_bytes(base64.b64decode({b64!r}))"
     return (
-        f"python3 -c 'import base64,pathlib; pathlib.Path({tmp!r}).write_bytes(base64.b64decode({b64!r}))' "
+        f"python3 -c {shlex.quote(py)} "
         f"&& {cmd_template.format(tmp=shlex.quote(tmp))}; rc=$?; rm -f {shlex.quote(tmp)}; exit $rc"
     )
 
@@ -512,6 +558,11 @@ def _summarize_tool_call(name: str, args: dict[str, Any]) -> str:
     if name == "spawn_peer":
         ag = f" [{args['agent']}]" if args.get("agent") else ""
         return f"spawn_peer: {args.get('name', '?')}{ag}"
+    if name == "spawn_peers":
+        plist = args.get("peers") or []
+        names = ", ".join(str(p.get("name", "?")) for p in plist[:6] if isinstance(p, dict))
+        more = f" +{len(plist) - 6}" if len(plist) > 6 else ""
+        return f"spawn_peers ({len(plist)}): {names}{more}"
     if name == "remove_peer":
         return f"remove_peer: {args.get('name', '?')}"
     if name == "record_ledger":
@@ -559,6 +610,32 @@ async def _dispatch_tool(
             f"collab spawn {shlex.quote(peer)} --prompt-file {{tmp}}{agent_flag}",
         )
         timeout = 30
+    elif name == "spawn_peers":
+        raw_peers = args.get("peers") or []
+        if not isinstance(raw_peers, list) or not raw_peers:
+            return "Error: spawn_peers requires a non-empty `peers` list.", True, 2
+        parts: list[str] = []
+        for entry in raw_peers:
+            if not isinstance(entry, dict):
+                continue
+            pname = str(entry.get("name") or "").strip()
+            pprompt = str(entry.get("prompt") or "")
+            pagent = entry.get("agent")
+            if not pname:
+                continue
+            aflag = f" --agent {shlex.quote(str(pagent))}" if pagent else ""
+            parts.append(
+                "("
+                + _b64_tmp_cmd(
+                    pprompt,
+                    f"collab spawn {shlex.quote(pname)} --prompt-file {{tmp}}{aflag}",
+                )
+                + ")"
+            )
+        if not parts:
+            return "Error: spawn_peers contained no valid peers with `name`.", True, 2
+        cmd = " && ".join(parts)
+        timeout = 45
     elif name == "remove_peer":
         peer = str(args.get("name") or "").strip()
         reason = str(args.get("reason") or "removed")
@@ -707,8 +784,15 @@ class ShellToolAgent(BaseAgent):
         messages: list[dict[str, Any]] = [{"role": "user", "content": instruction}]
 
         thinking_cfg: dict[str, Any] | None = None
+        output_cfg: dict[str, Any] | None = None
         max_toks = _MAX_TOKENS_ANTHROPIC
-        if self._reasoning_effort in {"medium", "high"} and (
+        is_claude_5 = any(tag in model_id for tag in ("opus-5", "sonnet-5", "haiku-5", "fable-5"))
+        if is_claude_5:
+            if self._reasoning_effort in {"low", "medium", "high", "max"}:
+                thinking_cfg = {"type": "adaptive"}
+                output_cfg = {"effort": self._reasoning_effort}
+                max_toks = _MAX_TOKENS_ANTHROPIC_THINKING
+        elif self._reasoning_effort in {"medium", "high"} and (
             "sonnet-4" in model_id or "opus-4" in model_id
         ):
             budget = 8192 if self._reasoning_effort == "high" else 4096
@@ -725,6 +809,8 @@ class ShellToolAgent(BaseAgent):
             }
             if thinking_cfg is not None:
                 payload["thinking"] = thinking_cfg
+            if output_cfg is not None:
+                payload["output_config"] = output_cfg
 
             data = await _post_with_retry(
                 client,

@@ -953,29 +953,50 @@ class CollabBridge:
                 mode="755",
             )
 
+    def _live_peer_envs(
+        self, *, dedup_services: bool = False
+    ) -> list[tuple[CollabParticipant, ServiceEnvironment]]:
+        """Return active, non-done, non-terminated `(participant, env)` pairs for live sync."""
+        out: list[tuple[CollabParticipant, ServiceEnvironment]] = []
+        seen_services: set[str] = set()
+        for p in self.active_participants:
+            if p.name in self._done_peers:
+                continue
+            env = self.service_envs.get(p.name)
+            if env is None or getattr(env, "terminated", False):
+                continue
+            if dedup_services and env.service in seen_services:
+                continue
+            seen_services.add(env.service)
+            out.append((p, env))
+        return out
+
     async def _sync_ledger(self) -> None:
         payload = json.dumps([e.model_dump(mode="json") for e in self._ledger], indent=2).encode(
             "utf-8"
         )
         ledger_path = f"{self.container_room_dir}/ledger.json"
-        seen_services: set[str] = set()
-        for p in self.active_participants:
-            env = self.service_envs.get(p.name)
-            if env is None or env.service in seen_services:
-                continue
-            seen_services.add(env.service)
+        targets = self._live_peer_envs(dedup_services=True)
+        if not targets:
+            return
+
+        async def _push(env: ServiceEnvironment) -> None:
             with contextlib.suppress(Exception):
                 await env.upload_bytes(payload, ledger_path)
+
+        await asyncio.gather(*(_push(env) for _, env in targets))
 
     async def _sync_shared_files(self) -> None:
         if not self._shared_files:
             return
-        for p in self.active_participants:
-            env = self.service_envs.get(p.name)
-            if env is None:
-                continue
+        targets = self._live_peer_envs()
+        if not targets:
+            return
+        snapshot = list(self._shared_files.items())
+
+        async def _push_peer(p: CollabParticipant, env: ServiceEnvironment) -> None:
             delivered = self._delivered_shared.setdefault(p.name, set())
-            for fname, content in list(self._shared_files.items()):
+            for fname, content in snapshot:
                 if fname in delivered:
                     continue
                 target = f"{self.container_room_dir}/shared/{fname}"
@@ -984,6 +1005,77 @@ class CollabBridge:
                     delivered.add(fname)
                 except Exception:  # noqa: BLE001
                     continue
+
+        await asyncio.gather(*(_push_peer(p, env) for p, env in targets))
+
+    def _ingest_ledger_item(self, item: dict[str, Any]) -> bool:
+        entry_id = f"L{len(self._ledger) + 1}"
+        kind = str(item.get("kind") or "hypothesis")
+        status = str(item.get("status") or "proposed")
+        if kind == "refutation" and status == "proposed":
+            status = "verified"
+        elif kind == "dead_end" and status == "proposed":
+            status = "falsified"
+        elif kind == "subproblem" and status == "proposed":
+            status = "open"
+        refs = [str(r) for r in (item.get("refs") or []) if r]
+        entry = LedgerEntry(
+            id=entry_id,
+            ts=item.get("ts") or datetime.now(UTC).isoformat(),
+            author=str(item.get("author") or "peer"),
+            kind=kind,  # type: ignore[arg-type]
+            status=status,  # type: ignore[arg-type]
+            title=str(item.get("title") or entry_id),
+            body=str(item.get("body") or ""),
+            refs=refs,
+        )
+        self._ledger.append(entry)
+        self._last_activity_mono = time.monotonic()
+
+        # Propagate status updates to referenced claims (refutation -> falsified; verified -> verified)
+        if refs:
+            ref_set = set(refs)
+            for prev in self._ledger[:-1]:
+                if prev.id not in ref_set:
+                    continue
+                if entry.kind == "refutation":
+                    prev.status = "falsified"
+                elif entry.status == "verified" and prev.status == "proposed":
+                    prev.status = "verified"
+
+        if self._event_log is not None:
+            self._event_log.emit(
+                "ledger_entry",
+                node=self._node_name,
+                room_id=self.room_id,
+                actor=entry.author,
+                data=entry.model_dump(mode="json"),
+            )
+        return True
+
+    def _ingest_shared_item(self, item: dict[str, Any]) -> bool:
+        try:
+            fname = Path(str(item["name"])).name
+            raw = base64.b64decode(str(item["content_b64"]))
+        except Exception:  # noqa: BLE001
+            return False
+        self._shared_files[fname] = raw
+        for delivered in self._delivered_shared.values():
+            delivered.discard(fname)
+        self._last_activity_mono = time.monotonic()
+        if self._event_log is not None:
+            self._event_log.emit(
+                "file_shared",
+                node=self._node_name,
+                room_id=self.room_id,
+                actor=str(item.get("author") or "peer"),
+                data={"name": fname, "bytes": len(raw)},
+            )
+        self._append_system_message(
+            f"Peer '{item.get('author', 'peer')}' shared file `{fname}` ({len(raw)} bytes). Use `collab fetch {fname}` to inspect.",
+            tag="file_shared",
+        )
+        return True
 
     async def _drain_ledger_and_shared(self, env: ServiceEnvironment, room_dir: str) -> int:
         added = 0
@@ -1002,50 +1094,9 @@ class CollabBridge:
                     item = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                entry_id = f"L{len(self._ledger) + 1}"
-                kind = str(item.get("kind") or "hypothesis")
-                status = str(item.get("status") or "proposed")
-                if kind == "refutation" and status == "proposed":
-                    status = "verified"
-                elif kind == "dead_end" and status == "proposed":
-                    status = "falsified"
-                elif kind == "subproblem" and status == "proposed":
-                    status = "open"
-                refs = [str(r) for r in (item.get("refs") or []) if r]
-                entry = LedgerEntry(
-                    id=entry_id,
-                    ts=item.get("ts") or datetime.now(UTC).isoformat(),
-                    author=str(item.get("author") or "peer"),
-                    kind=kind,  # type: ignore[arg-type]
-                    status=status,  # type: ignore[arg-type]
-                    title=str(item.get("title") or entry_id),
-                    body=str(item.get("body") or ""),
-                    refs=refs,
-                )
-                self._ledger.append(entry)
-                ledger_changed = True
-                added += 1
-                self._last_activity_mono = time.monotonic()
-
-                # Propagate status updates to referenced claims (refutation -> falsified; verified -> verified)
-                if refs:
-                    ref_set = set(refs)
-                    for prev in self._ledger[:-1]:
-                        if prev.id not in ref_set:
-                            continue
-                        if entry.kind == "refutation":
-                            prev.status = "falsified"
-                        elif entry.status == "verified" and prev.status == "proposed":
-                            prev.status = "verified"
-
-                if self._event_log is not None:
-                    self._event_log.emit(
-                        "ledger_entry",
-                        node=self._node_name,
-                        room_id=self.room_id,
-                        actor=entry.author,
-                        data=entry.model_dump(mode="json"),
-                    )
+                if self._ingest_ledger_item(item):
+                    ledger_changed = True
+                    added += 1
 
         q_sout = shlex.quote(f"{room_dir}/shared_outbox")
         s_res = await env.exec(
@@ -1060,28 +1111,11 @@ class CollabBridge:
                     continue
                 try:
                     item = json.loads(line)
-                    fname = Path(str(item["name"])).name
-                    raw = base64.b64decode(str(item["content_b64"]))
-                except Exception:  # noqa: BLE001
+                except json.JSONDecodeError:
                     continue
-                self._shared_files[fname] = raw
-                for delivered in self._delivered_shared.values():
-                    delivered.discard(fname)
-                shared_changed = True
-                added += 1
-                self._last_activity_mono = time.monotonic()
-                if self._event_log is not None:
-                    self._event_log.emit(
-                        "file_shared",
-                        node=self._node_name,
-                        room_id=self.room_id,
-                        actor=str(item.get("author") or "peer"),
-                        data={"name": fname, "bytes": len(raw)},
-                    )
-                self._append_system_message(
-                    f"Peer '{item.get('author', 'peer')}' shared file `{fname}` ({len(raw)} bytes). Use `collab fetch {fname}` to inspect.",
-                    tag="file_shared",
-                )
+                if self._ingest_shared_item(item):
+                    shared_changed = True
+                    added += 1
 
         if ledger_changed:
             await self._sync_ledger()
@@ -1107,14 +1141,15 @@ class CollabBridge:
             indent=2,
         ).encode("utf-8")
         roster_path = f"{self.container_room_dir}/peers.json"
-        seen_services: set[str] = set()
-        for p in self.active_participants:
-            env = self.service_envs.get(p.name)
-            if env is None or env.service in seen_services:
-                continue
-            seen_services.add(env.service)
+        targets = self._live_peer_envs(dedup_services=True)
+        if not targets:
+            return
+
+        async def _push(env: ServiceEnvironment) -> None:
             with contextlib.suppress(Exception):
                 await env.upload_bytes(roster, roster_path)
+
+        await asyncio.gather(*(_push(env) for _, env in targets))
 
     def _append_system_message(self, body: str, *, to: str = "all", tag: str = "system") -> None:
         msg = CollabMessage(
@@ -1346,10 +1381,11 @@ class CollabBridge:
         if self.board.transport != "host_relay":
             return
         room_dir = self.container_room_dir
-        for participant in self.active_participants:
-            env = self.service_envs.get(participant.name)
-            if env is None:
-                continue
+        targets = self._live_peer_envs()
+        if not targets:
+            return
+
+        async def _deliver_one(participant: CollabParticipant, env: ServiceEnvironment) -> None:
             last_seq = self._delivered_seq.get(participant.name, 0)
             pending = [
                 m
@@ -1359,8 +1395,13 @@ class CollabBridge:
             ]
             for msg in pending:
                 inbox_file = f"{room_dir}/inbox/{msg.seq:06d}.json"
-                await env.upload_bytes(msg.model_dump_json().encode("utf-8"), inbox_file)
-                self._delivered_seq[participant.name] = msg.seq
+                try:
+                    await env.upload_bytes(msg.model_dump_json().encode("utf-8"), inbox_file)
+                    self._delivered_seq[participant.name] = msg.seq
+                except Exception:  # noqa: BLE001
+                    break
+
+        await asyncio.gather(*(_deliver_one(p, env) for p, env in targets))
 
     async def _drain_control_requests(
         self, env: ServiceEnvironment, room_dir: str
@@ -1575,35 +1616,72 @@ class CollabBridge:
                     await self._handle_control_request(req)
             return new_count
 
-        q_outbox = shlex.quote(f"{room_dir}/outbox")
-        drain_cmd = (
-            f"for f in {q_outbox}/*.json; do "
+        # Batched single-exec drain per container run concurrently across all live peers (scales to 50+)
+        q_room = shlex.quote(room_dir)
+        drain_dirs = "outbox ledger_outbox shared_outbox" + (
+            " control" if (process_control and self.board.dynamic) else ""
+        )
+        batch_cmd = (
+            f"for d in {drain_dirs}; do "
+            f'for f in {q_room}/"$d"/*.json; do '
             f'[ -f "$f" ] || continue; '
-            f'cat "$f"; printf "\\n"; rm -f "$f"; '
+            f'printf "__FL_%s__ " "$d"; tr "\\n" " " < "$f"; printf "\\n"; rm -f "$f"; '
+            f"done; done; "
+            f"for f in {q_room}/done/*.json; do "
+            f'[ -f "$f" ] || continue; '
+            f'printf "__FL_done__ "; tr "\\n" " " < "$f"; printf "\\n"; '
             f"done"
         )
+        live_targets = self._live_peer_envs()
+
+        async def _poll_one(
+            participant: CollabParticipant, env: ServiceEnvironment
+        ) -> tuple[CollabParticipant, ServiceEnvironment, str]:
+            try:
+                res = await env.exec(batch_cmd)
+                if res.return_code != 0:
+                    logger.warning(
+                        "CollabBridge batch drain failed on '%s' (rc=%d): %s",
+                        env.service,
+                        res.return_code,
+                        (res.stderr or res.stdout or "").strip(),
+                    )
+                    return participant, env, ""
+                return participant, env, res.stdout or ""
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("CollabBridge poll skipped on '%s': %s", env.service, exc)
+                return participant, env, ""
+
+        polled = await asyncio.gather(*(_poll_one(p, env) for p, env in live_targets))
+
         control_queue: list[ControlRequest] = []
-        for participant in active_snapshot:
-            env = self.service_envs.get(participant.name)
-            if env is None:
-                continue
-            res = await env.exec(drain_cmd)
-            if res.return_code != 0:
-                logger.warning(
-                    "CollabBridge outbox drain failed on '%s' (rc=%d): %s",
-                    env.service,
-                    res.return_code,
-                    (res.stderr or res.stdout or "").strip(),
-                )
-            else:
-                for line in (res.stdout or "").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
+        done_candidates: list[tuple[ServiceEnvironment, dict[str, Any]]] = []
+        ledger_changed = False
+        shared_changed = False
+
+        for participant, env, stdout in polled:
+            for raw_line in stdout.splitlines():
+                line = raw_line.strip()
+                if not line.startswith("__FL_") or "__ " not in line:
+                    continue
+                tag_part, payload_str = line.split("__ ", 1)
+                bucket = tag_part.removeprefix("__FL_")
+                payload_str = payload_str.strip()
+                if not payload_str:
+                    continue
+                if bucket == "control":
                     try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+                        control_queue.append(ControlRequest.model_validate_json(payload_str))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Ignoring invalid control request on '%s': %s", env.service, exc
+                        )
+                    continue
+                try:
+                    item = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    continue
+                if bucket == "outbox":
                     msg = CollabMessage(
                         seq=len(self._messages) + 1,
                         ts=item.get("ts") or datetime.now(UTC).isoformat(),
@@ -1617,18 +1695,91 @@ class CollabBridge:
                     new_count += 1
                     self._last_activity_mono = time.monotonic()
                     self._emit_message_events(msg)
+                elif bucket == "ledger_outbox":
+                    if self._ingest_ledger_item(item):
+                        ledger_changed = True
+                        new_count += 1
+                elif bucket == "shared_outbox":
+                    if self._ingest_shared_item(item):
+                        shared_changed = True
+                        new_count += 1
+                elif bucket == "done":
+                    done_candidates.append((env, item))
 
-            new_count += await self._drain_ledger_and_shared(env, room_dir)
-            await self._poll_done_markers(env, room_dir)
-            if process_control and self.board.dynamic:
-                control_queue.extend(await self._drain_control_requests(env, room_dir))
+        if done_candidates:
+            done_changed = False
+            for env, data in done_candidates:
+                if await self._process_done_item(env, room_dir, data):
+                    done_changed = True
+            if done_changed:
+                await self._sync_peers_roster()
 
-        if process_control:
-            for req in control_queue:
+        if ledger_changed:
+            await self._sync_ledger()
+            await self._sync_peers_roster()
+        if shared_changed:
+            await self._sync_shared_files()
+
+        if process_control and control_queue:
+            spawn_reqs = [r for r in control_queue if r.op == "spawn"]
+            other_reqs = [r for r in control_queue if r.op != "spawn"]
+            if spawn_reqs:
+                await asyncio.gather(*(self._handle_control_request(req) for req in spawn_reqs))
+            for req in other_reqs:
                 await self._handle_control_request(req)
 
         await self._deliver_pending_messages()
         return new_count
+
+    async def _process_done_item(
+        self, env: ServiceEnvironment, room_dir: str, data: dict[str, Any]
+    ) -> bool:
+        peer_name = str(data.get("peer", "")).strip()
+        if not peer_name or peer_name in self._done_peers:
+            return False
+        if peer_name == self.leader_name:
+            unmet: list[str] = []
+            if (
+                self.board.min_ledger_entries > 0
+                and len(self._ledger) < self.board.min_ledger_entries
+            ):
+                unmet.append(
+                    f"Research Ledger has {len(self._ledger)}/{self.board.min_ledger_entries} entries"
+                )
+            if (
+                self.board.min_peers_spawned > 0
+                and self._spawned_count < self.board.min_peers_spawned
+            ):
+                unmet.append(
+                    f"spawned {self._spawned_count}/{self.board.min_peers_spawned} specialist peers"
+                )
+            if unmet:
+                with contextlib.suppress(Exception):
+                    await env.exec(f"rm -f {shlex.quote(f'{room_dir}/done/{peer_name}.json')}")
+                self._append_system_message(
+                    "Rejected premature `done`: "
+                    + "; ".join(unmet)
+                    + ". Continue exploring, record concrete hypotheses/experiments/refutations "
+                    "in the Research Ledger, and recruit specialists before concluding.",
+                    to=peer_name,
+                    tag="done_rejected",
+                )
+                return False
+        summary = str(data.get("summary", "done"))
+        self._done_peers[peer_name] = summary
+        self._membership_events.append(
+            MembershipEvent(action="done", peer=peer_name, reason=summary)
+        )
+        if self._event_log is not None:
+            self._event_log.emit(
+                "peer_done",
+                node=self._node_name,
+                room_id=self.room_id,
+                peer=peer_name,
+                data={"summary": summary},
+            )
+        self._last_activity_mono = time.monotonic()
+        return True
 
     async def _poll_done_markers(self, env: ServiceEnvironment, room_dir: str) -> None:
         q_done = shlex.quote(f"{room_dir}/done")
@@ -1647,52 +1798,7 @@ class CollabBridge:
                 data: dict[str, Any] = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            peer_name = str(data.get("peer", "")).strip()
-            if peer_name and peer_name not in self._done_peers:
-                if peer_name == self.leader_name:
-                    unmet: list[str] = []
-                    if (
-                        self.board.min_ledger_entries > 0
-                        and len(self._ledger) < self.board.min_ledger_entries
-                    ):
-                        unmet.append(
-                            f"Research Ledger has {len(self._ledger)}/{self.board.min_ledger_entries} entries"
-                        )
-                    if (
-                        self.board.min_peers_spawned > 0
-                        and self._spawned_count < self.board.min_peers_spawned
-                    ):
-                        unmet.append(
-                            f"spawned {self._spawned_count}/{self.board.min_peers_spawned} specialist peers"
-                        )
-                    if unmet:
-                        with contextlib.suppress(Exception):
-                            await env.exec(
-                                f"rm -f {shlex.quote(f'{room_dir}/done/{peer_name}.json')}"
-                            )
-                        self._append_system_message(
-                            "Rejected premature `done`: "
-                            + "; ".join(unmet)
-                            + ". Continue exploring, record concrete hypotheses/experiments/refutations "
-                            "in the Research Ledger, and recruit specialists before concluding.",
-                            to=peer_name,
-                            tag="done_rejected",
-                        )
-                        continue
-                summary = str(data.get("summary", "done"))
-                self._done_peers[peer_name] = summary
-                self._membership_events.append(
-                    MembershipEvent(action="done", peer=peer_name, reason=summary)
-                )
-                if self._event_log is not None:
-                    self._event_log.emit(
-                        "peer_done",
-                        node=self._node_name,
-                        room_id=self.room_id,
-                        peer=peer_name,
-                        data={"summary": summary},
-                    )
-                self._last_activity_mono = time.monotonic()
+            if await self._process_done_item(env, room_dir, data):
                 changed = True
         if changed:
             await self._sync_peers_roster()

@@ -613,3 +613,67 @@ def test_shell_agent_native_swarm_tool_schemas():
     assert rec["parameters"]["properties"]["refs"]["items"]["type"] == "STRING"
     oai = _to_openai_tools(canon)
     assert all(t["type"] == "function" and "parameters" in t["function"] for t in oai)
+    assert "spawn_peers" in names
+    sp_gem = next(d for d in decls if d["name"] == "spawn_peers")
+    assert sp_gem["parameters"]["properties"]["peers"]["items"]["type"] == "OBJECT"
+
+
+def test_top_level_swarm_app_elastic_modal_and_builder_dashboard(tmp_path: Path):
+    """Top-level `swarm:` avoids nested swarm-under-swarm, skips DinD pre-boot on Modal, and renders /builder."""
+    from fastapi.testclient import TestClient
+
+    from flotilla.models.app import SwarmApp
+    from flotilla.runtime.compiler import FlotillaCompiler
+    from flotilla.server.app import create_app
+
+    app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
+    swarm_app = SwarmApp.model_validate_yaml(app_yaml)
+    assert swarm_app.swarm is not None
+    assert swarm_app.workflow is None
+    assert swarm_app.swarm.max_peers == 50
+    assert swarm_app.agents["opus"].model == "anthropic/claude-opus-5-5"
+    assert swarm_app.agents["fable"].model == "anthropic/claude-fable-5-2"
+
+    # Compiling for Modal single-seed host_relay normalizes seed service to `main` and skips DinD compose!
+    wf = swarm_app.resolve_workflow()
+    job = wf.jobs["research"]
+    assert job.swarm is not None
+    seed_with_named_svc = [job.swarm.peers[0].model_copy(update={"service": "lead"})]
+    cfg = FlotillaTaskConfig(
+        agents=wf.agents,
+        steps=[
+            FlotillaStepConfig(
+                name="research",
+                mode="swarm",
+                participants=seed_with_named_svc,
+                board=job.swarm.effective_board(),
+            )
+        ],
+    )
+    compiled = FlotillaCompiler().compile_task_config(
+        cfg, tmp_path / "compiled_modal_50", env_spec=wf.environment
+    )
+    assert not (compiled / "environment" / "docker-compose.yaml").exists()
+    assert 'service = "main"' in (compiled / "task.toml").read_text(encoding="utf-8")
+
+    # Verify `_b64_tmp_cmd` safely executes in real bash with quotes, $, LaTeX, and newlines!
+    import subprocess
+
+    from flotilla.agents.shell_agent import _b64_tmp_cmd
+
+    tricky = (
+        "Test 'single' and \"double\" quotes, $HOME, and $$\\sum_{s=1}^{83} PAF(s)^2$$.\nLine 2!"
+    )
+    cmd = _b64_tmp_cmd(tricky, "cat {tmp}")
+    proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == tricky
+
+    # Builder dashboard (`GET /builder`) renders cleanly.
+    api = create_app(swarm_app, data_dir=tmp_path / "srv_data")
+    client = TestClient(api)
+    resp = client.get("/builder")
+    assert resp.status_code == 200
+    assert "Flotilla Builder" in resp.text
+    assert "Launch New Autonomous Swarm" in resp.text
+    assert "claude-opus-5-5" in resp.text

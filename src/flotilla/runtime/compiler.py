@@ -333,10 +333,30 @@ class FlotillaCompiler:
         mark_flotilla_engine: bool = True,
     ) -> Path:
         """Materialize a `FlotillaTaskConfig` into a Harbor-valid task directory."""
+        effective_provider = (
+            (env_spec.provider if env_spec is not None else None)
+            or getattr(config.environment, "provider", None)
+            or self.settings.default_environment
+        )
         # Auto-provision standby services for dynamic swarms (`collab spawn`) when not explicit.
+        # On Modal with host_relay + single seed peer, FlotillaDagRunner boots independent
+        # elastic Modal Sandboxes lazily on demand (scaling to 50+ without DinD pre-boot).
         normalized_steps = []
         for step in config.steps:
-            if (
+            use_elastic_modal = (
+                effective_provider == "modal"
+                and step.board.transport == "host_relay"
+                and len(step.participants) == 1
+            )
+            if use_elastic_modal and step.mode in ("collab", "swarm") and step.board.dynamic:
+                # Map the single seed peer to `main` so Harbor uses fast native `_ModalDirect`
+                # (no DinD overhead) and FlotillaDagRunner spawns elastic Modal Sandboxes on demand.
+                seed = step.participants[0]
+                if seed.service != "main":
+                    step = step.model_copy(
+                        update={"participants": [seed.model_copy(update={"service": "main"})]}
+                    )
+            elif (
                 step.mode in ("collab", "swarm")
                 and step.board.dynamic
                 and not step.board.standby_services
