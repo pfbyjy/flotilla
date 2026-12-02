@@ -60,7 +60,7 @@ def _extract_planned_dag(
     if not yaml_text:
         return [], []
     try:
-        from flotilla.models.agents import AgentSpec
+        from flotilla.models.agents import AgentSpec, infer_provider
         from flotilla.models.app import SwarmApp
         from flotilla.models.workflow import Workflow, parse_input_ref
 
@@ -126,6 +126,31 @@ def _extract_planned_dag(
         swarm_room_id = (
             (job.swarm.effective_board().room_id or jid) if job.swarm is not None else None
         )
+        planned_peers: list[dict[str, Any]] = []
+        if job.swarm is not None:
+            for p in job.swarm.peers:
+                p_agent = p.agent if isinstance(p.agent, str) else None
+                p_model: str | None = None
+                p_harness: str | None = None
+                if isinstance(p.agent, str) and p.agent in wf.agents:
+                    p_model = wf.agents[p.agent].model
+                    p_harness = wf.agents[p.agent].harness
+                elif isinstance(p.agent, AgentSpec):
+                    p_model = p.agent.model
+                    p_harness = p.agent.harness
+                planned_peers.append(
+                    {
+                        "name": p.name,
+                        "agent": p_agent or p_harness,
+                        "model": p_model,
+                        "provider": infer_provider(p_model, p_harness)
+                        if (p_model or p_harness)
+                        else None,
+                        "leader": p.leader,
+                        "dynamic": False,
+                        "status": "pending",
+                    }
+                )
         planned_nodes.append(
             {
                 "name": jid,
@@ -145,6 +170,7 @@ def _extract_planned_dag(
                 "dynamic": bool(job.swarm and job.swarm.effective_board().dynamic),
                 "policy": " · ".join(policy_bits) if policy_bits else None,
                 "room_id": swarm_room_id,
+                "peers": planned_peers,
             }
         )
 
@@ -336,6 +362,7 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
                 "dynamic": bool(prev.get("dynamic", False)),
                 "policy": prev.get("policy"),
                 "room_id": prev.get("room_id"),
+                "peers": prev.get("peers", []),
             }
 
     handoffs: list[dict[str, Any]] = []
@@ -1294,15 +1321,20 @@ function renderDagGraph(snap) {{
   ).join('');
 
   const nodeList = Object.values(snap.nodes);
-  const dagProviders = Array.from(new Set(nodeList.map(n => inferProviderClient(n.model, null)).filter(Boolean)));
+  const dagProviders = Array.from(new Set([
+    ...nodeList.map(n => inferProviderClient(n.model, null)),
+    ...nodeList.flatMap(n => (n.peers || []).map(p => inferProviderClient(p.model, p.provider))),
+    ...Object.values(snap.rooms || {{}}).flatMap(r => Object.values(r.peers || {{}}).map(p => inferProviderClient(p.model, p.provider))),
+  ].filter(Boolean)));
   const provLegend = dagProviders.map(prov =>
     `<span><i class="swatch" style="background:${{PROVIDER_COLORS[prov] || '#38bdf8'}}"></i>${{esc(PROVIDER_LABELS[prov] || prov)}}</span>`
   ).join('');
+  const hasAnySwarm = nodeList.some(n => n.kind === 'swarm') || Object.keys(snap.rooms || {{}}).length > 0;
   document.getElementById('legend').innerHTML = `
     ${{provLegend}}
-    <span><i class="swatch" style="background:#22c55e"></i>Succeeded</span>
-    <span><i class="swatch" style="background:#38bdf8"></i>Running</span>
-    <span><i class="swatch" style="background:#ef4444"></i>Failed</span>
+    <span><i class="swatch" style="background:#22c55e"></i>Succeeded${{hasAnySwarm ? ' / + Spawn' : ''}}</span>
+    <span><i class="swatch" style="background:#38bdf8"></i>Running${{hasAnySwarm ? ' / Peer msg' : ''}}</span>
+    <span><i class="swatch" style="background:#ef4444"></i>Failed${{hasAnySwarm ? ' / × Remove' : ''}}</span>
     <span><i class="swatch" style="background:#f59e0b"></i>Artifact handoff</span>
   `;
 
@@ -1328,17 +1360,56 @@ function renderDagGraph(snap) {{
     const d = depth[n.name] || 0;
     (layers[d] = layers[d] || []).push(n);
   }}
+  function resolveNodePeers(n) {{
+    const rid = n.room_id || n.name;
+    const liveRoom = snap.rooms[rid] || (n.kind === 'swarm' ? Object.values(snap.rooms).find(r => r.node === n.name) : null);
+    const merged = {{}};
+    const order = [];
+    for (const p of (n.peers || [])) {{
+      merged[p.name] = {{ ...p, status: 'pending' }};
+      order.push(p.name);
+    }}
+    if (liveRoom) {{
+      for (const name of (liveRoom.peerOrder || [])) {{
+        const lp = liveRoom.peers[name];
+        if (!merged[name]) order.push(name);
+        merged[name] = {{ ...(merged[name] || {{}}), ...lp }};
+      }}
+    }}
+    return {{
+      roomId: liveRoom ? liveRoom.room_id : rid,
+      peers: order.map(name => merged[name]),
+      msgEdges: liveRoom ? (liveRoom.msgEdges || {{}}) : {{}},
+      lifecycleEdges: liveRoom ? (liveRoom.lifecycleEdges || []) : [],
+      latestMsg: liveRoom ? liveRoom.latestMsg : null,
+      msgCount: liveRoom ? (liveRoom.messages || []).length : 0,
+    }};
+  }}
+
+  function nodeDims(n) {{
+    if (n.kind === 'swarm') {{
+      const info = resolveNodePeers(n);
+      return info.peers.length > 2 ? {{ w: 292, h: 244 }} : {{ w: 284, h: 196 }};
+    }}
+    return {{ w: 196, h: 84 }};
+  }}
+
   const layerKeys = Object.keys(layers).map(Number).sort((a,b) => a - b);
   const nCols = Math.max(1, layerKeys.length);
-  const padX = 128;
-  const usableW = 960 - padX * 2;
+  const colWidths = layerKeys.map(lk => Math.max(...layers[lk].map(n => nodeDims(n).w)));
+  const totalColW = colWidths.reduce((a, b) => a + b, 0);
+  const gapCol = nCols > 1 ? Math.max(48, (920 - totalColW) / (nCols - 1)) : 0;
+  const startX = nCols === 1 ? 480 - colWidths[0] / 2 : (960 - (totalColW + gapCol * (nCols - 1))) / 2;
   const pos = {{}};
+  let curX = startX;
   layerKeys.forEach((lk, ci) => {{
     const arr = layers[lk];
-    const cx = nCols === 1 ? 480 : (padX + (usableW * ci) / (nCols - 1));
+    const cx = curX + colWidths[ci] / 2;
+    curX += colWidths[ci] + gapCol;
     const rowStep = 500 / Math.max(1, arr.length);
     arr.forEach((n, ri) => {{
-      pos[n.name] = {{ x: cx, y: 60 + ri * rowStep + rowStep * 0.5 }};
+      const d = nodeDims(n);
+      pos[n.name] = {{ x: cx, y: 56 + ri * rowStep + rowStep * 0.5, w: d.w, h: d.h }};
     }});
   }});
 
@@ -1349,6 +1420,15 @@ function renderDagGraph(snap) {{
       </marker>
       <marker id="arr-plan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+      </marker>
+      <marker id="arr-msg-mini" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+      </marker>
+      <marker id="arr-spawn-mini" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
+      </marker>
+      <marker id="arr-rm-mini" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
       </marker>
     </defs>
   `;
@@ -1369,11 +1449,10 @@ function renderDagGraph(snap) {{
     if (!edgeMap[key].artifacts.includes(art)) edgeMap[key].artifacts.push(art);
   }}
 
-  const boxW = 196, boxH = 84;
   for (const edge of Object.values(edgeMap)) {{
     const a = pos[edge.from], b = pos[edge.to];
     if (!a || !b) continue;
-    const sx = a.x + boxW / 2 + 2, sy = a.y, ex = b.x - boxW / 2 - 4, ey = b.y;
+    const sx = a.x + a.w / 2 + 2, sy = a.y, ex = b.x - b.w / 2 - 4, ey = b.y;
     const mx = (sx + ex) / 2;
     const my = (sy + ey) / 2;
     const strokeCol = edge.fired ? '#f59e0b' : '#475569';
@@ -1389,18 +1468,124 @@ function renderDagGraph(snap) {{
 
   for (const n of nodeList) {{
     const pt = pos[n.name];
+    const boxW = pt.w, boxH = pt.h;
     const st = n.liveStatus || n.status || 'pending';
     const stCol = st === 'succeeded' ? '#22c55e' : st === 'failed' ? '#ef4444' : st === 'running' ? '#38bdf8' : st === 'skipped' ? '#94a3b8' : '#64748b';
     const prov = inferProviderClient(n.model, null);
     const provCol = (prov && PROVIDER_COLORS[prov]) ? PROVIDER_COLORS[prov] : stCol;
     const selected = SELECTED_ENTITY && SELECTED_ENTITY.type === 'node' && SELECTED_ENTITY.name === n.name;
+    const stIcon = st === 'succeeded' ? '✓ ' : st === 'failed' ? '✗ ' : st === 'running' ? '● ' : st === 'skipped' ? '⊘ ' : '○ ';
+    const costShown = st === 'pending' || st === 'running' ? (n.liveCost || 0) : (n.cost_usd || 0);
+    const cardOp = st === 'pending' ? 0.8 : (st === 'skipped' ? 0.58 : 1);
+
+    if (n.kind === 'swarm') {{
+      const sinfo = resolveNodePeers(n);
+      out += `<g transform="translate(${{pt.x - boxW / 2}},${{pt.y - boxH / 2}})" style="cursor:pointer;opacity:${{cardOp}}" onclick="selectNode('${{esc(n.name)}}')">`;
+      if (selected) {{
+        out += `<rect x="-4" y="-4" width="${{boxW + 8}}" height="${{boxH + 8}}" rx="15" fill="none" stroke="#f8fafc" stroke-width="1.8" opacity="0.7" />`;
+      }}
+      out += `<rect width="${{boxW}}" height="${{boxH}}" rx="12" fill="#0d1526" stroke="${{stCol}}" stroke-width="2" stroke-dasharray="6 3" />`;
+      out += `<text x="12" y="21" fill="#f8fafc" font-size="12.5" font-weight="700">${{esc(n.name.slice(0, 20))}}</text>`;
+      out += `<g style="cursor:pointer" onclick="event.stopPropagation();openSwarmRoom('${{esc(sinfo.roomId)}}')">`;
+      out += `<rect x="${{boxW - 72}}" y="7" width="62" height="19" rx="6" fill="rgba(56,189,248,0.14)" stroke="#38bdf8" stroke-width="1" />`;
+      out += `<text x="${{boxW - 41}}" y="19.5" text-anchor="middle" fill="#7dd3fc" font-size="9.5" font-weight="700">Expand ↗</text>`;
+      out += `</g>`;
+
+      // Live mini swarm graph inside the DAG node: peers + message arrows + spawn/remove arrows!
+      const mCx = boxW / 2, mCy = boxH / 2 + 2;
+      const pPos = {{}};
+      const pCount = sinfo.peers.length;
+      const peerR = pCount > 3 ? 28 : 34;
+      sinfo.peers.forEach((p, idx) => {{
+        if (pCount === 1) {{
+          pPos[p.name] = {{ x: mCx, y: mCy }};
+        }} else if (pCount === 2) {{
+          pPos[p.name] = {{ x: mCx + (idx === 0 ? -80 : 80), y: mCy }};
+        }} else {{
+          const ang = (-Math.PI / 2) + (2 * Math.PI * idx / pCount);
+          pPos[p.name] = {{ x: mCx + 86 * Math.cos(ang), y: mCy + 56 * Math.sin(ang) }};
+        }}
+      }});
+
+      function miniEdge(a, b, bend) {{
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist, uy = dy / dist;
+        const sx = a.x + ux * (peerR + 3), sy = a.y + uy * (peerR + 3);
+        const ex = b.x - ux * (peerR + 5), ey = b.y - uy * (peerR + 5);
+        const mx = (sx + ex) / 2 - uy * bend;
+        const my = (sy + ey) / 2 + ux * bend;
+        return {{ d: `M ${{sx}} ${{sy}} Q ${{mx}} ${{my}} ${{ex}} ${{ey}}`, lx: mx, ly: my }};
+      }}
+
+      // Peer-to-peer message arrows right inside the DAG container
+      for (const [k, count] of Object.entries(sinfo.msgEdges)) {{
+        const [src, dst] = k.split('->');
+        if (!pPos[src] || !pPos[dst]) continue;
+        const isLatest = sinfo.latestMsg && sinfo.latestMsg.sender === src && (sinfo.latestMsg.to === 'all' || sinfo.latestMsg.to === dst);
+        const ep = miniEdge(pPos[src], pPos[dst], 20);
+        out += `<path d="${{ep.d}}" fill="none" stroke="${{isLatest ? '#7dd3fc' : 'rgba(56,189,248,0.65)'}}" stroke-width="${{isLatest ? 2.2 : 1.6}}" marker-end="url(#arr-msg-mini)" />`;
+        out += `<rect x="${{ep.lx - 9}}" y="${{ep.ly - 7}}" width="18" height="14" rx="7" fill="#0b0f17" stroke="#38bdf8" stroke-width="1" />`;
+        out += `<text x="${{ep.lx}}" y="${{ep.ly + 2.5}}" text-anchor="middle" fill="#bae6fd" font-size="8.5" font-family="monospace">${{count}}</text>`;
+      }}
+
+      // Dynamic + SPAWN and x REMOVE arrows right inside the DAG container
+      for (const le of sinfo.lifecycleEdges) {{
+        if (!pPos[le.from] || !pPos[le.to]) continue;
+        const isSpawn = le.kind === 'spawn';
+        const ep = miniEdge(pPos[le.from], pPos[le.to], isSpawn ? -34 : 36);
+        const col = isSpawn ? '#22c55e' : '#ef4444';
+        const mref = isSpawn ? 'url(#arr-spawn-mini)' : 'url(#arr-rm-mini)';
+        out += `<path d="${{ep.d}}" fill="none" stroke="${{col}}" stroke-width="1.8" stroke-dasharray="${{isSpawn ? '5 3' : '2.5 2.5'}}" marker-end="${{mref}}" />`;
+        out += `<rect x="${{ep.lx - 21}}" y="${{ep.ly - 7}}" width="42" height="13" rx="4" fill="#0b0f17" stroke="${{col}}" stroke-width="1" />`;
+        out += `<text x="${{ep.lx}}" y="${{ep.ly + 2}}" text-anchor="middle" fill="${{col}}" font-size="7.8" font-weight="700">${{isSpawn ? '+ SPAWN' : '× RM'}}</text>`;
+      }}
+
+      // Peer circles inside the compound swarm box
+      sinfo.peers.forEach((p, idx) => {{
+        const pp = pPos[p.name];
+        const pRemoved = p.status === 'removed';
+        const pDone = p.status === 'done';
+        const pActive = p.status === 'active';
+        const pCol = pRemoved ? '#ef4444' : providerColor(p, idx);
+        const pSel = SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer' && SELECTED_ENTITY.name === p.name;
+        const pDot = pRemoved ? '#ef4444' : pDone ? '#22c55e' : pActive ? '#38bdf8' : '#64748b';
+        const pModel = shortModel(p.model) || p.agent || 'peer';
+
+        out += `<g transform="translate(${{pp.x}},${{pp.y}})" style="cursor:pointer;opacity:${{pRemoved ? 0.52 : 1}}" onclick="event.stopPropagation();selectPeer('${{esc(sinfo.roomId)}}','${{esc(p.name)}}')">`;
+        if (p.dynamic) {{
+          out += `<circle r="${{peerR + 5}}" fill="none" stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="4 3" />`;
+        }}
+        if (pSel) {{
+          out += `<circle r="${{peerR + 8}}" fill="none" stroke="#f8fafc" stroke-width="1.6" opacity="0.8" />`;
+        }}
+        out += `<circle r="${{peerR}}" fill="#111827" stroke="${{pCol}}" stroke-width="2.2" />`;
+        if (p.leader) {{
+          out += `<rect x="-20" y="${{-peerR - 8}}" width="40" height="13" rx="6.5" fill="#f59e0b" />`;
+          out += `<text x="0" y="${{-peerR + 1}}" text-anchor="middle" fill="#0b0f17" font-size="7.5" font-weight="800">★ LEAD</text>`;
+        }} else if (p.dynamic) {{
+          out += `<rect x="-22" y="${{-peerR - 8}}" width="44" height="13" rx="6.5" fill="#0284c7" />`;
+          out += `<text x="0" y="${{-peerR + 1}}" text-anchor="middle" fill="#f8fafc" font-size="7.5" font-weight="700">SPAWN</text>`;
+        }}
+        out += `<text x="0" y="-4" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="700"${{pRemoved ? ' text-decoration="line-through"' : ''}}>${{esc(p.name.slice(0, 10))}}</text>`;
+        out += `<text x="0" y="9" text-anchor="middle" fill="${{pRemoved ? '#94a3b8' : pCol}}" font-size="7.6" font-family="monospace" font-weight="600">${{esc(pModel.slice(0, 13))}}</text>`;
+        const pBadge = pRemoved ? 'RM' : pDone ? '✓' : pActive ? '●' : '○';
+        out += `<circle cx="0" cy="${{peerR - 7}}" r="4" fill="#0b0f17" stroke="${{pDot}}" stroke-width="1.4" />`;
+        out += `<text x="0" y="${{peerR - 4.5}}" text-anchor="middle" fill="${{pDot}}" font-size="6.5" font-weight="800">${{pBadge}}</text>`;
+        out += `</g>`;
+      }});
+
+      out += `<text x="12" y="${{boxH - 10}}" fill="${{stCol}}" font-size="10" font-weight="700">${{stIcon}}${{esc(st.toUpperCase())}} · $${{Number(costShown).toFixed(4)}}</text>`;
+      if (sinfo.msgCount > 0) {{
+        out += `<text x="${{boxW - 10}}" y="${{boxH - 10}}" text-anchor="end" fill="#7dd3fc" font-size="9.5" font-family="monospace">${{sinfo.msgCount}} msgs</text>`;
+      }}
+      out += `</g>`;
+      continue;
+    }}
+
     const modelLbl = shortModel(n.model) || n.agent_name || n.kind;
     const outs = Array.from(new Set((n.outputs || []).filter(o => !o.includes('room-transcript')).map(o => o.split('/').pop())));
     const outPreview = outs.length ? '→ ' + outs.slice(0, 2).join(', ') : (n.kind || 'agent');
-    const stIcon = st === 'succeeded' ? '✓ ' : st === 'failed' ? '✗ ' : st === 'running' ? '● ' : st === 'skipped' ? '⊘ ' : '○ ';
-    const costShown = st === 'pending' || st === 'running' ? (n.liveCost || 0) : (n.cost_usd || 0);
-    const cardOp = st === 'pending' ? 0.72 : (st === 'skipped' ? 0.58 : 1);
-    const kindBadge = n.kind === 'swarm' ? 'swarm ↗' : (n.kind || 'agent');
 
     out += `<g transform="translate(${{pt.x - boxW / 2}},${{pt.y - boxH / 2}})" style="cursor:pointer;opacity:${{cardOp}}" onclick="selectNode('${{esc(n.name)}}')">`;
     if (selected) {{
@@ -1409,7 +1594,7 @@ function renderDagGraph(snap) {{
     out += `<rect width="${{boxW}}" height="${{boxH}}" rx="10" fill="#111827" stroke="${{stCol}}" stroke-width="2" />`;
     out += `<rect x="0" y="0" width="6" height="${{boxH}}" rx="3" fill="${{provCol}}" />`;
     out += `<text x="15" y="21" fill="#f8fafc" font-size="12.5" font-weight="700">${{esc(n.name.slice(0, 19))}}</text>`;
-    out += `<text x="${{boxW - 10}}" y="20" text-anchor="end" fill="${{n.kind === 'swarm' ? '#38bdf8' : '#64748b'}}" font-size="9.5" font-family="monospace">${{esc(kindBadge)}}</text>`;
+    out += `<text x="${{boxW - 10}}" y="20" text-anchor="end" fill="#64748b" font-size="9.5" font-family="monospace">${{esc(n.kind || 'agent')}}</text>`;
     out += `<text x="15" y="40" fill="${{provCol}}" font-size="10.5" font-family="monospace" font-weight="600">${{esc(modelLbl)}}</text>`;
     out += `<text x="15" y="56" fill="#94a3b8" font-size="9.5" font-family="monospace">${{esc(outPreview.slice(0, 26))}}</text>`;
     out += `<text x="15" y="73" fill="${{stCol}}" font-size="10" font-weight="700">${{stIcon}}${{esc(st.toUpperCase())}} · $${{Number(costShown).toFixed(4)}}</text>`;
