@@ -144,6 +144,7 @@ class ModalTurnDispatcher:
         self._worker_fn = worker_fn
         self._eval_fn = eval_fn
         self._call_status_cache: dict[str, tuple[float, tuple[str, str | None]]] = {{}}
+        self._last_reload_ts: float = 0.0
 
     def control_channel_for(self, session_id: str):
         return ModalQueueControlChannel(self._queue, session_id)
@@ -188,12 +189,17 @@ class ModalTurnDispatcher:
         return res
 
     def reload_storage(self) -> None:
+        now = time.monotonic()
+        if (now - self._last_reload_ts) < 2.0:
+            return
         with contextlib.suppress(Exception):
             self._vol.reload()
+            self._last_reload_ts = time.monotonic()
 
     def commit_storage(self) -> None:
         with contextlib.suppress(Exception):
             self._vol.commit()
+            self._last_reload_ts = time.monotonic()
 
 
 def _load_swarm_app():

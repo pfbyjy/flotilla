@@ -418,9 +418,10 @@ class SessionManager:
         records.sort(key=lambda r: r.updated_at, reverse=True)
         return records
 
-    def load_all_events(self, session_id: str) -> list[SwarmEvent]:
+    def load_all_events(self, session_id: str, *, reload: bool = True) -> list[SwarmEvent]:
         """Collect session master events + live in-flight turn/trial events, deduplicated."""
-        self.dispatcher.reload_storage()
+        if reload:
+            self.dispatcher.reload_storage()
         sdir = self.session_dir(session_id)
         seen: set[str] = set()
         events: list[SwarmEvent] = []
@@ -447,9 +448,12 @@ class SessionManager:
         events.sort(key=lambda e: e.ts)
         return events
 
-    def load_builder_viz_state(self, session_id: str) -> dict[str, Any]:
+    def load_builder_viz_state(
+        self, session_id: str, *, rec: SessionRecord | None = None
+    ) -> dict[str, Any]:
         """Return full internal `load_viz_state` enriched with session metadata across all turns."""
-        rec = self.load_session(session_id)
+        if rec is None:
+            rec = self.load_session(session_id)
         sdir = self.session_dir(session_id)
         target_dir = Path(rec.latest_run_dir) if rec.latest_run_dir else sdir
         if not rec.latest_run_dir:
@@ -458,8 +462,11 @@ class SessionManager:
                 turn_dirs = sorted(p for p in turns_dir.iterdir() if p.is_dir())
                 if turn_dirs:
                     target_dir = turn_dirs[-1]
-        state = load_viz_state(target_dir if target_dir.is_dir() else sdir)
-        all_events = self.load_all_events(session_id)
+        state = load_viz_state(
+            target_dir if target_dir.is_dir() else sdir,
+            include_artifacts=False,
+        )
+        all_events = self.load_all_events(session_id, reload=False)
         if len(all_events) >= len(state.get("events", [])):
             state["events"] = [ev.model_dump(mode="json") for ev in all_events]
         from flotilla.viz.renderer import (

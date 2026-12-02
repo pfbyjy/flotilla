@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -70,7 +71,36 @@ _SKIP_ARTIFACT_NAMES = {
     "events.jsonl",
     "shell_agent_trace.json",
 }
+_SKIP_ARTIFACT_DIRS = {
+    ".lake",
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "target",
+    "build",
+    "dist",
+    "peers",
+    "system",
+}
 _MAX_ARTIFACT_BYTES = 131072
+_MAX_ARTIFACTS_COLLECTED = 120
+
+
+def _shallow_glob_candidates(base: Path, rel_patterns: tuple[str, ...]) -> list[Path]:
+    """Resolve bounded shallow glob patterns without walking huge peer/build trees (e.g. `.lake`)."""
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for pat in rel_patterns:
+        for cand in sorted(base.glob(pat)):
+            if cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
 
 
 def _build_ledger_from_events(
@@ -113,7 +143,16 @@ def _build_ledger_from_events(
                     prev["status"] = "verified"
 
     if not entries and fallback_dir is not None and fallback_dir.is_dir():
-        for lpath in sorted(fallback_dir.rglob("ledger.json")):
+        for lpath in _shallow_glob_candidates(
+            fallback_dir,
+            (
+                "ledger.json",
+                "outputs/ledger.json",
+                "*/ledger.json",
+                "step_artifacts/*/ledger.json",
+                "trials/*/step_artifacts/*/ledger.json",
+            ),
+        ):
             if not lpath.is_file():
                 continue
             try:
@@ -149,42 +188,52 @@ def _collect_artifacts(
     for root, source in search_roots:
         if not root.is_dir():
             continue
-        for p in sorted(root.rglob("*")):
-            if not p.is_file():
-                continue
-            if (
-                p.name in _SKIP_ARTIFACT_NAMES
-                or p.name.endswith("_ledger.json")
-                or p.name.startswith(".")
-            ):
-                continue
-            if p.suffix.lower() not in _TEXT_ARTIFACT_EXTS:
-                continue
-            try:
-                rel = p.relative_to(root).as_posix()
-            except ValueError:
-                rel = p.name
-            key = f"shared/{rel}" if source == "shared" else rel
-            if key in found:
-                continue
-            try:
-                raw = p.read_bytes()
-            except OSError:
-                continue
-            sig = (len(raw), raw[:512].decode("utf-8", errors="ignore"))
-            if sig in seen_content:
-                continue
-            seen_content.add(sig)
-            truncated = len(raw) > _MAX_ARTIFACT_BYTES
-            text = raw[:_MAX_ARTIFACT_BYTES].decode("utf-8", errors="replace")
-            found[key] = {
-                "name": key,
-                "source": source,
-                "ext": p.suffix.lower(),
-                "size": len(raw),
-                "truncated": truncated,
-                "content": text,
-            }
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d not in _SKIP_ARTIFACT_DIRS
+            )
+            cur_dir = Path(dirpath)
+            for fname in sorted(filenames):
+                if len(found) >= _MAX_ARTIFACTS_COLLECTED:
+                    break
+                p = cur_dir / fname
+                if (
+                    fname in _SKIP_ARTIFACT_NAMES
+                    or fname.endswith("_ledger.json")
+                    or fname.startswith(".")
+                ):
+                    continue
+                if p.suffix.lower() not in _TEXT_ARTIFACT_EXTS:
+                    continue
+                try:
+                    rel = p.relative_to(root).as_posix()
+                except ValueError:
+                    rel = fname
+                key = f"shared/{rel}" if source == "shared" else rel
+                if key in found:
+                    continue
+                try:
+                    file_size = p.stat().st_size
+                    with p.open("rb") as fh:
+                        raw = fh.read(_MAX_ARTIFACT_BYTES + 1)
+                except OSError:
+                    continue
+                sig = (file_size, raw[:512].decode("utf-8", errors="ignore"))
+                if sig in seen_content:
+                    continue
+                seen_content.add(sig)
+                truncated = file_size > _MAX_ARTIFACT_BYTES or len(raw) > _MAX_ARTIFACT_BYTES
+                text = raw[:_MAX_ARTIFACT_BYTES].decode("utf-8", errors="replace")
+                found[key] = {
+                    "name": key,
+                    "source": source,
+                    "ext": p.suffix.lower(),
+                    "size": file_size,
+                    "truncated": truncated,
+                    "content": text,
+                }
+            if len(found) >= _MAX_ARTIFACTS_COLLECTED:
+                break
     return sorted(found.values(), key=_artifact_sort_key)
 
 
@@ -273,7 +322,14 @@ def _build_forum_from_events(
         and fallback_dir is not None
         and fallback_dir.is_dir()
     ):
-        for cand in sorted(fallback_dir.rglob("system/forum")):
+        for cand in _shallow_glob_candidates(
+            fallback_dir,
+            (
+                "system/forum",
+                "step_artifacts/*/system/forum",
+                "trials/*/step_artifacts/*/system/forum",
+            ),
+        ):
             if cand.is_dir() and any(
                 (cand / f).is_file()
                 for f in ("topics.jsonl", "posts.jsonl", "agents.json", "bounties.jsonl")
@@ -318,7 +374,15 @@ def _extract_available_agents(yaml_text: str | None) -> list[dict[str, str]]:
 def _discover_transcripts(run_dir: Path) -> list[Path]:
     found: list[Path] = []
     seen_real: set[Path] = set()
-    for candidate in sorted(run_dir.rglob("room-transcript.json")):
+    for candidate in _shallow_glob_candidates(
+        run_dir,
+        (
+            "room-transcript.json",
+            "*/room-transcript.json",
+            "step_artifacts/*/room-transcript.json",
+            "trials/*/step_artifacts/*/room-transcript.json",
+        ),
+    ):
         if not candidate.is_file():
             continue
         real = candidate.resolve()
@@ -590,7 +654,11 @@ def _synthesize_events_from_transcript(
     return out
 
 
-def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
+def load_viz_state(
+    run_dir: Path | str,
+    *,
+    include_artifacts: bool = True,
+) -> dict[str, Any]:
     """Load complete manifest, live/recorded events, workflow nodes, and swarm rooms."""
     rdir = Path(run_dir).resolve()
     manifest_path = rdir / "run-manifest.json"
@@ -816,16 +884,18 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
     ledger_entries = _build_ledger_from_events(events, fallback_dir=rdir)
     forum_state = _build_forum_from_events(events, fallback_dir=rdir)
     available_agents = _extract_available_agents(workflow_yaml)
-    artifact_roots: list[tuple[Path, str]] = [
-        (rdir / "outputs", "output"),
-    ]
-    trials_dir = rdir / "trials"
-    if trials_dir.is_dir():
-        for shared_dir in sorted(trials_dir.glob("*/step_artifacts/*/shared")):
-            artifact_roots.append((shared_dir, "shared"))
-        for step_dir in sorted(trials_dir.glob("*/step_artifacts/*")):
-            artifact_roots.append((step_dir, "artifact"))
-    artifacts = _collect_artifacts(artifact_roots)
+    artifacts: list[dict[str, Any]] = []
+    if include_artifacts:
+        artifact_roots: list[tuple[Path, str]] = [
+            (rdir / "outputs", "output"),
+        ]
+        trials_dir = rdir / "trials"
+        if trials_dir.is_dir():
+            for shared_dir in sorted(trials_dir.glob("*/step_artifacts/*/shared")):
+                artifact_roots.append((shared_dir, "shared"))
+            for step_dir in sorted(trials_dir.glob("*/step_artifacts/*")):
+                artifact_roots.append((step_dir, "artifact"))
+        artifacts = _collect_artifacts(artifact_roots)
 
     return {
         "run_id": manifest.run_id if manifest is not None else rdir.name,
@@ -1037,28 +1107,34 @@ def render_viz_html(
   button.btn-primary:hover {{ background: #ffffff; border-color: #ffffff; color: #09090b; }}
   .ico {{ display: inline-flex; align-items: center; vertical-align: -2px; flex-shrink: 0; }}
 
-  /* Slim timeline scrubber */
-  .scrubber {{
-    height: 36px; flex-shrink: 0;
-    display: flex; align-items: center; gap: 8px; padding: 0 14px;
-    background: var(--bg); border-bottom: 1px solid var(--border);
+  /* Slim bottom replay transport (reclaims 36px of top chrome!) */
+  .transport {{
+    height: 32px; flex-shrink: 0;
+    display: flex; align-items: center; gap: 8px; padding: 0 12px;
+    background: #0b0b0e; border-top: 1px solid var(--border);
   }}
-  .scrubber button {{
-    background: transparent; border: 1px solid transparent; padding: 3px 7px;
-    font-size: 11px; color: var(--muted2); border-radius: 6px;
+  .transport button {{
+    background: transparent; border: 1px solid transparent; padding: 2px 7px;
+    font-size: 11px; color: var(--muted2); border-radius: 5px;
   }}
-  .scrubber button:hover {{ background: var(--panel2); border-color: var(--border); color: var(--text); }}
-  .scrubber input[type=range] {{
+  .transport button:hover {{ background: var(--panel2); border-color: var(--border); color: var(--text); }}
+  .transport button.btn-live-return {{
+    background: #f4f4f5; color: #09090b; border-color: #f4f4f5; font-weight: 600;
+    padding: 2px 9px; border-radius: 999px; font-size: 10.5px; display: none;
+  }}
+  .transport button.btn-live-return.show {{ display: inline-flex; align-items: center; gap: 4px; }}
+  .transport button.btn-live-return:hover {{ background: #ffffff; color: #09090b; }}
+  .transport input[type=range] {{
     flex: 1; -webkit-appearance: none; appearance: none; height: 3px;
-    background: rgba(255,255,255,.14); border-radius: 999px; cursor: pointer; outline: none;
+    background: rgba(255,255,255,.13); border-radius: 999px; cursor: pointer; outline: none;
   }}
-  .scrubber input[type=range]::-webkit-slider-thumb {{
-    -webkit-appearance: none; appearance: none; width: 11px; height: 11px;
+  .transport input[type=range]::-webkit-slider-thumb {{
+    -webkit-appearance: none; appearance: none; width: 10px; height: 10px;
     border-radius: 50%; background: #f4f4f5; border: 2px solid #09090b;
     box-shadow: 0 0 0 1px rgba(255,255,255,.35); cursor: pointer;
   }}
-  .scrubber input[type=range]::-moz-range-thumb {{
-    width: 11px; height: 11px; border-radius: 50%; background: #f4f4f5;
+  .transport input[type=range]::-moz-range-thumb {{
+    width: 10px; height: 10px; border-radius: 50%; background: #f4f4f5;
     border: 2px solid #09090b; cursor: pointer;
   }}
   .link-toggle {{
@@ -1066,14 +1142,14 @@ def render_viz_html(
     font-size: 11.5px; color: var(--muted2); cursor: pointer; font-weight: 500;
   }}
   .link-toggle:hover {{ background: var(--hover); color: var(--text); border: 0; }}
-  .scrubber .banner {{
-    max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    color: var(--muted); font-family: var(--mono); font-size: 11px;
+  .transport .banner {{
+    max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--muted); font-family: var(--mono); font-size: 10.5px;
   }}
 
   /* Main split workspace with collapsible right rail */
   .main {{
-    flex: 1; display: grid; grid-template-columns: 1fr 370px; min-height: 0;
+    flex: 1; display: grid; grid-template-columns: 1fr 360px; min-height: 0;
     transition: grid-template-columns .18s ease;
   }}
   .main.sidebar-collapsed {{ grid-template-columns: 1fr 0px; }}
@@ -1082,25 +1158,37 @@ def render_viz_html(
   /* Graph canvas */
   .canvas-wrap {{
     position: relative; overflow: hidden; background-color: var(--bg);
-    background-image: radial-gradient(rgba(255,255,255,.06) 1px, transparent 1px);
+    background-image: radial-gradient(rgba(255,255,255,.055) 1px, transparent 1px);
     background-size: 24px 24px;
   }}
   svg {{ width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }}
   svg.panning {{ cursor: grabbing; }}
-  svg.graph-focus .g-edge {{ opacity: 0.05 !important; transition: opacity .15s; }}
-  svg.graph-focus .g-node {{ opacity: 0.30 !important; transition: opacity .15s; }}
+  svg.graph-focus .g-edge {{ opacity: 0.04 !important; transition: opacity .15s; }}
+  svg.graph-focus .g-node {{ opacity: 0.26 !important; transition: opacity .15s; }}
   svg.graph-focus .g-edge.is-lit {{ opacity: 0.96 !important; }}
-  svg.graph-focus path.g-edge.is-lit {{ stroke-width: 2.2px; }}
+  svg.graph-focus path.g-edge.is-lit {{ stroke-width: 2.1px; }}
   svg.graph-focus .g-node.is-lit {{ opacity: 1 !important; }}
-  .g-edge, .g-node {{ transition: opacity .15s; }}
+  .g-edge, .g-node {{ transition: opacity .15s; outline: none; }}
+  .g-node:focus-visible rect.node-card {{ stroke: #f4f4f5; stroke-width: 1.6px; }}
 
   .room-bar {{
-    position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; z-index: 5; flex-wrap: wrap;
+    position: absolute; top: 12px; left: 12px; display: flex; align-items: center; gap: 6px; z-index: 5; flex-wrap: wrap;
   }}
   .room-bar button {{
-    background: rgba(14,15,18,.82); backdrop-filter: blur(10px);
+    background: rgba(14,15,18,.84); backdrop-filter: blur(10px);
     border: 1px solid var(--border); font-size: 11.5px; padding: 4px 10px;
   }}
+  .seg-pill {{
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    background: rgba(14,15,18,.86); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 8px;
+  }}
+  .seg-pill button {{
+    background: transparent; border: 0; padding: 3px 9px; font-size: 11px;
+    color: var(--muted2); border-radius: 6px; backdrop-filter: none;
+  }}
+  .seg-pill button:hover {{ color: var(--text); background: rgba(255,255,255,.05); border: 0; }}
+  .seg-pill button.active {{ background: var(--hover); color: var(--text); font-weight: 600; border: 0; }}
   .zoom-bar {{
     position: absolute; top: 12px; right: 12px; display: flex; align-items: center; gap: 2px; z-index: 5;
     background: rgba(14,15,18,.84); backdrop-filter: blur(12px);
@@ -1118,22 +1206,43 @@ def render_viz_html(
     position: absolute; bottom: 12px; left: 12px; display: flex; gap: 12px; flex-wrap: wrap;
     background: rgba(14,15,18,.84); backdrop-filter: blur(12px);
     border: 1px solid var(--border); border-radius: 9px;
-    padding: 6px 12px; font-size: 11px; color: var(--muted2);
+    padding: 5px 11px; font-size: 10.5px; color: var(--muted2);
   }}
   .legend span {{ display: inline-flex; align-items: center; gap: 5px; }}
-  .swatch {{ width: 8px; height: 8px; border-radius: 50%; display: inline-block; }}
-  .legend-arrow {{ display: inline-flex; align-items: center; width: 20px; height: 10px; }}
+  .swatch {{ width: 7px; height: 7px; border-radius: 50%; display: inline-block; }}
+  .legend-arrow {{ display: inline-flex; align-items: center; width: 18px; height: 10px; }}
 
-  /* Right Sidebar — calm, structured Inspector + Activity + Composer */
+  /* Pinned floating inspector card when sidebar is collapsed */
+  .pinned-card {{
+    display: none; position: absolute; bottom: 12px; right: 12px; z-index: 15;
+    width: 320px; max-width: calc(100% - 24px);
+    background: rgba(14,15,18,.95); border: 1px solid var(--border-strong);
+    border-radius: 12px; padding: 12px 14px;
+    box-shadow: 0 20px 52px rgba(0,0,0,.72); backdrop-filter: blur(14px);
+  }}
+  .pinned-card.open {{ display: block; }}
+
+  /* Right Sidebar — CSS grid rows: collapsible Inspector + Activity header + scrollable stream + composer */
   .sidebar {{
     background: var(--panel); border-left: 1px solid var(--border);
-    display: flex; flex-direction: column; min-height: 0;
+    display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; min-height: 0;
   }}
   .inspector {{
-    padding: 13px 14px; border-bottom: 1px solid var(--border); max-height: 36%; overflow-y: auto;
+    padding: 10px 13px; border-bottom: 1px solid var(--border); max-height: 270px; overflow-y: auto;
+  }}
+  .inspector.compact-usage {{ padding: 0; overflow: visible; }}
+  .usage-toggle {{
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 13px; background: transparent; border: 0; border-radius: 0;
+    color: var(--muted2); font-size: 11.5px; cursor: pointer; text-align: left;
+  }}
+  .usage-toggle:hover {{ background: rgba(255,255,255,.025); color: var(--text); border: 0; }}
+  .usage-body {{ padding: 0 13px 10px; border-top: 1px solid rgba(255,255,255,.04); }}
+  .inspector-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;
   }}
   .inspector h3 {{
-    margin: 0 0 9px; font-size: 11px; text-transform: uppercase; letter-spacing: .07em;
+    margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .07em;
     color: var(--muted); font-weight: 600;
   }}
   .usage-row {{
@@ -1144,7 +1253,7 @@ def render_viz_html(
   .usage-model {{ font-family: var(--mono); color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
   .usage-vals {{ font-family: var(--mono); color: var(--muted2); white-space: nowrap; font-size: 11px; }}
   .usage-vals strong {{ color: var(--text); font-weight: 600; }}
-  .kv {{ display: grid; grid-template-columns: 88px 1fr; gap: 5px 10px; font-size: 12px; }}
+  .kv {{ display: grid; grid-template-columns: 78px 1fr; gap: 4px 10px; font-size: 12px; }}
   .kv .k {{ color: var(--muted); font-size: 11.5px; }}
   .kv .v {{ color: var(--text2); word-break: break-word; font-family: var(--mono); font-size: 11px; }}
 
@@ -1306,19 +1415,26 @@ def render_viz_html(
   .md-math-block.katex-done, .md-math-inline.katex-done {{ font-family: inherit; }}
   .md-math-inline {{ color: var(--text); font-family: var(--mono); font-size: .92em; }}
 
-  /* Research Ledger — calm, editorial Linear/Stripe feel */
-  .ledger-shell {{ max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }}
+  /* Research Ledger — unified interactive Bento stat/filter strip */
+  .ledger-shell {{ max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
   .ledger-hero {{
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
   }}
   .ledger-stat {{
-    padding: 13px 16px; display: flex; flex-direction: column; gap: 4px;
-    border-right: 1px solid var(--border);
+    padding: 12px 16px; display: flex; flex-direction: column; gap: 3px; text-align: left;
+    border: 0; border-right: 1px solid var(--border); border-top: 2px solid transparent;
+    border-radius: 0; background: transparent; cursor: pointer;
+    transition: background .12s, border-top-color .12s;
   }}
   .ledger-stat:last-child {{ border-right: 0; }}
+  .ledger-stat:hover {{ background: rgba(255,255,255,.025); border-right-color: var(--border); }}
+  .ledger-stat.active {{ background: var(--panel2); border-top-color: var(--text); }}
+  .ledger-stat.active.st-v {{ border-top-color: var(--green); }}
+  .ledger-stat.active.st-f {{ border-top-color: var(--red); }}
+  .ledger-stat.active.st-a {{ border-top-color: var(--accent); }}
   .ledger-stat .ls-lbl {{ font-size: 11px; color: var(--muted); font-weight: 500; }}
-  .ledger-stat .ls-val {{ font-size: 22px; font-weight: 600; font-family: var(--mono); letter-spacing: -.03em; line-height: 1.1; }}
+  .ledger-stat .ls-val {{ font-size: 21px; font-weight: 600; font-family: var(--mono); letter-spacing: -.03em; line-height: 1.15; }}
   .ledger-progress {{
     height: 3px; border-radius: 999px; background: rgba(255,255,255,.06); overflow: hidden; display: flex; gap: 1px;
   }}
@@ -1561,29 +1677,26 @@ def render_viz_html(
   .online-dot.done {{ background: var(--accent); }}
   .online-dot.removed {{ background: var(--red); }}
 
-  /* Agent Profile & Wall — understated X / Linear profile */
-  .wall-shell {{ max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  /* Agent Profile & Wall — compact editorial identity header */
+  .wall-shell {{ max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }}
   .wall-card {{
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
   }}
-  .wall-banner {{
-    height: 68px;
-    background: radial-gradient(ellipse at 20% 0%, rgba(255,255,255,.07), transparent 65%), #111217;
-    border-bottom: 1px solid var(--border); padding: 12px 16px;
-    display: flex; align-items: flex-start; justify-content: space-between;
+  .wall-topbar {{
+    padding: 9px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(255,255,255,.015);
   }}
-  .wall-banner button {{
-    background: rgba(9,9,11,.65); backdrop-filter: blur(8px); font-size: 11.5px; padding: 4px 10px;
+  .wall-topbar button {{ background: transparent; border-color: var(--border); font-size: 11.5px; padding: 3px 9px; }}
+  .wall-profile-body {{ padding: 16px 20px 14px; }}
+  .wall-id-row {{
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   }}
-  .wall-profile-body {{ padding: 0 20px 18px; }}
-  .wall-top-row {{
-    display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
-    margin-top: -26px; margin-bottom: 12px; flex-wrap: wrap;
-  }}
+  .wall-id-left {{ display: flex; align-items: center; gap: 12px; min-width: 0; }}
   .wall-avatar {{
-    width: 54px; height: 54px; border-radius: 50%; font-size: 17px; font-weight: 700;
-    display: flex; align-items: center; justify-content: center; position: relative;
-    border: 3px solid var(--panel); box-shadow: 0 4px 16px rgba(0,0,0,.5);
+    width: 44px; height: 44px; border-radius: 50%; font-size: 15px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; position: relative; flex-shrink: 0;
+    border: 1.5px solid rgba(255,255,255,.16);
   }}
   .wall-lineage {{
     margin-top: 8px; font-size: 12px; color: var(--muted);
@@ -1683,13 +1796,38 @@ def render_viz_html(
   .live-toast {{ font-size: 11px; color: var(--green); min-height: 14px; }}
   .live-toast.err {{ color: var(--red); }}
   .float-toast {{
-    display: none; position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 60;
+    display: none; position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); z-index: 60;
     padding: 8px 14px; border-radius: 999px; font-size: 12px; font-weight: 500;
     background: rgba(14,15,18,.95); color: #6ee7b7; border: 1px solid rgba(52,211,153,.35);
     box-shadow: 0 12px 36px rgba(0,0,0,.6); backdrop-filter: blur(12px); pointer-events: none;
   }}
   .float-toast.open {{ display: inline-flex; align-items: center; gap: 6px; }}
   .float-toast.err {{ color: #fda4af; border-color: rgba(251,113,133,.4); }}
+  .replay-lock {{
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 8px;
+    background: rgba(251,191,36,.08); border: 1px solid rgba(251,191,36,.24);
+    font-size: 11.5px; color: #fde68a;
+  }}
+  .replay-lock.open {{ display: flex; }}
+
+  /* Responsive remote / tablet / phone support */
+  @media (max-width: 920px) {{
+    header {{ grid-template-columns: auto minmax(0, 1fr) auto; padding: 0 10px; gap: 8px; }}
+    .brand #runTitle {{ max-width: 110px; }}
+    .tabs {{ overflow-x: auto; max-width: 100%; }}
+    .header-right .metrics {{ display: none; }}
+    .main {{ grid-template-columns: 1fr 0px; }}
+    .main:not(.sidebar-collapsed) .sidebar {{
+      display: grid; position: fixed; top: 52px; right: 0; bottom: 32px;
+      width: min(360px, 92vw); z-index: 35; box-shadow: -16px 0 48px rgba(0,0,0,.78);
+    }}
+    .panel-scroll {{ padding: 14px 12px; }}
+    .dm-shell {{ grid-template-columns: 1fr; grid-template-rows: 190px 1fr; }}
+    .dm-rail {{ border-right: 0; border-bottom: 1px solid var(--border); }}
+    .ledger-hero {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    .transport .banner {{ display: none; }}
+  }}
 </style>
 </head>
 <body>
@@ -1716,15 +1854,6 @@ def render_viz_html(
   </div>
 </header>
 
-<div class="scrubber">
-  <button id="btnPlay" onclick="togglePlay()" title="Play / Pause (Space)">▶ Play</button>
-  <button onclick="stepBy(-1)" title="Previous event (←)">‹</button>
-  <button onclick="stepBy(1)" title="Next event (→)">›</button>
-  <input id="slider" type="range" min="0" max="0" value="0" oninput="onScrub(this.value)" />
-  <span id="stepCounter" style="font-family:var(--mono);font-size:11px;color:var(--muted2);min-width:74px;text-align:right">0 / 0</span>
-  <span id="stepBanner" class="banner"></span>
-</div>
-
 <div class="main" id="mainLayout">
   <div class="canvas-wrap">
     <div class="room-bar" id="roomBar"></div>
@@ -1736,6 +1865,7 @@ def render_viz_html(
     </div>
     <svg id="graph" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="hover-card" id="nodeHoverCard"></div>
+    <div class="pinned-card" id="pinnedCard"></div>
     <div class="legend" id="legend"></div>
 
     <div class="overlay-panel" id="forumPanel">
@@ -1802,6 +1932,11 @@ def render_viz_html(
     </div>
     <div class="feed" id="feed"></div>
     <div class="live-bar" id="liveBar" style="display:none">
+      <div class="replay-lock" id="replayLock">
+        <span id="replayLockText">Replaying history</span>
+        <button class="btn-primary" style="padding:3px 9px;font-size:11px" onclick="returnToLive()">Return to live</button>
+      </div>
+      <div id="liveComposerWrap" style="display:flex;flex-direction:column;gap:7px">
       <div class="spawn-drawer" id="spawnDrawer">
         <div style="display:flex;gap:6px">
           <input id="spawnName" placeholder="peer slug (e.g. falsifier-2)" style="flex:1" />
@@ -1828,10 +1963,21 @@ def render_viz_html(
         <input id="steerInput" placeholder="Message or steer the swarm live..." onkeydown="if(event.key==='Enter' && !event.shiftKey){{event.preventDefault();sendLiveMessage();}}" />
         <button class="btn-primary" id="btnSendSteer" onclick="sendLiveMessage()">Send</button>
       </div>
+      </div>
       <div class="live-toast" id="liveToast"></div>
     </div>
   </aside>
 </div>
+
+<footer class="transport">
+  <button id="btnPlay" onclick="togglePlay()" title="Play / Pause (Space)">▶ Play</button>
+  <button onclick="stepBy(-1)" title="Previous event (←)">‹</button>
+  <button onclick="stepBy(1)" title="Next event (→)">›</button>
+  <input id="slider" type="range" min="0" max="0" value="0" oninput="onScrub(this.value)" />
+  <span id="stepCounter" style="font-family:var(--mono);font-size:10.5px;color:var(--muted2);min-width:72px;text-align:right">0 / 0</span>
+  <span id="stepBanner" class="banner"></span>
+  <button id="btnReturnLive" class="btn-live-return" onclick="returnToLive()">Return to live</button>
+</footer>
 
 <div class="float-toast" id="floatToast"></div>
 <div class="modal-backdrop" id="readerModal" onclick="if(event.target===this) closeReader()">
@@ -1865,7 +2011,11 @@ let TIMELINE_FILTER = 'all';
 let WALL_PEER = null;
 let WALL_SUBTAB = 'posts';
 let WALL_SHOW_ALL_CHILDREN = false;
-let SIDEBAR_OPEN = true;
+let SIDEBAR_OPEN = (typeof window !== 'undefined' ? window.innerWidth >= 920 : true);
+let GRAPH_LAYOUT = 'tree';
+let COLLAPSED_LEAF_GROUPS = new Set();
+let USAGE_EXPANDED = false;
+let NAV_HISTORY = [];
 let SELECTED_DM_KEY = null;
 let GROUP_DM_OPEN = false;
 let YAML_MODE = 'app';
@@ -1954,7 +2104,7 @@ function initGraphPanZoom() {{
   svg.addEventListener('pointerdown', (e) => {{
     if (CURRENT_VIEW !== 'graph' || e.button !== 0) return;
     if (e.target.closest && e.target.closest('g[onclick]')) return;
-    PAN_DRAG = {{ x: e.clientX, y: e.clientY, camX: CAM.x, camY: CAM.y }};
+    PAN_DRAG = {{ x: e.clientX, y: e.clientY, camX: CAM.x, camY: CAM.y, moved: false }};
     svg.classList.add('panning');
     try {{ svg.setPointerCapture(e.pointerId); }} catch (_err) {{}}
   }});
@@ -1963,8 +2113,11 @@ function initGraphPanZoom() {{
     if (!PAN_DRAG) return;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const dx = (e.clientX - PAN_DRAG.x) * (CAM.w / rect.width);
-    const dy = (e.clientY - PAN_DRAG.y) * (CAM.h / rect.height);
+    const rawDx = e.clientX - PAN_DRAG.x;
+    const rawDy = e.clientY - PAN_DRAG.y;
+    if (Math.hypot(rawDx, rawDy) > 3) PAN_DRAG.moved = true;
+    const dx = rawDx * (CAM.w / rect.width);
+    const dy = rawDy * (CAM.h / rect.height);
     CAM.x = PAN_DRAG.camX - dx;
     CAM.y = PAN_DRAG.camY - dy;
     CAM.moved = true;
@@ -1973,9 +2126,11 @@ function initGraphPanZoom() {{
 
   function endPan(e) {{
     if (!PAN_DRAG) return;
+    const wasClick = !PAN_DRAG.moved;
     PAN_DRAG = null;
     svg.classList.remove('panning');
     try {{ svg.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+    if (wasClick && SELECTED_ENTITY) clearSelection();
   }}
   svg.addEventListener('pointerup', endPan);
   svg.addEventListener('pointercancel', endPan);
@@ -2065,12 +2220,93 @@ function tintedAvStyle(hex) {{
   return `background:${{c}}22;color:${{c}};border-color:${{c}}55`;
 }}
 
-function toggleSidebar() {{
-  SIDEBAR_OPEN = !SIDEBAR_OPEN;
+function applySidebarState() {{
   const main = document.getElementById('mainLayout');
   const btn = document.getElementById('btnToggleSidebar');
   if (main) main.classList.toggle('sidebar-collapsed', !SIDEBAR_OPEN);
   if (btn) btn.classList.toggle('active', SIDEBAR_OPEN);
+}}
+
+function toggleSidebar() {{
+  SIDEBAR_OPEN = !SIDEBAR_OPEN;
+  applySidebarState();
+  if (LAST_SNAP) renderInspector(LAST_SNAP);
+}}
+
+function setGraphLayout(mode) {{
+  GRAPH_LAYOUT = mode === 'radial' ? 'radial' : 'tree';
+  CAM.moved = false;
+  render();
+}}
+
+function toggleLeafGroup(parentName) {{
+  if (COLLAPSED_LEAF_GROUPS.has(parentName)) COLLAPSED_LEAF_GROUPS.delete(parentName);
+  else COLLAPSED_LEAF_GROUPS.add(parentName);
+  CAM.moved = false;
+  render();
+}}
+
+function toggleUsageExpanded() {{
+  USAGE_EXPANDED = !USAGE_EXPANDED;
+  if (LAST_SNAP) renderInspector(LAST_SNAP);
+}}
+
+function clearSelection() {{
+  SELECTED_ENTITY = null;
+  HOVER_TARGET = null;
+  applyGraphFocus(null);
+  if (LAST_SNAP) {{
+    renderInspector(LAST_SNAP);
+    if (CURRENT_VIEW === 'graph') render();
+  }}
+}}
+
+function returnToLive() {{
+  if (PLAY_TIMER) {{
+    clearInterval(PLAY_TIMER);
+    PLAY_TIMER = null;
+    const btn = document.getElementById('btnPlay');
+    if (btn) btn.textContent = '▶ Play';
+  }}
+  CURSOR = (STATE.events || []).length;
+  PINNED_END = true;
+  render(true);
+}}
+
+function _activePanelScrollTop() {{
+  const id = CURRENT_VIEW === 'forum' ? 'forumBody' : (CURRENT_VIEW === 'ledger' ? 'ledgerBody' : null);
+  const el = id ? document.getElementById(id) : null;
+  return el ? el.scrollTop : 0;
+}}
+
+function pushNavHistory() {{
+  NAV_HISTORY.push({{
+    view: CURRENT_VIEW,
+    forumSubtab: FORUM_SUBTAB,
+    wallPeer: WALL_PEER,
+    wallSubtab: WALL_SUBTAB,
+    dmKey: SELECTED_DM_KEY,
+    scrollTop: _activePanelScrollTop(),
+  }});
+  if (NAV_HISTORY.length > 24) NAV_HISTORY.shift();
+}}
+
+function goNavBack() {{
+  if (NAV_HISTORY.length === 0) {{
+    setForumSubtab('timeline');
+    return;
+  }}
+  const prev = NAV_HISTORY.pop();
+  FORUM_SUBTAB = prev.forumSubtab || 'timeline';
+  WALL_PEER = prev.wallPeer || null;
+  WALL_SUBTAB = prev.wallSubtab || 'posts';
+  SELECTED_DM_KEY = prev.dmKey || null;
+  setView(prev.view || 'forum');
+  setTimeout(() => {{
+    const id = CURRENT_VIEW === 'forum' ? 'forumBody' : (CURRENT_VIEW === 'ledger' ? 'ledgerBody' : null);
+    const el = id ? document.getElementById(id) : null;
+    if (el) el.scrollTop = prev.scrollTop || 0;
+  }}, 30);
 }}
 
 function toggleWallChildren() {{
@@ -2363,6 +2599,9 @@ function openAgentWall(username, wallTab) {{
   if (!username) return;
   const clean = String(username).replace(/^@/, '').trim();
   if (!clean || clean.toLowerCase() === 'all') return;
+  if (CURRENT_VIEW !== 'forum' || FORUM_SUBTAB !== 'wall' || WALL_PEER !== clean) {{
+    pushNavHistory();
+  }}
   if (WALL_PEER !== clean) WALL_SHOW_ALL_CHILDREN = false;
   WALL_PEER = clean;
   if (wallTab) WALL_SUBTAB = wallTab;
@@ -2381,6 +2620,7 @@ function setTimelineFilter(f) {{
 }}
 
 function jumpToTopic(tid) {{
+  pushNavHistory();
   FORUM_SUBTAB = 'threads';
   setView('forum');
   setTimeout(() => {{
@@ -2396,6 +2636,7 @@ function jumpToTopic(tid) {{
 }}
 
 function openChannel(name) {{
+  pushNavHistory();
   FORUM_SUBTAB = 'channels';
   setView('forum');
   setTimeout(() => {{
@@ -2420,6 +2661,7 @@ function focusPeerOnGraph(peerName) {{
 function jumpToLedger(eid) {{
   if (!eid) return;
   if (CURRENT_VIEW !== 'ledger') {{
+    pushNavHistory();
     CURRENT_VIEW = 'ledger';
     document.getElementById('tabGraph').classList.toggle('active', false);
     document.getElementById('tabForum').classList.toggle('active', false);
@@ -2513,16 +2755,10 @@ function renderLedgerView(snap) {{
   }}
 
   const filtersEl = document.getElementById('ledgerFilters');
-  const statuses = [
-    ['all', 'All', counts.all],
-    ['verified', 'Verified', counts.verified],
-    ['proposed', 'Proposed', counts.proposed],
-    ['falsified', 'Falsified', counts.falsified],
-    ['open', 'Open', counts.open],
-  ];
-  filtersEl.innerHTML = statuses.map(([k, lbl, cnt]) =>
-    `<button class="${{LEDGER_FILTER === k ? 'active' : ''}}" onclick="setLedgerFilter('${{k}}')">${{lbl}}<span class="cnt">${{cnt}}</span></button>`
-  ).join('');
+  const backBtnHtml = NAV_HISTORY.length > 0
+    ? `<button style="height:26px;margin:auto 6px auto 0;border:1px solid var(--border);border-radius:6px;padding:0 9px;font-size:11.5px" onclick="goNavBack()">← Back</button>`
+    : '';
+  filtersEl.innerHTML = `${{backBtnHtml}}<span style="display:inline-flex;align-items:center;font-size:12.5px;font-weight:600;color:var(--text)">Research Ledger</span>`;
   const ksel = document.getElementById('ledgerKindSel');
   if (ksel) {{
     const presentKinds = Array.from(new Set(entries.map(e => String(e.kind || 'hypothesis').toLowerCase()))).sort();
@@ -2541,7 +2777,9 @@ function renderLedgerView(snap) {{
     `${{entries.length}} entr${{entries.length === 1 ? 'y' : 'ies'}}`;
 
   let filtered = entries.slice();
-  if (LEDGER_FILTER !== 'all') {{
+  if (LEDGER_FILTER === 'active') {{
+    filtered = filtered.filter(e => ['proposed', 'open'].includes(String(e.status || 'proposed').toLowerCase()));
+  }} else if (LEDGER_FILTER !== 'all') {{
     filtered = filtered.filter(e => String(e.status || 'proposed').toLowerCase() === LEDGER_FILTER);
   }}
   if (LEDGER_KIND !== 'all') {{
@@ -2567,22 +2805,22 @@ function renderLedgerView(snap) {{
 
   const heroHtml = `
     <div class="ledger-hero">
-      <div class="ledger-stat">
-        <span class="ls-lbl">Total Entries</span>
+      <button class="ledger-stat${{LEDGER_FILTER === 'all' ? ' active' : ''}}" onclick="setLedgerFilter('all')">
+        <span class="ls-lbl">All Entries</span>
         <span class="ls-val" style="color:var(--text)">${{counts.all}}</span>
-      </div>
-      <div class="ledger-stat">
+      </button>
+      <button class="ledger-stat st-v${{LEDGER_FILTER === 'verified' ? ' active' : ''}}" onclick="setLedgerFilter('verified')">
         <span class="ls-lbl">Verified</span>
         <span class="ls-val" style="color:var(--green)">${{counts.verified}}</span>
-      </div>
-      <div class="ledger-stat">
+      </button>
+      <button class="ledger-stat st-f${{LEDGER_FILTER === 'falsified' ? ' active' : ''}}" onclick="setLedgerFilter('falsified')">
         <span class="ls-lbl">Falsified</span>
         <span class="ls-val" style="color:var(--red)">${{counts.falsified}}</span>
-      </div>
-      <div class="ledger-stat">
+      </button>
+      <button class="ledger-stat st-a${{LEDGER_FILTER === 'active' ? ' active' : ''}}" onclick="setLedgerFilter('active')">
         <span class="ls-lbl">Active / Open</span>
         <span class="ls-val" style="color:var(--accent)">${{counts.proposed + counts.open}}</span>
-      </div>
+      </button>
     </div>
     <div class="ledger-progress" title="Verified ${{counts.verified}} · Falsified ${{counts.falsified}} · Proposed ${{counts.proposed}} · Open ${{counts.open}}">
       ${{pctVer > 0 ? `<div style="width:${{pctVer.toFixed(1)}}%;background:var(--green)"></div>` : ''}}
@@ -3230,6 +3468,8 @@ function renderHeader(snap) {{
   document.getElementById('stepBanner').textContent = le
     ? `${{shortTs(le.ts)}} · ${{le.kind}} ${{le.peer || le.actor || le.node || ''}}`
     : 'Start of run';
+  const retBtn = document.getElementById('btnReturnLive');
+  if (retBtn) retBtn.classList.toggle('show', max > 0 && CURSOR < max);
 }}
 
 function renderSwarmGraph(snap) {{
@@ -3239,9 +3479,15 @@ function renderSwarmGraph(snap) {{
   const backBtn = isMultiNodeDag(snap)
     ? `<button onclick="exitDrillRoom()">← Back to DAG</button>`
     : '';
+  const layoutToggle = `
+    <div class="seg-pill" title="Switch graph layout">
+      <button class="${{GRAPH_LAYOUT === 'tree' ? 'active' : ''}}" onclick="setGraphLayout('tree')">Tree</button>
+      <button class="${{GRAPH_LAYOUT === 'radial' ? 'active' : ''}}" onclick="setGraphLayout('radial')">Radial</button>
+    </div>
+  `;
   bar.innerHTML = backBtn + roomIds.map(rid =>
-    `<button class="${{rid === SELECTED_ROOM ? 'active' : ''}}" onclick="setRoom('${{esc(rid)}}')">Room: ${{esc(rid)}}</button>`
-  ).join('');
+    `<button class="${{rid === SELECTED_ROOM ? 'active' : ''}}" onclick="setRoom('${{esc(rid)}}')">${{esc(rid)}}</button>`
+  ).join('') + layoutToggle;
 
   if (!SELECTED_ROOM || !roomIds.includes(SELECTED_ROOM)) SELECTED_ROOM = roomIds[0] || null;
   const room = SELECTED_ROOM ? snap.rooms[SELECTED_ROOM] : null;
@@ -3256,11 +3502,10 @@ function renderSwarmGraph(snap) {{
     `<span><svg class="legend-arrow" viewBox="0 0 22 10"><line x1="1" y1="5" x2="15" y2="5" stroke="${{color}}" stroke-width="1.8"${{dash ? ` stroke-dasharray="${{dash}}"` : ''}} /><polygon points="15,2 22,5 15,8" fill="${{color}}" /></svg>${{label}}</span>`;
   document.getElementById('legend').innerHTML = `
     ${{provLegend || '<span><i class="swatch" style="background:#38bdf8"></i>Active peer</span>'}}
-    <span><i class="swatch" style="border:1.5px dashed #71717a;background:transparent"></i>Spawned</span>
-    ${{arrowLegend('#38bdf8', '', 'Broadcast')}}
+    ${{arrowLegend('#34d399', '4 2', 'Spawn')}}
     ${{arrowLegend('#e879f9', '', 'Direct Msg (DM)')}}
     ${{arrowLegend('#818cf8', '3 2', 'Forum / Ledger')}}
-    ${{arrowLegend('#34d399', '4 2', 'Spawn')}}
+    ${{arrowLegend('#38bdf8', '', 'Broadcast')}}
     ${{arrowLegend('#fb7185', '2 2', 'Remove')}}
   `;
 
@@ -3269,7 +3514,6 @@ function renderSwarmGraph(snap) {{
     return;
   }}
 
-  const cx = 480, cy = 310;
   const n = room.peerOrder.length;
   const leaderName = room.peerOrder.find(name => room.peers[name]?.leader) || room.peerOrder[0];
   const depthOf = (name) => {{
@@ -3289,6 +3533,305 @@ function renderSwarmGraph(snap) {{
     const d = depthOf(name);
     if (d > roomMaxDepth) roomMaxDepth = d;
   }}
+  const swarmRunning = String(STATE.status || '').toLowerCase() === 'running';
+  const combinedCollab = {{ ...(room.collabEdges || {{}}) }};
+  for (const [k, cnt] of Object.entries(snap.ledgerCollabEdges || {{}})) {{
+    combinedCollab[k] = (combinedCollab[k] || 0) + cnt;
+  }}
+
+  const defsSvg = `
+    <defs>
+      <marker id="arr-msg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#38bdf8" />
+      </marker>
+      <marker id="arr-dm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#e879f9" />
+      </marker>
+      <marker id="arr-collab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#818cf8" />
+      </marker>
+      <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#34d399" />
+      </marker>
+      <marker id="arr-remove" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#fb7185" />
+      </marker>
+    </defs>
+  `;
+
+  // === MODE A: HIERARCHICAL BRANCH TREE LAYOUT (readable at 100% zoom for 2 to 50+ peers!) ===
+  if (GRAPH_LAYOUT === 'tree' && n >= 2) {{
+    const childrenOf = {{}};
+    for (const nm of room.peerOrder) childrenOf[nm] = [];
+    for (const nm of room.peerOrder) {{
+      if (nm === leaderName) continue;
+      const par = room.peers[nm]?.spawnedBy;
+      const attach = (par && childrenOf[par] && par !== nm) ? par : leaderName;
+      childrenOf[attach].push(nm);
+    }}
+    // Keep track leads (nodes with children) cleanly grouped before standalone leaves
+    for (const nm of Object.keys(childrenOf)) {{
+      childrenOf[nm].sort((a, b) => {{
+        const ha = (childrenOf[a] || []).length > 0 ? 0 : 1;
+        const hb = (childrenOf[b] || []).length > 0 ? 0 : 1;
+        return ha - hb;
+      }});
+    }}
+
+    const NODE_W = 160, NODE_H = 44, LEAD_W = 172, LEAD_H = 50;
+    const COL_GAP = 78, ROW_GAP = 14;
+    const LEAF_W = 148, LEAF_H = 38, GX = 10, GY = 8, GPAD = 12, GHEAD = 26;
+
+    const splitKids = (u) => {{
+      const kids = childrenOf[u] || [];
+      if (kids.length <= 6) return {{ branchKids: kids, leafKids: [] }};
+      const branchKids = kids.filter(c => (childrenOf[c] || []).length > 0);
+      const leafKids = kids.filter(c => (childrenOf[c] || []).length === 0);
+      if (leafKids.length <= 2) return {{ branchKids: kids, leafKids: [] }};
+      return {{ branchKids, leafKids }};
+    }};
+
+    const leafGroupDims = (u, leafKids) => {{
+      const folded = COLLAPSED_LEAF_GROUPS.has(u);
+      if (folded) return {{ w: 204, h: 42, cols: 1, rows: 1, folded: true }};
+      const cols = leafKids.length >= 10 ? 3 : 2;
+      const rows = Math.ceil(leafKids.length / cols);
+      return {{
+        w: GPAD * 2 + cols * LEAF_W + (cols - 1) * GX,
+        h: GHEAD + GPAD + rows * LEAF_H + (rows - 1) * GY,
+        cols, rows, folded: false,
+      }};
+    }};
+
+    const memoH = {{}};
+    const measureH = (u, seen = new Set()) => {{
+      if (memoH[u] !== undefined) return memoH[u];
+      if (seen.has(u)) return NODE_H;
+      seen.add(u);
+      const selfH = u === leaderName ? LEAD_H : NODE_H;
+      const {{ branchKids, leafKids }} = splitKids(u);
+      let kidsH = 0;
+      branchKids.forEach((c, idx) => {{
+        if (idx > 0) kidsH += ROW_GAP;
+        kidsH += measureH(c, new Set(seen));
+      }});
+      if (leafKids.length > 0) {{
+        const gd = leafGroupDims(u, leafKids);
+        if (branchKids.length > 0) kidsH += ROW_GAP + 4;
+        kidsH += gd.h;
+      }}
+      memoH[u] = Math.max(selfH, kidsH);
+      return memoH[u];
+    }};
+
+    const pos = {{}};
+    const leafGroups = [];
+    const treeWires = [];
+    let colorIdx = 1;
+
+    const place = (u, xLeft, yTop, depth, seen = new Set()) => {{
+      if (seen.has(u)) return;
+      seen.add(u);
+      const w = u === leaderName ? LEAD_W : NODE_W;
+      const h = u === leaderName ? LEAD_H : NODE_H;
+      const subH = measureH(u);
+      const cy = yTop + subH / 2;
+      pos[u] = {{
+        x: xLeft + w / 2,
+        y: cy,
+        w, h,
+        depth,
+        inLeafGroup: false,
+        color: providerColor(room.peers[u], u === leaderName ? 0 : colorIdx++),
+      }};
+
+      const {{ branchKids, leafKids }} = splitKids(u);
+      const childX = xLeft + w + COL_GAP;
+      let curY = yTop;
+      let totalKidsH = 0;
+      branchKids.forEach((c, idx) => {{
+        if (idx > 0) totalKidsH += ROW_GAP;
+        totalKidsH += measureH(c);
+      }});
+      if (leafKids.length > 0) {{
+        const gd = leafGroupDims(u, leafKids);
+        if (branchKids.length > 0) totalKidsH += ROW_GAP + 4;
+        totalKidsH += gd.h;
+      }}
+      curY = yTop + Math.max(0, (subH - totalKidsH) / 2);
+
+      for (const c of branchKids) {{
+        const ch = measureH(c);
+        place(c, childX, curY, depth + 1, new Set(seen));
+        treeWires.push({{ from: u, to: c, kind: 'branch' }});
+        curY += ch + ROW_GAP;
+      }}
+      if (leafKids.length > 0) {{
+        if (branchKids.length > 0) curY += 4;
+        const gd = leafGroupDims(u, leafKids);
+        const gx = childX, gy = curY;
+        leafGroups.push({{ parent: u, x: gx, y: gy, w: gd.w, h: gd.h, folded: gd.folded, count: leafKids.length, leaves: leafKids }});
+        if (!gd.folded) {{
+          leafKids.forEach((lf, idx) => {{
+            const col = idx % gd.cols;
+            const row = Math.floor(idx / gd.cols);
+            const lx = gx + GPAD + col * (LEAF_W + GX) + LEAF_W / 2;
+            const ly = gy + GHEAD + row * (LEAF_H + GY) + LEAF_H / 2;
+            pos[lf] = {{
+              x: lx, y: ly, w: LEAF_W, h: LEAF_H,
+              depth: depth + 1,
+              inLeafGroup: true,
+              color: providerColor(room.peers[lf], colorIdx++),
+            }};
+            treeWires.push({{ from: u, to: lf, kind: 'leaf-hidden' }});
+          }});
+        }}
+      }}
+    }};
+
+    place(leaderName, 40, 40, 0);
+
+    // Compute clean tight viewBox around laid-out tree
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const pt of Object.values(pos)) {{
+      minX = Math.min(minX, pt.x - pt.w / 2);
+      minY = Math.min(minY, pt.y - pt.h / 2);
+      maxX = Math.max(maxX, pt.x + pt.w / 2);
+      maxY = Math.max(maxY, pt.y + pt.h / 2);
+    }}
+    for (const g of leafGroups) {{
+      minX = Math.min(minX, g.x);
+      minY = Math.min(minY, g.y);
+      maxX = Math.max(maxX, g.x + g.w);
+      maxY = Math.max(maxY, g.y + g.h);
+    }}
+    if (!isFinite(minX)) {{ minX = 0; minY = 0; maxX = 960; maxY = 620; }}
+    const padX = 52, padTop = 64, padBot = 58;
+    const vbW = Math.max(820, Math.round((maxX - minX) + padX * 2));
+    const vbH = Math.max(500, Math.round((maxY - minY) + padTop + padBot));
+    const vbX = Math.round((minX + maxX) / 2 - vbW / 2);
+    const vbY = Math.round((minY + maxY) / 2 - vbH / 2);
+    setBaseViewBox(vbX, vbY, vbW, vbH);
+
+    // Layer 1: Recessed leaf groups
+    let groupsSvg = '';
+    for (const g of leafGroups) {{
+      const pPt = pos[g.parent];
+      if (pPt) {{
+        const sx = pPt.x + pPt.w / 2, sy = pPt.y;
+        const ex = g.x - 2, ey = g.y + (g.folded ? g.h / 2 : 22);
+        const mx = (sx + ex) / 2;
+        groupsSvg += `<path class="g-edge" data-src="${{esc(g.parent)}}" data-dst="" d="M ${{sx}} ${{sy}} C ${{mx}} ${{sy}}, ${{mx}} ${{ey}}, ${{ex}} ${{ey}}" fill="none" stroke="#34d399" style="opacity:0.32" stroke-width="1.3" stroke-dasharray="4 3" />`;
+      }}
+      if (g.folded) {{
+        groupsSvg += `<g transform="translate(${{g.x}},${{g.y}})" style="cursor:pointer" onclick="toggleLeafGroup('${{esc(g.parent)}}')">`;
+        groupsSvg += `<rect width="${{g.w}}" height="${{g.h}}" rx="10" fill="#111216" stroke="rgba(255,255,255,0.12)" stroke-dasharray="4 3" stroke-width="1" />`;
+        groupsSvg += `<text x="14" y="25" fill="#d4d4d8" font-size="11.5" font-weight="600">+${{g.count}} specialists</text>`;
+        groupsSvg += `<text x="${{g.w - 12}}" y="25" text-anchor="end" fill="#71717a" font-size="10.5" font-weight="500">Expand</text></g>`;
+      }} else {{
+        groupsSvg += `<g transform="translate(${{g.x}},${{g.y}})">`;
+        groupsSvg += `<rect width="${{g.w}}" height="${{g.h}}" rx="12" fill="rgba(255,255,255,0.018)" stroke="rgba(255,255,255,0.075)" stroke-width="1" />`;
+        groupsSvg += `<text x="13" y="17.5" fill="#71717a" font-size="10" font-weight="600" letter-spacing="0.04em">DIRECT SPECIALISTS · ${{g.count}}</text>`;
+        groupsSvg += `<g style="cursor:pointer" onclick="toggleLeafGroup('${{esc(g.parent)}}')">`;
+        groupsSvg += `<rect x="${{g.w - 50}}" y="5" width="40" height="16" rx="5" fill="rgba(255,255,255,0.05)" stroke="rgba(255,255,255,0.1)" stroke-width="0.8" />`;
+        groupsSvg += `<text x="${{g.w - 30}}" y="16" text-anchor="middle" fill="#a1a1aa" font-size="9.5" font-weight="500">Fold</text></g></g>`;
+      }}
+    }}
+
+    // Layer 2: Crisp cubic Bézier parent -> child lineage
+    let lineageSvg = '';
+    for (const w of treeWires) {{
+      const a = pos[w.from], b = pos[w.to];
+      if (!a || !b) continue;
+      const sx = a.x + a.w / 2, sy = a.y;
+      const ex = b.x - b.w / 2 - 4, ey = b.y;
+      const mx = (sx + ex) / 2;
+      const op = w.kind === 'leaf-hidden' ? 0 : 0.36;
+      const leafAttr = w.kind === 'leaf-hidden' ? ' data-leaf-only="1"' : '';
+      lineageSvg += `<path class="g-edge"${{leafAttr}} data-src="${{esc(w.from)}}" data-dst="${{esc(w.to)}}" d="M ${{sx}} ${{sy}} C ${{mx}} ${{sy}}, ${{mx}} ${{ey}}, ${{ex}} ${{ey}}" fill="none" stroke="#34d399" style="opacity:${{op}}" stroke-width="1.35" stroke-dasharray="4 3" marker-end="url(#arr-spawn)" />`;
+    }}
+
+    // Helper for card-to-card curved traffic arcs
+    function cardArc(a, b, bend) {{
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const sx = Math.abs(dx) > Math.abs(dy) ? a.x + (dx >= 0 ? a.w / 2 : -a.w / 2) : a.x;
+      const sy = Math.abs(dx) > Math.abs(dy) ? a.y : a.y + (dy >= 0 ? a.h / 2 : -a.h / 2);
+      const ex = Math.abs(dx) > Math.abs(dy) ? b.x + (dx >= 0 ? -b.w / 2 - 4 : b.w / 2 + 4) : b.x;
+      const ey = Math.abs(dx) > Math.abs(dy) ? b.y : b.y + (dy >= 0 ? -b.h / 2 - 4 : b.h / 2 + 4);
+      const vx = ex - sx, vy = ey - sy;
+      const dist = Math.hypot(vx, vy) || 1;
+      const mx = (sx + ex) / 2 - (vy / dist) * bend;
+      const my = (sy + ey) / 2 + (vx / dist) * bend;
+      return `M ${{sx}} ${{sy}} Q ${{mx}} ${{my}} ${{ex}} ${{ey}}`;
+    }}
+
+    // Layer 3: Communication traffic (whisper-quiet at rest; illuminates cleanly on hover/pin!)
+    let trafficSvg = '';
+    for (const [k, count] of Object.entries(room.msgEdges)) {{
+      const [src, dst] = k.split('->');
+      if (!pos[src] || !pos[dst]) continue;
+      const isLatest = room.latestMsg && room.latestMsg.sender === src && room.latestMsg.to === 'all';
+      const op = isLatest ? 0.35 : 0.04;
+      trafficSvg += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{cardArc(pos[src], pos[dst], 18)}}" fill="none" stroke="#38bdf8" style="opacity:${{op}}" stroke-width="${{isLatest ? 1.4 : 1}}" marker-end="url(#arr-msg)" />`;
+    }}
+    for (const [k, count] of Object.entries(room.dmEdges || {{}})) {{
+      const [src, dst] = k.split('->');
+      if (!pos[src] || !pos[dst]) continue;
+      const isLatest = room.latestMsg && room.latestMsg.sender === src && room.latestMsg.to === dst;
+      const op = isLatest ? 0.72 : 0.28;
+      trafficSvg += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{cardArc(pos[src], pos[dst], 28)}}" fill="none" stroke="#e879f9" style="opacity:${{op}}" stroke-width="${{Math.min(2.4, 1.2 + count * 0.25)}}" marker-end="url(#arr-dm)" />`;
+    }}
+    for (const [k, count] of Object.entries(combinedCollab)) {{
+      const [src, dst] = k.split('->');
+      if (!pos[src] || !pos[dst]) continue;
+      trafficSvg += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{cardArc(pos[src], pos[dst], -26)}}" fill="none" stroke="#818cf8" style="opacity:0.24" stroke-width="1.25" stroke-dasharray="3 3" marker-end="url(#arr-collab)" />`;
+    }}
+    for (const le of room.lifecycleEdges) {{
+      if (le.kind !== 'remove' || !pos[le.from] || !pos[le.to]) continue;
+      trafficSvg += `<path class="g-edge" data-src="${{esc(le.from)}}" data-dst="${{esc(le.to)}}" d="${{cardArc(pos[le.from], pos[le.to], 22)}}" fill="none" stroke="#fb7185" style="opacity:0.48" stroke-width="1.3" stroke-dasharray="2.5 2.5" marker-end="url(#arr-remove)" />`;
+    }}
+
+    // Layer 4: Sleek React-Flow-style Agent Node Cards (100% legible at 100% zoom!)
+    let nodesSvg = '';
+    for (const name of room.peerOrder) {{
+      const pt = pos[name];
+      if (!pt) continue;
+      const p = room.peers[name];
+      const removed = p.status === 'removed';
+      const done = p.status === 'done';
+      const online = swarmRunning && !removed && !done;
+      const selected = SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer' && SELECTED_ENTITY.name === name;
+      const col = removed ? '#fb7185' : pt.color;
+      const dotCol = removed ? '#fb7185' : (online ? '#34d399' : (done ? '#38bdf8' : '#71717a'));
+      const hw = pt.w / 2, hh = pt.h / 2;
+      const lbl = name.length > 14 ? name.slice(0, 13) + '…' : name;
+      const mShort = (shortModel(p.model) || p.agent || 'peer').replace(/^claude-/, '').slice(0, 12);
+      const subTxt = p.leader ? `LEAD · ${{mShort}}` : `${{mShort}} · d${{pt.depth}}`;
+      const strokeC = selected ? '#f4f4f5' : (p.leader ? col : 'rgba(255,255,255,0.11)');
+      const strokeW = selected ? 1.8 : (p.leader ? 1.4 : 1);
+
+      nodesSvg += `<g class="g-node" tabindex="0" data-peer="${{esc(name)}}" transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{removed ? 0.48 : 1}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')" onmouseenter="showNodeHover(event,'${{esc(room.room_id)}}','${{esc(name)}}')" onmousemove="moveNodeHover(event)" onmouseleave="hideNodeHover()" onfocus="applyGraphFocus('${{esc(name)}}')" onblur="hideNodeHover()">`;
+      nodesSvg += `<rect class="node-card" x="${{-hw}}" y="${{-hh}}" width="${{pt.w}}" height="${{pt.h}}" rx="10" fill="${{selected ? '#181920' : '#111216'}}" stroke="${{strokeC}}" stroke-width="${{strokeW}}" />`;
+      // Left soft-tinted monogram badge
+      const avX = -hw + 19;
+      nodesSvg += `<circle cx="${{avX}}" cy="0" r="${{pt.inLeafGroup ? 11 : 12.5}}" fill="${{col}}" fill-opacity="0.16" stroke="${{col}}" stroke-opacity="0.5" stroke-width="1" />`;
+      nodesSvg += `<text x="${{avX}}" y="3.5" text-anchor="middle" fill="${{col}}" font-size="${{pt.inLeafGroup ? 8.5 : 9.5}}" font-weight="700">${{esc(peerInitials(name))}}</text>`;
+      // Name + model metadata
+      const tx = -hw + 37;
+      nodesSvg += `<text x="${{tx}}" y="${{pt.inLeafGroup ? -2 : -2.5}}" fill="${{removed ? '#71717a' : '#f4f4f5'}}" font-size="${{pt.inLeafGroup ? 10.5 : 11.5}}" font-weight="600"${{removed ? ' text-decoration="line-through"' : ''}}>${{esc(lbl)}}</text>`;
+      nodesSvg += `<text x="${{tx}}" y="${{pt.inLeafGroup ? 10.5 : 11.5}}" fill="${{p.leader ? '#fbbf24' : '#71717a'}}" font-size="8.8" font-family="JetBrains Mono,monospace" font-weight="${{p.leader ? 600 : 500}}">${{esc(subTxt)}}</text>`;
+      // Status dot cleanly anchored on right
+      nodesSvg += `<circle cx="${{hw - 11}}" cy="0" r="3.6" fill="${{dotCol}}" />`;
+      nodesSvg += `</g>`;
+    }}
+
+    svg.innerHTML = `${{defsSvg}}<g class="layer-groups">${{groupsSvg}}</g><g class="layer-lineage">${{lineageSvg}}</g><g class="layer-traffic">${{trafficSvg}}</g><g class="layer-nodes">${{nodesSvg}}</g>`;
+    if (SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer') applyGraphFocus(SELECTED_ENTITY.name);
+    return;
+  }}
+
+  // === MODE B: RADIAL ORBITAL LAYOUT ===
+  const cx = 480, cy = 310;
   const dense = n > 7 || roomMaxDepth >= 2;
   const orbR = dense ? (n <= 14 ? 20 : 18) : 28;
   const pos = {{}};
@@ -3308,7 +3851,6 @@ function renderSwarmGraph(snap) {{
       }};
     }});
   }} else {{
-    // Hierarchical arbitrary-depth multi-ring layout sized for crisp legibility at 100% zoom
     const byDepth = new Map();
     for (const name of room.peerOrder) {{
       if (name === leaderName) continue;
@@ -3316,13 +3858,7 @@ function renderSwarmGraph(snap) {{
       if (!byDepth.has(d)) byDepth.set(d, []);
       byDepth.get(d).push(name);
     }}
-
-    pos[leaderName] = {{
-      x: cx,
-      y: cy,
-      r: 26,
-      color: providerColor(room.peers[leaderName], 0),
-    }};
+    pos[leaderName] = {{ x: cx, y: cy, r: 26, color: providerColor(room.peers[leaderName], 0) }};
     const angleByPeer = {{ [leaderName]: -Math.PI / 2 }};
     const rings = [];
     const depthKeys = Array.from(byDepth.keys()).sort((a, b) => a - b);
@@ -3361,25 +3897,7 @@ function renderSwarmGraph(snap) {{
     setBaseViewBox(Math.round(cx - vbW / 2), Math.round(cy - vbH / 2), vbW, vbH);
   }}
 
-  let out = `
-    <defs>
-      <marker id="arr-msg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#38bdf8" />
-      </marker>
-      <marker id="arr-dm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#e879f9" />
-      </marker>
-      <marker id="arr-collab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#818cf8" />
-      </marker>
-      <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#34d399" />
-      </marker>
-      <marker id="arr-remove" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#fb7185" />
-      </marker>
-    </defs>
-  `;
+  let out = defsSvg;
   for (const rm of ringMeta) {{
     out += `<circle cx="${{cx}}" cy="${{cy}}" r="${{rm.radius}}" fill="none" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 6" stroke-width="1" />`;
     if (roomMaxDepth >= 2 && rm.depth) {{
@@ -3404,7 +3922,6 @@ function renderSwarmGraph(snap) {{
     return {{ d: `M ${{sx}} ${{sy}} Q ${{mx}} ${{my}} ${{ex}} ${{ey}}`, lx: mx, ly: my }};
   }}
 
-  // Broadcast message edges (CSS opacity so .is-lit illuminates cleanly on hover!)
   for (const [k, count] of Object.entries(room.msgEdges)) {{
     const [src, dst] = k.split('->');
     if (!pos[src] || !pos[dst]) continue;
@@ -3413,14 +3930,7 @@ function renderSwarmGraph(snap) {{
     const w = dense ? (isLatest ? 1.8 : 1.0) : Math.min(3.6, 1.2 + count * 0.5);
     const op = isLatest ? 0.65 : (dense ? 0.14 : 0.36);
     out += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{p.d}}" fill="none" stroke="#38bdf8" style="opacity:${{op}}" stroke-width="${{w}}" marker-end="url(#arr-msg)" />`;
-    if (!dense) {{
-      out += `<g class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}">`;
-      out += `<rect x="${{p.lx - 10}}" y="${{p.ly - 8}}" width="20" height="16" rx="8" fill="#0e0f12" stroke="rgba(56,189,248,.45)" stroke-width="1" />`;
-      out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#bae6fd" font-size="9.5" font-family="JetBrains Mono,monospace">${{count}}</text></g>`;
-    }}
   }}
-
-  // Direct Message (1-on-1 & Group DM) edges (orchid solid)
   for (const [k, count] of Object.entries(room.dmEdges || {{}})) {{
     const [src, dst] = k.split('->');
     if (!pos[src] || !pos[dst]) continue;
@@ -3429,17 +3939,6 @@ function renderSwarmGraph(snap) {{
     const w = isLatest ? 2.4 : Math.min(2.8, 1.35 + count * 0.35);
     const op = isLatest ? 0.88 : (dense ? 0.45 : 0.72);
     out += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{p.d}}" fill="none" stroke="#e879f9" style="opacity:${{op}}" stroke-width="${{w}}" marker-end="url(#arr-dm)" />`;
-    if (!dense || count > 2) {{
-      out += `<g class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" style="opacity:${{dense ? 0.72 : 1}}">`;
-      out += `<rect x="${{p.lx - 10}}" y="${{p.ly - 8}}" width="20" height="15" rx="7.5" fill="#0e0f12" stroke="rgba(232,121,249,.45)" stroke-width="1" />`;
-      out += `<text x="${{p.lx}}" y="${{p.ly + 2.5}}" text-anchor="middle" fill="#f0abfc" font-size="9.5" font-family="JetBrains Mono,monospace">${{count}}</text></g>`;
-    }}
-  }}
-
-  // Cross-peer Forum reply / @mention / Ledger citation edges (indigo dashed)
-  const combinedCollab = {{ ...(room.collabEdges || {{}}) }};
-  for (const [k, cnt] of Object.entries(snap.ledgerCollabEdges || {{}})) {{
-    combinedCollab[k] = (combinedCollab[k] || 0) + cnt;
   }}
   for (const [k, count] of Object.entries(combinedCollab)) {{
     const [src, dst] = k.split('->');
@@ -3447,14 +3946,7 @@ function renderSwarmGraph(snap) {{
     const p = edgePath(pos[src], pos[dst], dense ? -24 : -32);
     const op = dense ? 0.38 : 0.62;
     out += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{p.d}}" fill="none" stroke="#818cf8" style="opacity:${{op}}" stroke-width="${{Math.min(2.6, 1.25 + count * 0.3)}}" stroke-dasharray="3 3" marker-end="url(#arr-collab)" />`;
-    if (!dense) {{
-      out += `<g class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}">`;
-      out += `<rect x="${{p.lx - 10}}" y="${{p.ly - 7.5}}" width="20" height="15" rx="7.5" fill="#0e0f12" stroke="rgba(129,140,248,.45)" stroke-width="1" />`;
-      out += `<text x="${{p.lx}}" y="${{p.ly + 2.5}}" text-anchor="middle" fill="#c7d2fe" font-size="9.5" font-family="JetBrains Mono,monospace">${{count}}</text></g>`;
-    }}
   }}
-
-  // Dynamic spawn / remove lifecycle arrows
   for (const le of room.lifecycleEdges) {{
     if (!pos[le.from] || !pos[le.to]) continue;
     const isSpawn = le.kind === 'spawn';
@@ -3463,15 +3955,8 @@ function renderSwarmGraph(snap) {{
     const marker = isSpawn ? 'url(#arr-spawn)' : 'url(#arr-remove)';
     const op = dense ? (isSpawn ? 0.30 : 0.5) : 0.78;
     out += `<path class="g-edge" data-src="${{esc(le.from)}}" data-dst="${{esc(le.to)}}" d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{dense ? 1.2 : 1.7}}" style="opacity:${{op}}" stroke-dasharray="${{isSpawn ? '4 3' : '2.5 2.5'}}" marker-end="${{marker}}" />`;
-    if (!dense) {{
-      out += `<g class="g-edge" data-src="${{esc(le.from)}}" data-dst="${{esc(le.to)}}">`;
-      out += `<rect x="${{p.lx - 24}}" y="${{p.ly - 8}}" width="48" height="16" rx="5" fill="#0e0f12" stroke="${{col}}" stroke-opacity="0.55" stroke-width="1" />`;
-      out += `<text x="${{p.lx}}" y="${{p.ly + 2.8}}" text-anchor="middle" fill="${{col}}" font-size="8.5" font-weight="600">${{isSpawn ? '+ SPAWN' : 'REMOVE'}}</text></g>`;
-    }}
   }}
 
-  // Peer nodes — crisp orbs + clean auto-sized dark pill labels (zero text overflow!)
-  const swarmRunning = String(STATE.status || '').toLowerCase() === 'running';
   for (const name of room.peerOrder) {{
     const p = room.peers[name];
     const pt = pos[name];
@@ -3489,14 +3974,10 @@ function renderSwarmGraph(snap) {{
     const pillY = r + 6;
     const modelShort = shortModel(p.model);
 
-    out += `<g class="g-node" data-peer="${{esc(name)}}" transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')" onmouseenter="showNodeHover(event,'${{esc(room.room_id)}}','${{esc(name)}}')" onmousemove="moveNodeHover(event)" onmouseleave="hideNodeHover()">`;
+    out += `<g class="g-node" tabindex="0" data-peer="${{esc(name)}}" transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')" onmouseenter="showNodeHover(event,'${{esc(room.room_id)}}','${{esc(name)}}')" onmousemove="moveNodeHover(event)" onmouseleave="hideNodeHover()" onfocus="applyGraphFocus('${{esc(name)}}')" onblur="hideNodeHover()">`;
     out += `<circle r="${{r + 6}}" fill="${{strokeCol}}" fill-opacity="${{p.leader ? 0.16 : 0.09}}" />`;
-    if (p.dynamic) {{
-      out += `<circle r="${{r + 4.5}}" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.1" stroke-dasharray="3 3" />`;
-    }}
-    if (selected) {{
-      out += `<circle r="${{r + 9}}" fill="none" stroke="#f4f4f5" stroke-width="1.8" stroke-opacity="0.92" />`;
-    }}
+    if (p.dynamic) out += `<circle r="${{r + 4.5}}" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.1" stroke-dasharray="3 3" />`;
+    if (selected) out += `<circle r="${{r + 9}}" fill="none" stroke="#f4f4f5" stroke-width="1.8" stroke-opacity="0.92" />`;
     out += `<circle r="${{r}}" fill="#111217" stroke="${{strokeCol}}" stroke-width="${{p.leader ? 2.4 : 1.9}}" />`;
     out += `<text x="0" y="${{p.leader ? 5 : 4.2}}" text-anchor="middle" fill="${{strokeCol}}" font-size="${{p.leader ? 14 : (dense ? 11.5 : 13.5)}}" font-weight="700" letter-spacing="0.03em">${{esc(initials)}}</text>`;
     const dx = Math.round(r * 0.72), dy = Math.round(r * 0.72);
@@ -3514,6 +3995,7 @@ function renderSwarmGraph(snap) {{
   }}
 
   svg.innerHTML = out;
+  if (SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer') applyGraphFocus(SELECTED_ENTITY.name);
 }}
 
 function renderDagGraph(snap) {{
@@ -3846,6 +4328,13 @@ function applyGraphFocus(peerName) {{
   svg.querySelectorAll('.g-edge').forEach(el => {{
     const s = el.getAttribute('data-src');
     const d = el.getAttribute('data-dst');
+    if (el.getAttribute('data-leaf-only') === '1') {{
+      if (d === peerName) {{
+        el.classList.add('is-lit');
+        if (s) litPeers.add(s);
+      }}
+      return;
+    }}
     if (s === peerName || d === peerName) {{
       el.classList.add('is-lit');
       if (s) litPeers.add(s);
@@ -3938,34 +4427,55 @@ function moveNodeHover(ev) {{
 
 function hideNodeHover() {{
   HOVER_TARGET = null;
-  applyGraphFocus(null);
+  applyGraphFocus(SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer' ? SELECTED_ENTITY.name : null);
   const card = document.getElementById('nodeHoverCard');
   if (card) card.classList.remove('open');
 }}
 
 function renderInspector(snap) {{
   const box = document.getElementById('inspector');
+  const pinned = document.getElementById('pinnedCard');
   if (!SELECTED_ENTITY) {{
+    if (pinned) pinned.classList.remove('open');
     const usage = STATE.model_usage || {{}};
     const models = Object.entries(usage).sort((a, b) => Number(b[1]?.cost_usd || 0) - Number(a[1]?.cost_usd || 0));
+    const totalCost = Math.max(
+      Number(STATE.total_cost_usd || 0),
+      models.reduce((acc, [, u]) => acc + Number(u?.cost_usd || 0), 0)
+    );
     if (models.length > 0) {{
-      box.innerHTML = `<h3>Model Usage</h3>` +
-        models.map(([m, u]) => `
-          <div class="usage-row" title="${{esc(m)}}">
-            <span class="usage-model">${{esc(shortModel(m) || m)}}</span>
-            <span class="usage-vals"><strong>${{fmtCost(u.cost_usd)}}</strong> · ${{fmtCompact(u.n_input_tokens)}} / ${{fmtCompact(u.n_output_tokens)}}</span>
-          </div>
-        `).join('');
+      box.classList.add('compact-usage');
+      const rows = USAGE_EXPANDED
+        ? `<div class="usage-body">` + models.map(([m, u]) => `
+            <div class="usage-row" title="${{esc(m)}}">
+              <span class="usage-model">${{esc(shortModel(m) || m)}}</span>
+              <span class="usage-vals"><strong>${{fmtCost(u.cost_usd)}}</strong> · ${{fmtCompact(u.n_input_tokens)}} / ${{fmtCompact(u.n_output_tokens)}}</span>
+            </div>
+          `).join('') + `</div>`
+        : '';
+      box.innerHTML = `
+        <button class="usage-toggle" onclick="toggleUsageExpanded()">
+          <span>Model Usage · <span style="color:var(--muted)">${{models.length}} model${{models.length === 1 ? '' : 's'}}</span></span>
+          <span style="font-family:var(--mono);color:var(--text);font-weight:600">${{fmtCost(totalCost)}} <span style="color:var(--muted)">${{USAGE_EXPANDED ? '▴' : '▾'}}</span></span>
+        </button>
+        ${{rows}}
+      `;
     }} else {{
+      box.classList.remove('compact-usage');
       box.innerHTML = `<h3>Inspector</h3><div style="color:var(--muted);font-size:12px">Click any peer or node to inspect its details.</div>`;
     }}
     return;
   }}
 
+  box.classList.remove('compact-usage');
   if (SELECTED_ENTITY.type === 'peer') {{
     const r = snap.rooms[SELECTED_ENTITY.roomId];
     const p = r && r.peers[SELECTED_ENTITY.name];
-    if (!p) {{ box.innerHTML = `<h3>Peer</h3><div style="color:var(--muted)">Not active at event #${{CURSOR}}.</div>`; return; }}
+    if (!p) {{
+      if (pinned) pinned.classList.remove('open');
+      box.innerHTML = `<h3>Peer</h3><div style="color:var(--muted)">Not active at event #${{CURSOR}}.</div>`;
+      return;
+    }}
     const prov = inferProviderClient(p.model, p.provider);
     const lName = r.peerOrder.find(nm => r.peers[nm]?.leader) || r.peerOrder[0];
     let pDepth = 0, cur = p.name;
@@ -3983,6 +4493,7 @@ function renderInspector(snap) {{
     const reg = (forumSrc?.agents || []).find(a => a.username === p.name);
     const thoughts = (snap.peerThinking && snap.peerThinking[p.name]) || [];
     const latestT = thoughts.length > 0 ? thoughts[thoughts.length - 1] : null;
+    const tools = ((snap.peerTools && snap.peerTools[p.name]) || []).slice(-3).reverse();
     let thoughtBlock = '';
     if (latestT) {{
       const fullThought = [latestT.thought, latestT.commentary].filter(Boolean).join('\\n\\n---\\n\\n');
@@ -3994,39 +4505,49 @@ function renderInspector(snap) {{
         isMarkdown: true,
       }});
       thoughtBlock = `
-        <div style="margin-top:9px">
+        <div style="margin-top:8px">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-            <span style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.06em">Thinking · Step #${{latestT.step}}</span>
+            <span style="font-size:10px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.06em">Thinking · Step #${{latestT.step}}</span>
             <button class="btn-read" onclick="openReaderById(${{tid}})">Read full</button>
           </div>
-          <div class="hover-thought" style="max-height:92px">${{esc(fullThought.slice(0, 260))}}${{fullThought.length > 260 ? '…' : ''}}</div>
+          <div class="hover-thought" style="max-height:86px">${{esc(fullThought.slice(0, 240))}}${{fullThought.length > 240 ? '…' : ''}}</div>
         </div>`;
     }}
     const canInteract = LIVE_MODE && (CONTROL_URL || MESSAGE_URL) && p.status !== 'removed';
     const canRemoveNow = LIVE_MODE && CONTROL_URL && STATE.status === 'running' && p.status !== 'removed';
-    box.innerHTML = `
-      <h3>Peer · @${{esc(p.name)}}</h3>
+    const innerHtml = `
+      <div class="inspector-head">
+        <h3>@${{esc(p.name)}}</h3>
+        <button class="btn-read" style="padding:1px 6px" onclick="clearSelection()" title="Unpin">✕</button>
+      </div>
       <div class="kv">
-        <div class="k">Status</div><div class="v">${{esc(p.status)}}</div>
-        <div class="k">Depth</div><div class="v">${{pDepth === 0 ? '0 (root)' : String(pDepth)}}</div>
-        ${{prov ? `<div class="k">Provider</div><div class="v">${{esc(PROVIDER_LABELS[prov] || prov)}}</div>` : ''}}
+        <div class="k">Status</div><div class="v">${{esc(p.status)}} · d${{pDepth}}</div>
         ${{p.model ? `<div class="k">Model</div><div class="v">${{esc(shortModel(p.model))}}</div>` : ''}}
-        <div class="k">Role</div><div class="v">${{p.leader ? 'leader' : (p.dynamic ? 'spawned peer' : 'initial peer')}}</div>
         ${{p.spawnedBy ? `<div class="k">Parent</div><div class="v"><a class="x-mention-link" href="javascript:void(0)" onclick="openAgentWall('${{esc(p.spawnedBy)}}')">@${{esc(p.spawnedBy)}}</a></div>` : ''}}
-        ${{reg?.focus ? `<div class="k">Focus</div><div class="v">${{esc(reg.focus)}}</div>` : ''}}
-        ${{p.removedBy ? `<div class="k">Removed</div><div class="v">${{esc(p.removedBy)}} (${{esc(p.removeReason)}})</div>` : ''}}
-        ${{p.doneSummary ? `<div class="k">Summary</div><div class="v">${{esc(p.doneSummary.slice(0, 180))}}</div>` : ''}}
+        ${{reg?.focus ? `<div class="k">Focus</div><div class="v">${{esc(reg.focus.slice(0, 120))}}</div>` : ''}}
+        ${{p.doneSummary ? `<div class="k">Summary</div><div class="v">${{esc(p.doneSummary.slice(0, 140))}}</div>` : ''}}
       </div>
       ${{thoughtBlock}}
+      ${{tools.length > 0 ? `<div class="hover-sec-lbl">Recent Actions</div><div class="hover-tools">${{tools.map(t => `<div class="hover-tool-row"><span>${{esc(t.summary)}}</span><span class="${{t.is_error ? 'tool-err' : 'tool-ok'}}">${{t.is_error ? '✗' : '✓'}}</span></div>`).join('')}}</div>` : ''}}
       <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">
-        <button class="btn-primary" onclick="openAgentWall('${{esc(p.name)}}')">Open Wall</button>
-        ${{canInteract ? `<button onclick="openDmWith('${{esc(p.name)}}')">DM</button>` : ''}}
+        <button class="btn-primary" onclick="openAgentWall('${{esc(p.name)}}')">Profile</button>
+        ${{canInteract ? `<button onclick="openDmWith('${{esc(p.name)}}')">Message</button>` : ''}}
         ${{canInteract ? `<button onclick="focusSteerPeer('${{esc(p.name)}}')">Steer</button>` : ''}}
         ${{canRemoveNow ? `<button style="border-color:rgba(251,113,133,.32);color:#fda4af" onclick="removeLivePeer('${{esc(p.name)}}')">Remove</button>` : ''}}
       </div>
     `;
+    box.innerHTML = innerHtml;
+    if (pinned) {{
+      if (!SIDEBAR_OPEN && CURRENT_VIEW === 'graph') {{
+        pinned.innerHTML = innerHtml;
+        pinned.classList.add('open');
+      }} else {{
+        pinned.classList.remove('open');
+      }}
+    }}
     return;
   }}
+  if (pinned) pinned.classList.remove('open');
 
   const n = snap.nodes[SELECTED_ENTITY.name];
   if (!n) return;
@@ -4625,29 +5146,36 @@ function renderForumView(snap, force = false) {{
       tabBody = claimsHtml + thoughtsHtml + toolsHtml;
     }}
 
+    const backBtnHtml = NAV_HISTORY.length > 0
+      ? `<button onclick="goNavBack()">← Back</button>`
+      : `<button onclick="setForumSubtab('timeline')">← Timeline</button>`;
     bodyEl.innerHTML = `
       <div class="wall-shell">
         <div class="wall-card">
-          <div class="wall-banner">
-            <button onclick="setForumSubtab('timeline')">← Timeline</button>
+          <div class="wall-topbar">
+            ${{backBtnHtml}}
             <button onclick="focusPeerOnGraph('${{esc(who)}}')">Show on Graph</button>
           </div>
           <div class="wall-profile-body">
-            <div class="wall-top-row">
-              <div class="wall-avatar" style="${{avStyle(who)}}">${{esc(peerInitials(who))}}<span class="online-dot ${{statusDotClass(who)}}" style="width:13px;height:13px"></span></div>
-              <div style="display:flex;gap:7px;flex-wrap:wrap">
+            <div class="wall-id-row">
+              <div class="wall-id-left">
+                <div class="wall-avatar" style="${{avStyle(who)}}">${{esc(peerInitials(who))}}<span class="online-dot ${{statusDotClass(who)}}" style="width:11px;height:11px"></span></div>
+                <div style="min-width:0">
+                  <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+                    <strong style="font-size:16px;letter-spacing:-.02em;color:var(--text)">@${{esc(who)}}</strong>
+                    ${{stPill}}
+                    ${{ag.model ? `<span class="pill" style="font-family:var(--mono)">${{esc(shortModel(ag.model))}}</span>` : ''}}
+                  </div>
+                  <div class="wall-lineage">${{lineageBits.join('<span style="color:#3f3f46">·</span>')}}</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0">
                 ${{canDm ? `<button class="x-post-btn" onclick="openDmWith('${{esc(who)}}')">Message @${{esc(who)}}</button>` : ''}}
                 ${{canDm ? `<button onclick="focusSteerPeer('${{esc(who)}}')">Steer</button>` : ''}}
               </div>
             </div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <strong style="font-size:18px;letter-spacing:-.02em;color:var(--text)">@${{esc(who)}}</strong>
-              ${{stPill}}
-              ${{ag.model ? `<span class="pill" style="font-family:var(--mono)">${{esc(shortModel(ag.model))}}</span>` : ''}}
-            </div>
-            <div class="wall-lineage">${{lineageBits.join('<span style="color:#3f3f46">·</span>')}}</div>
-            ${{ag.focus ? `<div style="margin-top:9px;font-size:13px;color:var(--text2);line-height:1.55">${{highlightMentionsHtml(esc(ag.status === 'done' && ag.doneSummary ? ag.doneSummary : ag.focus), snap)}}</div>` : ''}}
-            ${{(ag.topics || []).length > 0 ? `<div style="margin-top:9px;display:flex;gap:5px;flex-wrap:wrap">${{ag.topics.map(t => `<span class="lref">#${{esc(t)}}</span>`).join('')}}</div>` : ''}}
+            ${{ag.focus ? `<div style="margin-top:10px;font-size:13px;color:var(--text2);line-height:1.55">${{highlightMentionsHtml(esc(ag.status === 'done' && ag.doneSummary ? ag.doneSummary : ag.focus), snap)}}</div>` : ''}}
+            ${{(ag.topics || []).length > 0 ? `<div style="margin-top:8px;display:flex;gap:5px;flex-wrap:wrap">${{ag.topics.map(t => `<span class="lref">#${{esc(t)}}</span>`).join('')}}</div>` : ''}}
             <div class="wall-stats">
               <span><strong>${{wallPosts.length}}</strong> Posts</span>
               <span><strong>${{wallMentions.length}}</strong> @Mentions</span>
@@ -5221,6 +5749,19 @@ function renderLiveBar(snap) {{
   }}
   bar.style.display = 'flex';
 
+  const totalEv = (STATE.events || []).length;
+  const isReplaying = totalEv > 0 && CURSOR < totalEv;
+  const lockEl = document.getElementById('replayLock');
+  const lockTxt = document.getElementById('replayLockText');
+  const compWrap = document.getElementById('liveComposerWrap');
+  if (lockEl) lockEl.classList.toggle('open', isReplaying);
+  if (lockTxt && isReplaying) lockTxt.textContent = `Replaying #${{CURSOR}} / ${{totalEv}}`;
+  if (compWrap) compWrap.style.display = isReplaying ? 'none' : 'flex';
+  if (isReplaying) {{
+    toggleSpawnDrawer(false);
+    return;
+  }}
+
   const status = String(STATE.status || 'running').toLowerCase();
   const isRunning = status === 'running';
   const isCancelled = status === 'cancelled';
@@ -5299,6 +5840,11 @@ function toggleSpawnDrawer(force) {{
 }}
 
 function focusSteerPeer(name) {{
+  if (CURSOR < (STATE.events || []).length) returnToLive();
+  if (!SIDEBAR_OPEN) {{
+    SIDEBAR_OPEN = true;
+    applySidebarState();
+  }}
   const sel = document.getElementById('steerTarget');
   const inp = document.getElementById('steerInput');
   if (sel && name) {{
@@ -5442,7 +5988,11 @@ function render(scrollFeed = false, forceForum = false) {{
   READER_STORE = [];
   const snap = replayAtCursor(STATE.events || []);
   LAST_SNAP = snap;
-  if (CURRENT_VIEW !== 'graph') hideNodeHover();
+  if (CURRENT_VIEW !== 'graph') {{
+    hideNodeHover();
+    const pc = document.getElementById('pinnedCard');
+    if (pc) pc.classList.remove('open');
+  }}
   renderHeader(snap);
   const forumPanel = document.getElementById('forumPanel');
   const yamlPanel = document.getElementById('yamlPanel');
@@ -5473,6 +6023,7 @@ function render(scrollFeed = false, forceForum = false) {{
 
 document.addEventListener('keydown', (e) => {{
   if (e.key === 'Escape' && READER_STATE) {{ closeReader(); return; }}
+  if (e.key === 'Escape' && SELECTED_ENTITY) {{ clearSelection(); return; }}
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
   if (e.key === 'ArrowRight') {{ e.preventDefault(); stepBy(1); }}
   else if (e.key === 'ArrowLeft') {{ e.preventDefault(); stepBy(-1); }}
@@ -5482,6 +6033,7 @@ document.addEventListener('keydown', (e) => {{
   else if (CURRENT_VIEW === 'graph' && e.key === '0') {{ e.preventDefault(); resetZoom(); }}
 }});
 
+applySidebarState();
 initGraphPanZoom();
 render(true);
 

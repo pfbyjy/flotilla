@@ -887,7 +887,7 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
     # FastAPI `/forum/{session_id}` endpoints, Lean 4 inline Dockerfile compilation, and v0.5.0 Viz UI
     app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
     swarm_app = SwarmApp.model_validate_yaml(app_yaml)
-    assert swarm_app.version == "0.7.0"
+    assert swarm_app.version == "0.8.0"
     assert swarm_app.modal_timeout_sec == 14400
     assert swarm_app.environment is not None and swarm_app.environment.inline_dockerfile is not None
     assert "lean --version" in swarm_app.environment.inline_dockerfile
@@ -970,6 +970,13 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
         "liveBar",
         "sendLiveMessage",
         "renderForumView",
+        "setGraphLayout",
+        "toggleLeafGroup",
+        "toggleUsageExpanded",
+        "returnToLive",
+        "goNavBack",
+        "pinnedCard",
+        "replayLock",
     ):
         assert marker in html
     script_match = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
@@ -1141,3 +1148,25 @@ def test_dead_worker_reconciles_to_idle_and_steer_launches_next_turn(tmp_path: P
         }
     )
     assert [e.id for e in bridge.ledger_entries] == ["L1", "L2", "L3"]
+
+    # 6. Visualizer artifact/fallback discovery must skip peer workspaces & `.lake/` build caches.
+    lean_run = tmp_path / "lean_run"
+    lake_dir = (
+        lean_run
+        / "trials"
+        / "t1"
+        / "step_artifacts"
+        / "research"
+        / "peers"
+        / "lean-proof"
+        / ".lake"
+    )
+    lake_dir.mkdir(parents=True)
+    (lake_dir / "MathlibBig.lean").write_text("theorem huge : True := trivial\n", encoding="utf-8")
+    shared_ok = lean_run / "trials" / "t1" / "step_artifacts" / "research" / "shared"
+    shared_ok.mkdir(parents=True)
+    (shared_ok / "Proof.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+    st_lean = load_viz_state(lean_run)
+    art_names = [a["name"] for a in st_lean["artifacts"]]
+    assert "shared/Proof.lean" in art_names
+    assert not any("MathlibBig.lean" in n or ".lake" in n for n in art_names)

@@ -292,7 +292,7 @@ def create_app(
     async def builder_session_viz(session_id: str, request: Request) -> HTMLResponse:
         try:
             rec = manager.load_session(session_id)
-            state = manager.load_builder_viz_state(session_id)
+            state = manager.load_builder_viz_state(session_id, rec=rec)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         bkey = _extract_bearer(request, "builder_key") or _extract_bearer(request, "api_key")
