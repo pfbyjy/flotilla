@@ -615,14 +615,14 @@ function setFilter(f, btn) {{
 function onScrub(val) {{
   CURSOR = Number(val);
   PINNED_END = CURSOR >= (STATE.events || []).length;
-  render();
+  render(true);
 }}
 
 function stepBy(delta) {{
   const max = (STATE.events || []).length;
   CURSOR = Math.max(0, Math.min(max, CURSOR + delta));
   PINNED_END = CURSOR >= max;
-  render();
+  render(true);
 }}
 
 function togglePlay() {{
@@ -637,6 +637,7 @@ function togglePlay() {{
   if (CURSOR >= max) CURSOR = 0;
   PINNED_END = false;
   btn.textContent = '⏸ Pause';
+  render(true);
   PLAY_TIMER = setInterval(() => {{
     if (CURSOR >= (STATE.events || []).length) {{
       clearInterval(PLAY_TIMER);
@@ -646,7 +647,7 @@ function togglePlay() {{
       return;
     }}
     CURSOR++;
-    render();
+    render(true);
   }}, 650);
 }}
 
@@ -1020,7 +1021,7 @@ function renderInspector(snap) {{
   `;
 }}
 
-function renderFeed() {{
+function renderFeed(scrollIntoView = false) {{
   const feed = document.getElementById('feed');
   const events = STATE.events || [];
   if (events.length === 0) {{
@@ -1062,7 +1063,7 @@ function renderFeed() {{
     const stepNum = idx + 1;
     const cls = stepNum === CURSOR ? 'ev-card current' : (stepNum > CURSOR ? 'ev-card future' : 'ev-card');
     items.push(`
-      <div class="${{cls}}" onclick="onScrub(${{stepNum}})">
+      <div class="${{cls}}" data-step="${{stepNum}}" onclick="onScrub(${{stepNum}})">
         <div class="ev-top">
           <span class="ev-kind k-${{esc(ev.kind)}}">${{esc(ev.kind.replace('_', ' '))}}</span>
           <span class="ev-time">#${{stepNum}} · ${{shortTs(ev.ts)}}</span>
@@ -1071,19 +1072,43 @@ function renderFeed() {{
       </div>
     `);
   }});
+  const prevScroll = feed.scrollTop;
   feed.innerHTML = items.join('') || `<div class="empty">No events match filter.</div>`;
+  if (scrollIntoView) {{
+    let target = feed.querySelector('.ev-card.current');
+    if (!target) {{
+      const cards = Array.from(feed.querySelectorAll('.ev-card[data-step]'));
+      for (const c of cards) {{
+        if (Number(c.getAttribute('data-step')) <= CURSOR) target = c;
+      }}
+    }}
+    if (target) {{
+      target.scrollIntoView({{ behavior: 'smooth', block: 'nearest' }});
+    }} else if (CURSOR === 0) {{
+      feed.scrollTop = 0;
+    }}
+  }} else {{
+    feed.scrollTop = prevScroll;
+  }}
 }}
 
-function render() {{
+function render(scrollFeed = false) {{
   const snap = replayAtCursor(STATE.events || []);
   renderHeader(snap);
   if (CURRENT_VIEW === 'swarm') renderSwarmGraph(snap);
   else renderDagGraph(snap);
   renderInspector(snap);
-  renderFeed();
+  renderFeed(scrollFeed);
 }}
 
-render();
+document.addEventListener('keydown', (e) => {{
+  if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  if (e.key === 'ArrowRight') {{ e.preventDefault(); stepBy(1); }}
+  else if (e.key === 'ArrowLeft') {{ e.preventDefault(); stepBy(-1); }}
+  else if (e.key === ' ') {{ e.preventDefault(); togglePlay(); }}
+}});
+
+render(true);
 
 if (LIVE_MODE) {{
   setInterval(async () => {{
@@ -1092,15 +1117,23 @@ if (LIVE_MODE) {{
       if (!res.ok) return;
       const next = await res.json();
       const prevLen = (STATE.events || []).length;
+      const nextLen = (next.events || []).length;
+      const changed = (
+        nextLen !== prevLen ||
+        next.status !== STATE.status ||
+        next.total_cost_usd !== STATE.total_cost_usd
+      );
+      if (!changed) return;
       STATE = next;
-      if (PINNED_END || CURSOR === prevLen) {{
-        CURSOR = (STATE.events || []).length;
+      const followLatest = PINNED_END || CURSOR === prevLen;
+      if (followLatest) {{
+        CURSOR = nextLen;
       }}
       if (!SELECTED_ROOM && STATE.rooms && STATE.rooms.length > 0) {{
         SELECTED_ROOM = STATE.rooms[0].room_id;
         CURRENT_VIEW = 'swarm';
       }}
-      render();
+      render(followLatest && nextLen > prevLen);
     }} catch (_err) {{}}
   }}, 1000);
 }}
