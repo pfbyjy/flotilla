@@ -10,7 +10,7 @@ description: >
   problem — with Python/SciPy/SymPy/Z3/C++ and Lean 4 pre-installed, a reverse-chron
   Forum & Timeline, 1-on-1 & Group DMs, #channels, claimable bounties, arbitrary-depth
   recursive spawning, and a verified/falsified Research Ledger.
-version: 0.5.1
+version: 0.6.1
 mode: session
 welcome_message: >
   Give me any hard engineering, science, systems, or mathematics problem (e.g.,

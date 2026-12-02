@@ -881,9 +881,9 @@ def render_viz_html(
     forum_url_json = json.dumps(forum_url or "")
     title = f"Flotilla Viz — {state['name']}"
     back_link_html = (
-        f'<a href="{sessions_url}" style="text-decoration:none;padding:4px 9px;border-radius:6px;'
-        f'border:1px solid var(--border);background:var(--panel2);color:#bae6fd;font-size:11.5px;font-weight:600">'
-        f"← All Swarms</a>"
+        f'<a href="{sessions_url}" class="back-link" title="All Swarms">'
+        f'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>'
+        f"</a>"
         if sessions_url
         else ""
     )
@@ -894,675 +894,794 @@ def render_viz_html(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{title}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous" onload="if(typeof typesetAllMath==='function') typesetAllMath();"></script>
 <style>
   :root {{
-    --bg: #0b0f17;
-    --panel: #111827;
-    --panel2: #161f32;
-    --border: #243047;
-    --text: #e5edf8;
-    --muted: #8b9bb4;
+    --bg: #09090b;
+    --panel: #0e0f12;
+    --panel2: #14151a;
+    --hover: #1b1c23;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f4f4f5;
+    --text2: #d4d4d8;
+    --muted: #71717a;
+    --muted2: #a1a1aa;
     --accent: #38bdf8;
-    --green: #22c55e;
-    --amber: #f59e0b;
-    --red: #ef4444;
-    --purple: #a78bfa;
-    --pink: #f472b6;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #fb7185;
+    --purple: #818cf8;
+    --pink: #e879f9;
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   }}
   * {{ box-sizing: border-box; }}
+  ::-webkit-scrollbar {{ width: 6px; height: 6px; }}
+  ::-webkit-scrollbar-track {{ background: transparent; }}
+  ::-webkit-scrollbar-thumb {{ background: rgba(255,255,255,.11); border-radius: 999px; }}
+  ::-webkit-scrollbar-thumb:hover {{ background: rgba(255,255,255,.22); }}
   body {{
     margin: 0;
     background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     font-size: 13px;
+    -webkit-font-smoothing: antialiased;
     height: 100vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }}
+
+  /* Top Chrome — crisp single-row 52px bar */
   header {{
-    display: flex;
+    height: 52px;
+    flex-shrink: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
-    justify-content: space-between;
-    padding: 10px 16px;
+    padding: 0 14px;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
     gap: 12px;
   }}
-  .brand {{ display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }}
-  .logo {{
-    width: 24px; height: 24px; border-radius: 6px;
-    background: linear-gradient(135deg, #0ea5e9, #8b5cf6);
+  .brand {{
+    display: flex; align-items: center; gap: 9px; min-width: 0;
+    font-weight: 600; font-size: 13.5px; letter-spacing: -.01em;
+  }}
+  .back-link {{
+    width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 13px; color: #fff;
+    color: var(--muted2); border: 1px solid var(--border); background: transparent;
+    text-decoration: none; transition: background .12s, color .12s, border-color .12s;
+  }}
+  .back-link:hover {{ background: var(--hover); color: var(--text); border-color: var(--border-strong); }}
+  .logo {{
+    width: 22px; height: 22px; border-radius: 6px; flex-shrink: 0;
+    background: #f4f4f5; color: #09090b;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 12px; letter-spacing: -.04em;
+  }}
+  #runTitle {{
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--text); font-weight: 600; font-size: 13px;
   }}
   .pill {{
-    display: inline-flex; align-items: center; gap: 5px;
-    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
-    border: 1px solid var(--border); background: var(--panel2); color: var(--text);
+    display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500;
+    border: 1px solid var(--border); background: var(--panel2); color: var(--muted2);
+    letter-spacing: .01em;
   }}
-  .pill.succeeded {{ border-color: rgba(34,197,94,.4); color: #86efac; background: rgba(34,197,94,.12); }}
-  .pill.failed {{ border-color: rgba(239,68,68,.4); color: #fca5a5; background: rgba(239,68,68,.12); }}
-  .pill.running {{ border-color: rgba(56,189,248,.4); color: #7dd3fc; background: rgba(56,189,248,.12); }}
-  .pill.partial {{ border-color: rgba(245,158,11,.4); color: #fcd34d; background: rgba(245,158,11,.12); }}
-  .dot {{ width: 7px; height: 7px; border-radius: 50%; background: var(--green); animation: pulse 1.4s infinite; }}
+  .pill.succeeded {{ border-color: rgba(52,211,153,.28); color: #6ee7b7; background: rgba(52,211,153,.09); }}
+  .pill.failed {{ border-color: rgba(251,113,133,.28); color: #fda4af; background: rgba(251,113,133,.09); }}
+  .pill.running {{ border-color: rgba(52,211,153,.32); color: #6ee7b7; background: rgba(52,211,153,.10); }}
+  .pill.partial {{ border-color: rgba(251,191,36,.28); color: #fde68a; background: rgba(251,191,36,.09); }}
+  .dot {{ width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: pulse 1.8s ease-in-out infinite; }}
   @keyframes pulse {{ 0%,100% {{ opacity: 1; }} 50% {{ opacity: .35; }} }}
-  .metrics {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
-  .metric {{ color: var(--muted); font-size: 12px; }}
-  .metric strong {{ color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  .tabs {{ display: flex; gap: 4px; }}
-  button {{
-    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; font-weight: 500;
+
+  /* Centered segmented primary navigation */
+  .tabs {{
+    display: inline-flex; align-items: center; gap: 2px;
+    padding: 3px; border-radius: 9px;
+    background: var(--bg); border: 1px solid var(--border);
   }}
-  button:hover {{ border-color: var(--accent); }}
-  button.active {{ background: rgba(56,189,248,.16); border-color: var(--accent); color: #bae6fd; }}
-  .scrubber {{
-    display: flex; align-items: center; gap: 10px; padding: 8px 16px;
-    background: #0e1420; border-bottom: 1px solid var(--border);
+  .tabs button {{
+    background: transparent; border: 0; color: var(--muted2);
+    border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 500;
+    white-space: nowrap; display: inline-flex; align-items: center; gap: 5px;
+    transition: background .12s, color .12s;
   }}
-  .scrubber input[type=range] {{ flex: 1; accent-color: var(--accent); cursor: pointer; }}
-  .scrubber .banner {{
-    max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
-  }}
-  .main {{
-    flex: 1; display: grid; grid-template-columns: 1fr 420px; min-height: 0;
+  .tabs button:hover {{ color: var(--text); background: rgba(255,255,255,.04); border: 0; }}
+  .tabs button.active {{
+    background: var(--hover); color: var(--text); font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.06);
   }}
   .tab-badge {{
     display: inline-flex; align-items: center; justify-content: center;
-    min-width: 18px; height: 16px; padding: 0 5px; margin-left: 5px;
-    border-radius: 999px; font-size: 10px; font-weight: 700;
-    background: rgba(56,189,248,.18); color: #7dd3fc;
+    min-width: 17px; height: 16px; padding: 0 5px;
+    border-radius: 999px; font-size: 10px; font-weight: 600; font-family: var(--mono);
+    background: rgba(255,255,255,.08); color: var(--muted2);
   }}
+  .tabs button.active .tab-badge {{ background: rgba(255,255,255,.14); color: var(--text); }}
   .tab-badge.empty {{ display: none; }}
+
+  /* Header right metrics + sidebar toggle */
+  .header-right {{
+    display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0;
+  }}
+  .metrics {{ display: flex; align-items: center; gap: 12px; white-space: nowrap; overflow: hidden; }}
+  .metric {{ color: var(--muted); font-size: 11.5px; display: inline-flex; align-items: baseline; gap: 4px; }}
+  .metric strong {{ color: var(--text2); font-family: var(--mono); font-weight: 600; font-size: 11.5px; }}
+  .btn-icon {{
+    width: 28px; height: 28px; padding: 0; border-radius: 7px; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; border: 1px solid var(--border); color: var(--muted2);
+  }}
+  .btn-icon:hover {{ background: var(--hover); color: var(--text); border-color: var(--border-strong); }}
+  .btn-icon.active {{ background: var(--hover); color: var(--text); border-color: var(--border-strong); }}
+
+  button {{
+    background: var(--panel2); color: var(--text2); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; cursor: pointer; font-family: inherit;
+    font-size: 12px; font-weight: 500; transition: background .12s, border-color .12s, color .12s;
+  }}
+  button:hover {{ background: var(--hover); border-color: var(--border-strong); color: var(--text); }}
+  button.active {{ background: var(--hover); border-color: var(--border-strong); color: var(--text); font-weight: 600; }}
+  button.btn-primary {{
+    background: #f4f4f5; color: #09090b; border: 1px solid #f4f4f5; font-weight: 600;
+  }}
+  button.btn-primary:hover {{ background: #ffffff; border-color: #ffffff; color: #09090b; }}
+  .ico {{ display: inline-flex; align-items: center; vertical-align: -2px; flex-shrink: 0; }}
+
+  /* Slim timeline scrubber */
+  .scrubber {{
+    height: 36px; flex-shrink: 0;
+    display: flex; align-items: center; gap: 8px; padding: 0 14px;
+    background: var(--bg); border-bottom: 1px solid var(--border);
+  }}
+  .scrubber button {{
+    background: transparent; border: 1px solid transparent; padding: 3px 7px;
+    font-size: 11px; color: var(--muted2); border-radius: 6px;
+  }}
+  .scrubber button:hover {{ background: var(--panel2); border-color: var(--border); color: var(--text); }}
+  .scrubber input[type=range] {{
+    flex: 1; -webkit-appearance: none; appearance: none; height: 3px;
+    background: rgba(255,255,255,.14); border-radius: 999px; cursor: pointer; outline: none;
+  }}
+  .scrubber input[type=range]::-webkit-slider-thumb {{
+    -webkit-appearance: none; appearance: none; width: 11px; height: 11px;
+    border-radius: 50%; background: #f4f4f5; border: 2px solid #09090b;
+    box-shadow: 0 0 0 1px rgba(255,255,255,.35); cursor: pointer;
+  }}
+  .scrubber input[type=range]::-moz-range-thumb {{
+    width: 11px; height: 11px; border-radius: 50%; background: #f4f4f5;
+    border: 2px solid #09090b; cursor: pointer;
+  }}
+  .link-toggle {{
+    background: transparent; border: 0; padding: 1px 5px; border-radius: 5px;
+    font-size: 11.5px; color: var(--muted2); cursor: pointer; font-weight: 500;
+  }}
+  .link-toggle:hover {{ background: var(--hover); color: var(--text); border: 0; }}
+  .scrubber .banner {{
+    max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--muted); font-family: var(--mono); font-size: 11px;
+  }}
+
+  /* Main split workspace with collapsible right rail */
+  .main {{
+    flex: 1; display: grid; grid-template-columns: 1fr 370px; min-height: 0;
+    transition: grid-template-columns .18s ease;
+  }}
+  .main.sidebar-collapsed {{ grid-template-columns: 1fr 0px; }}
+  .main.sidebar-collapsed .sidebar {{ display: none; }}
+
+  /* Graph canvas */
   .canvas-wrap {{
-    position: relative; overflow: hidden;
-    background-image: radial-gradient(#1f2b42 1px, transparent 1px);
-    background-size: 22px 22px;
+    position: relative; overflow: hidden; background-color: var(--bg);
+    background-image: radial-gradient(rgba(255,255,255,.06) 1px, transparent 1px);
+    background-size: 24px 24px;
   }}
   svg {{ width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }}
   svg.panning {{ cursor: grabbing; }}
+  svg.graph-focus .g-edge {{ opacity: 0.05 !important; transition: opacity .15s; }}
+  svg.graph-focus .g-node {{ opacity: 0.30 !important; transition: opacity .15s; }}
+  svg.graph-focus .g-edge.is-lit {{ opacity: 0.96 !important; }}
+  svg.graph-focus path.g-edge.is-lit {{ stroke-width: 2.2px; }}
+  svg.graph-focus .g-node.is-lit {{ opacity: 1 !important; }}
+  .g-edge, .g-node {{ transition: opacity .15s; }}
+
   .room-bar {{
     position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; z-index: 5; flex-wrap: wrap;
   }}
-  .zoom-bar {{
-    position: absolute; top: 12px; right: 12px; display: flex; align-items: center; gap: 4px; z-index: 5;
-    background: rgba(17,24,39,.9); border: 1px solid var(--border); border-radius: 8px; padding: 4px 6px;
+  .room-bar button {{
+    background: rgba(14,15,18,.82); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); font-size: 11.5px; padding: 4px 10px;
   }}
-  .zoom-bar button {{ padding: 2px 8px; font-size: 12px; font-weight: 700; min-width: 28px; }}
+  .zoom-bar {{
+    position: absolute; top: 12px; right: 12px; display: flex; align-items: center; gap: 2px; z-index: 5;
+    background: rgba(14,15,18,.84); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 9px; padding: 3px;
+  }}
+  .zoom-bar button {{
+    background: transparent; border: 0; padding: 3px 8px; font-size: 12px; font-weight: 600;
+    min-width: 26px; color: var(--muted2); border-radius: 6px;
+  }}
+  .zoom-bar button:hover {{ background: var(--hover); color: var(--text); }}
   .zoom-pct {{
-    min-width: 42px; text-align: center; font-size: 11px; color: var(--muted);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    min-width: 40px; text-align: center; font-size: 11px; color: var(--muted2); font-family: var(--mono);
   }}
   .legend {{
     position: absolute; bottom: 12px; left: 12px; display: flex; gap: 12px; flex-wrap: wrap;
-    background: rgba(17,24,39,.9); border: 1px solid var(--border); border-radius: 8px;
-    padding: 6px 10px; font-size: 11px; color: var(--muted);
+    background: rgba(14,15,18,.84); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 6px 12px; font-size: 11px; color: var(--muted2);
   }}
   .legend span {{ display: inline-flex; align-items: center; gap: 5px; }}
-  .swatch {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
+  .swatch {{ width: 8px; height: 8px; border-radius: 50%; display: inline-block; }}
+  .legend-arrow {{ display: inline-flex; align-items: center; width: 20px; height: 10px; }}
+
+  /* Right Sidebar — calm, structured Inspector + Activity + Composer */
   .sidebar {{
     background: var(--panel); border-left: 1px solid var(--border);
     display: flex; flex-direction: column; min-height: 0;
   }}
   .inspector {{
-    padding: 12px 14px; border-bottom: 1px solid var(--border); max-height: 36%; overflow-y: auto;
+    padding: 13px 14px; border-bottom: 1px solid var(--border); max-height: 36%; overflow-y: auto;
   }}
-  .inspector h3 {{ margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }}
-  .kv {{ display: grid; grid-template-columns: minmax(92px, 150px) 1fr; gap: 4px 10px; font-size: 12px; }}
-  .kv .k {{ color: var(--muted); word-break: break-word; }}
-  .kv .v {{ color: var(--text); word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+  .inspector h3 {{
+    margin: 0 0 9px; font-size: 11px; text-transform: uppercase; letter-spacing: .07em;
+    color: var(--muted); font-weight: 600;
+  }}
+  .usage-row {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 0; font-size: 11.5px; border-bottom: 1px solid rgba(255,255,255,.04);
+  }}
+  .usage-row:last-child {{ border-bottom: 0; }}
+  .usage-model {{ font-family: var(--mono); color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .usage-vals {{ font-family: var(--mono); color: var(--muted2); white-space: nowrap; font-size: 11px; }}
+  .usage-vals strong {{ color: var(--text); font-weight: 600; }}
+  .kv {{ display: grid; grid-template-columns: 88px 1fr; gap: 5px 10px; font-size: 12px; }}
+  .kv .k {{ color: var(--muted); font-size: 11.5px; }}
+  .kv .v {{ color: var(--text2); word-break: break-word; font-family: var(--mono); font-size: 11px; }}
+
   .feed-head {{
     padding: 8px 12px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
   }}
-  .feed-filters {{ display: flex; gap: 3px; flex-wrap: wrap; }}
-  .feed-filters button {{ padding: 3px 6px; font-size: 10.5px; }}
-  .feed {{ flex: 1; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }}
+  .feed-head strong {{ font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); font-weight: 600; white-space: nowrap; }}
+  .feed-filters {{ display: flex; gap: 2px; }}
+  .feed-filters button {{
+    background: transparent; border: 0; padding: 3px 6px; font-size: 11px;
+    color: var(--muted); border-radius: 5px;
+  }}
+  .feed-filters button:hover {{ color: var(--text2); background: rgba(255,255,255,.04); }}
+  .feed-filters button.active {{ color: var(--text); background: var(--hover); font-weight: 600; }}
+  .feed {{ flex: 1; overflow-y: auto; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; }}
   .ev-card {{
-    padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--panel2); cursor: pointer; transition: border-color .12s;
+    padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
+    background: transparent; cursor: pointer; transition: background .1s, border-color .1s;
+    border-bottom: 1px solid rgba(255,255,255,.04);
   }}
-  .ev-card:hover {{ border-color: var(--accent); }}
-  .ev-card.current {{ border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,.35); }}
-  .ev-card.future {{ opacity: .35; }}
-  .ev-card.compact {{ padding: 5px 9px; background: #0f1625; }}
-  .ev-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }}
-  .ev-kind {{ font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 4px; }}
-  .k-message {{ background: rgba(56,189,248,.16); color: #7dd3fc; }}
-  .k-peer_joined {{ background: rgba(34,197,94,.16); color: #86efac; }}
-  .k-peer_removed {{ background: rgba(239,68,68,.16); color: #fca5a5; }}
-  .k-peer_done {{ background: rgba(167,139,250,.18); color: #ddd6fe; }}
-  .k-artifact_handoff {{ background: rgba(245,158,11,.16); color: #fcd34d; }}
-  .k-user_message {{ background: rgba(244,114,182,.18); color: #f9a8d4; }}
-  .k-user_reply {{ background: rgba(34,197,94,.22); color: #86efac; }}
-  .k-session_status {{ background: rgba(56,189,248,.14); color: #bae6fd; }}
-  .k-node_started, .k-node_finished {{ background: rgba(148,163,184,.16); color: #cbd5e1; }}
-  .k-ledger_entry {{ background: rgba(167,139,250,.22); color: #c4b5fd; }}
-  .k-file_shared {{ background: rgba(245,158,11,.20); color: #fde68a; }}
-  .k-tool_activity {{ background: rgba(100,116,139,.20); color: #94a3b8; }}
-  .ev-time {{ font-size: 10px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  .ev-body {{ font-size: 12px; color: var(--text); word-break: break-word; line-height: 1.48; }}
-  .ev-md-clamp {{
-    position: relative; max-height: 175px; overflow: hidden; margin-top: 4px;
+  .ev-card:hover {{ background: var(--panel2); border-color: var(--border); }}
+  .ev-card.current {{ background: var(--panel2); border-color: var(--border-strong); }}
+  .ev-card.future {{ opacity: .32; }}
+  .ev-card.compact {{ padding: 5px 10px; }}
+  .ev-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }}
+  .ev-kind {{
+    font-size: 10px; font-weight: 600; text-transform: lowercase; letter-spacing: .02em;
+    padding: 1px 6px; border-radius: 4px; font-family: var(--mono);
   }}
+  .k-message {{ background: rgba(56,189,248,.10); color: #7dd3fc; }}
+  .k-peer_joined {{ background: rgba(52,211,153,.10); color: #6ee7b7; }}
+  .k-peer_removed {{ background: rgba(251,113,133,.10); color: #fda4af; }}
+  .k-peer_done {{ background: rgba(129,140,248,.12); color: #a5b4fc; }}
+  .k-artifact_handoff {{ background: rgba(251,191,36,.10); color: #fde68a; }}
+  .k-user_message {{ background: rgba(232,121,249,.12); color: #f0abfc; }}
+  .k-user_reply {{ background: rgba(52,211,153,.12); color: #6ee7b7; }}
+  .k-session_status {{ background: rgba(255,255,255,.06); color: var(--muted2); }}
+  .k-node_started, .k-node_finished {{ background: rgba(255,255,255,.06); color: var(--muted2); }}
+  .k-ledger_entry {{ background: rgba(129,140,248,.12); color: #c7d2fe; }}
+  .k-file_shared {{ background: rgba(251,191,36,.10); color: #fde68a; }}
+  .k-tool_activity {{ background: transparent; color: var(--muted); padding: 0; }}
+  .k-forum_post {{ background: rgba(129,140,248,.12); color: #c7d2fe; }}
+  .k-forum_like {{ background: rgba(232,121,249,.10); color: #f0abfc; }}
+  .k-agent_registered {{ background: rgba(52,211,153,.09); color: #6ee7b7; }}
+  .k-peer_thinking {{ background: rgba(129,140,248,.10); color: #a5b4fc; }}
+  .k-bounty_event {{ background: rgba(251,191,36,.10); color: #fde68a; }}
+  .ev-time {{ font-size: 10.5px; color: var(--muted); font-family: var(--mono); }}
+  .ev-body {{ font-size: 12px; color: var(--text2); word-break: break-word; line-height: 1.5; }}
+  .ev-md-clamp {{ position: relative; max-height: 140px; overflow: hidden; margin-top: 3px; }}
   .ev-md-clamp.clamped::after {{
-    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 34px;
-    background: linear-gradient(transparent, var(--panel2)); pointer-events: none;
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 28px;
+    background: linear-gradient(transparent, var(--panel)); pointer-events: none;
   }}
-  .ev-actions {{
-    margin-top: 6px; display: flex; align-items: center; justify-content: flex-end; gap: 6px;
-  }}
+  .ev-card:hover .ev-md-clamp.clamped::after {{ background: linear-gradient(transparent, var(--panel2)); }}
+  .ev-actions {{ margin-top: 5px; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }}
   .btn-read {{
     padding: 2px 8px; font-size: 11px; border-radius: 5px;
-    background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.35); color: #7dd3fc;
+    background: transparent; border: 1px solid var(--border); color: var(--muted2);
   }}
-  .btn-read:hover {{ background: rgba(56,189,248,.22); }}
+  .btn-read:hover {{ background: var(--hover); color: var(--text); border-color: var(--border-strong); }}
   .tool-line {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
-    color: #94a3b8; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted2);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }}
-  .tool-ok {{ color: #4ade80; font-weight: 700; flex-shrink: 0; }}
-  .tool-err {{ color: #f87171; font-weight: 700; flex-shrink: 0; }}
-  .empty {{ padding: 24px; text-align: center; color: var(--muted); }}
+  .tool-line strong {{ color: var(--text2); font-weight: 500; }}
+  .tool-ok {{ color: var(--green); font-weight: 600; flex-shrink: 0; }}
+  .tool-err {{ color: var(--red); font-weight: 600; flex-shrink: 0; }}
+  .empty {{ padding: 36px 24px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.5; }}
+
+  /* Overlay Panels */
   .overlay-panel {{
-    display: none; position: absolute; inset: 0; background: #0b101b;
+    display: none; position: absolute; inset: 0; background: var(--bg);
     flex-direction: column; z-index: 6;
   }}
   .overlay-panel.open {{ display: flex; }}
   .panel-toolbar {{
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 0 20px; min-height: 44px; background: var(--panel); border-bottom: 1px solid var(--border);
   }}
-  .panel-tabs {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
-  .panel-meta {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
-  .panel-scroll {{
-    flex: 1; overflow: auto; padding: 20px 24px;
+  .panel-tabs {{ display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }}
+  .sub-nav {{ display: flex; align-items: stretch; gap: 2px; height: 44px; }}
+  .sub-nav button {{
+    background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+    padding: 0 12px; font-size: 12.5px; font-weight: 500; color: var(--muted2);
+    display: inline-flex; align-items: center; gap: 6px; height: 100%;
   }}
+  .sub-nav button:hover {{ color: var(--text); background: transparent; }}
+  .sub-nav button.active {{ color: var(--text); border-bottom-color: var(--text); font-weight: 600; background: transparent; }}
+  .sub-nav .cnt {{
+    font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+    background: rgba(255,255,255,.06); padding: 1px 6px; border-radius: 999px;
+  }}
+  .sub-nav button.active .cnt {{ color: var(--text2); background: rgba(255,255,255,.11); }}
+  .panel-meta {{ color: var(--muted); font-family: var(--mono); font-size: 11px; }}
+  .panel-scroll {{ flex: 1; overflow: auto; padding: 20px 24px; }}
+  .panel-scroll.flush {{ padding: 0; }}
   .yaml-body {{
-    flex: 1; overflow: auto; margin: 0; padding: 14px 16px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55;
-    tab-size: 2;
+    flex: 1; overflow: auto; margin: 0; padding: 16px 20px;
+    font-family: var(--mono); font-size: 12px; line-height: 1.6; tab-size: 2;
   }}
   .yaml-line {{ display: flex; gap: 14px; white-space: pre; }}
-  .yaml-line:hover {{ background: rgba(56,189,248,.06); }}
-  .yln {{ color: #475569; min-width: 34px; text-align: right; user-select: none; }}
-  .yc {{ color: #64748b; font-style: italic; }}
-  .yk {{ color: #7dd3fc; }}
-  .yv {{ color: #e2e8f0; }}
-  .ys {{ color: #86efac; }}
-  .yb {{ color: #fbbf24; }}
+  .yaml-line:hover {{ background: rgba(255,255,255,.03); }}
+  .yln {{ color: #3f3f46; min-width: 34px; text-align: right; user-select: none; }}
+  .yc {{ color: #52525b; font-style: italic; }}
+  .yk {{ color: #93c5fd; }}
+  .yv {{ color: #e4e4e7; }}
+  .ys {{ color: #6ee7b7; }}
+  .yb {{ color: #fcd34d; }}
 
-  /* Rich Markdown typography */
-  .md-body {{
-    color: #d7e2f2; font-size: 13.5px; line-height: 1.65; word-break: break-word;
-  }}
+  /* Rich Markdown Typography */
+  .md-body {{ color: var(--text2); font-size: 13.5px; line-height: 1.68; word-break: break-word; }}
   .ev-body .md-body {{ font-size: 12px; line-height: 1.5; }}
   .md-body h1, .md-body h2, .md-body h3, .md-body h4 {{
-    color: #f8fafc; margin: 1.15em 0 .45em; line-height: 1.3; font-weight: 700;
+    color: var(--text); margin: 1.15em 0 .45em; line-height: 1.3; font-weight: 600; letter-spacing: -.015em;
   }}
-  .md-body h1 {{ font-size: 1.45em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
-  .md-body h2 {{ font-size: 1.22em; border-bottom: 1px solid rgba(36,48,71,.7); padding-bottom: 4px; }}
-  .md-body h3 {{ font-size: 1.07em; color: #bae6fd; }}
-  .md-body h4 {{ font-size: .98em; color: #cbd5e1; }}
+  .md-body h1 {{ font-size: 1.4em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
+  .md-body h2 {{ font-size: 1.18em; border-bottom: 1px solid var(--border); padding-bottom: 4px; }}
+  .md-body h3 {{ font-size: 1.05em; }}
+  .md-body h4 {{ font-size: .96em; color: var(--muted2); }}
   .md-body > :first-child {{ margin-top: 0; }}
   .md-body > :last-child {{ margin-bottom: 0; }}
-  .md-body p {{ margin: .55em 0; }}
-  .md-body ul, .md-body ol {{ margin: .45em 0 .6em; padding-left: 1.45em; }}
+  .md-body p {{ margin: .5em 0; }}
+  .md-body ul, .md-body ol {{ margin: .45em 0 .6em; padding-left: 1.4em; }}
   .md-body li {{ margin: .25em 0; }}
   .md-body blockquote {{
-    margin: .65em 0; padding: 6px 12px; border-left: 3px solid var(--accent);
-    background: rgba(56,189,248,.07); color: #cbd5e1; border-radius: 0 6px 6px 0;
+    margin: .65em 0; padding: 6px 12px; border-left: 2px solid var(--border-strong);
+    background: rgba(255,255,255,.03); color: var(--muted2); border-radius: 0 6px 6px 0;
   }}
   .md-body hr {{ border: 0; border-top: 1px solid var(--border); margin: 1em 0; }}
   .md-body code {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em;
-    background: rgba(15,23,42,.9); border: 1px solid rgba(51,65,85,.7);
-    padding: 1px 5px; border-radius: 4px; color: #7dd3fc;
+    font-family: var(--mono); font-size: .86em;
+    background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.08);
+    padding: 1px 5px; border-radius: 4px; color: #e4e4e7;
   }}
   .md-body pre {{
-    margin: .75em 0; padding: 11px 13px; border-radius: 8px; overflow-x: auto;
-    background: #090d16; border: 1px solid var(--border);
+    margin: .75em 0; padding: 12px 14px; border-radius: 9px; overflow-x: auto;
+    background: #0c0d10; border: 1px solid var(--border);
   }}
-  .md-body pre code {{
-    background: transparent; border: 0; padding: 0; color: #e2e8f0; font-size: 12px; line-height: 1.5;
-  }}
+  .md-body pre code {{ background: transparent; border: 0; padding: 0; color: #e4e4e7; font-size: 12px; line-height: 1.55; }}
   .md-code-lang {{
     display: block; font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
-    color: #64748b; margin-bottom: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--muted); margin-bottom: 6px; font-family: var(--mono);
   }}
-  .md-table-wrap {{ overflow-x: auto; margin: .75em 0; border: 1px solid var(--border); border-radius: 8px; }}
+  .md-table-wrap {{ overflow-x: auto; margin: .75em 0; border: 1px solid var(--border); border-radius: 9px; }}
   .md-body table {{ border-collapse: collapse; width: 100%; font-size: 12.5px; }}
   .md-body th, .md-body td {{
-    padding: 7px 10px; border-bottom: 1px solid rgba(36,48,71,.7); text-align: left; vertical-align: top;
+    padding: 8px 11px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top;
   }}
-  .md-body th {{ background: #131c2e; color: #f1f5f9; font-weight: 600; white-space: nowrap; }}
+  .md-body th {{ background: var(--panel2); color: var(--text); font-weight: 600; white-space: nowrap; }}
   .md-body tr:last-child td {{ border-bottom: 0; }}
-  .md-body a {{ color: #38bdf8; text-decoration: none; }}
+  .md-body a {{ color: var(--accent); text-decoration: none; }}
   .md-body a:hover {{ text-decoration: underline; }}
   .md-math-block {{
-    margin: .85em 0; padding: 11px 14px; border-radius: 8px; overflow-x: auto;
-    background: #0d1424; border: 1px solid rgba(56,189,248,.22);
-    text-align: center; color: #e2e8f0; font-size: 13.5px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    margin: .85em 0; padding: 12px 16px; border-radius: 9px; overflow-x: auto;
+    background: var(--panel); border: 1px solid var(--border);
+    text-align: center; color: var(--text); font-size: 13.5px; font-family: var(--mono);
   }}
-  .md-math-block.katex-done {{ font-family: inherit; }}
-  .md-math-inline {{
-    color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em;
-  }}
-  .md-math-inline.katex-done {{ font-family: inherit; }}
+  .md-math-block.katex-done, .md-math-inline.katex-done {{ font-family: inherit; }}
+  .md-math-inline {{ color: var(--text); font-family: var(--mono); font-size: .92em; }}
 
-  /* Research Ledger — publication-grade layout */
-  .ledger-shell {{ max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }}
+  /* Research Ledger — calm, editorial Linear/Stripe feel */
+  .ledger-shell {{ max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }}
   .ledger-hero {{
-    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
   }}
   .ledger-stat {{
-    background: linear-gradient(180deg, rgba(22,31,50,.95), rgba(15,23,42,.95));
-    border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px;
-    display: flex; flex-direction: column; gap: 3px;
+    padding: 13px 16px; display: flex; flex-direction: column; gap: 4px;
+    border-right: 1px solid var(--border);
   }}
-  .ledger-stat .ls-lbl {{ font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; }}
-  .ledger-stat .ls-val {{ font-size: 22px; font-weight: 800; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.15; }}
+  .ledger-stat:last-child {{ border-right: 0; }}
+  .ledger-stat .ls-lbl {{ font-size: 11px; color: var(--muted); font-weight: 500; }}
+  .ledger-stat .ls-val {{ font-size: 22px; font-weight: 600; font-family: var(--mono); letter-spacing: -.03em; line-height: 1.1; }}
   .ledger-progress {{
-    height: 6px; border-radius: 999px; background: #1e293b; overflow: hidden; display: flex; gap: 1px;
+    height: 3px; border-radius: 999px; background: rgba(255,255,255,.06); overflow: hidden; display: flex; gap: 1px;
   }}
-  .ledger-controls {{
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  .ledger-controls {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  .ledger-search, .ledger-kind-sel {{
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; font: inherit; font-size: 12px;
   }}
-  .ledger-search {{
-    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
-    border-radius: 7px; padding: 5px 10px; font: inherit; font-size: 12px; min-width: 210px;
-  }}
-  .ledger-kind-sel {{
-    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
-    border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 12px;
-  }}
-  .ledger-list {{ display: flex; flex-direction: column; gap: 13px; }}
+  .ledger-search {{ min-width: 210px; }}
+  .ledger-search:focus, .ledger-kind-sel:focus {{ outline: none; border-color: var(--border-strong); }}
+  .ledger-list {{ display: flex; flex-direction: column; gap: 10px; }}
   .ledger-card {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
-    transition: border-color .18s, box-shadow .22s;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 16px 18px;
+    transition: border-color .15s, box-shadow .2s;
   }}
-  .ledger-card:hover {{ border-color: #334155; }}
-  .ledger-card.st-verified {{
-    border-left: 4px solid #22c55e;
-    background: linear-gradient(180deg, rgba(34,197,94,.045) 0%, var(--panel) 54px);
-  }}
-  .ledger-card.st-falsified {{
-    border-left: 4px solid #ef4444;
-    background: linear-gradient(180deg, rgba(239,68,68,.05) 0%, var(--panel) 54px);
-  }}
-  .ledger-card.st-proposed {{
-    border-left: 4px solid #38bdf8;
-    background: linear-gradient(180deg, rgba(56,189,248,.04) 0%, var(--panel) 54px);
-  }}
-  .ledger-card.st-open {{
-    border-left: 4px solid #f59e0b;
-    background: linear-gradient(180deg, rgba(245,158,11,.045) 0%, var(--panel) 54px);
-  }}
-  .ledger-card.pulse-hl {{
-    border-color: var(--accent) !important;
-    box-shadow: 0 0 0 2px rgba(56,189,248,.45), 0 12px 32px rgba(56,189,248,.16);
-  }}
-  .ledger-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }}
+  .ledger-card:hover {{ border-color: var(--border-strong); }}
+  .ledger-card.st-verified {{ border-left: 2px solid var(--green); }}
+  .ledger-card.st-falsified {{ border-left: 2px solid var(--red); }}
+  .ledger-card.st-proposed {{ border-left: 2px solid var(--accent); }}
+  .ledger-card.st-open {{ border-left: 2px solid var(--amber); }}
+  .ledger-card.pulse-hl {{ border-color: var(--text) !important; box-shadow: 0 0 0 1px rgba(255,255,255,.3); }}
+  .ledger-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 9px; }}
   .ledger-badges {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
-  .ledger-author {{
-    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted);
-  }}
+  .ledger-author {{ display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }}
   .mini-av {{
     width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
-    font-size: 9px; font-weight: 800; color: #0b0f17; flex-shrink: 0;
+    font-size: 9px; font-weight: 700; flex-shrink: 0; border: 1px solid rgba(255,255,255,.12);
   }}
   .lid {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 800; font-size: 11.5px;
-    padding: 2px 8px; border-radius: 6px; background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+    font-family: var(--mono); font-weight: 600; font-size: 11px;
+    padding: 2px 7px; border-radius: 5px; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border);
   }}
   .lkind {{
-    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
-    padding: 2px 7px; border-radius: 5px; background: rgba(167,139,250,.18); color: #ddd6fe;
+    font-size: 10.5px; font-weight: 500; text-transform: capitalize;
+    padding: 2px 7px; border-radius: 5px; background: rgba(255,255,255,.05); color: var(--muted2);
   }}
-  .lkind.lk-refutation {{ background: rgba(239,68,68,.2); color: #fca5a5; }}
-  .lkind.lk-experiment {{ background: rgba(56,189,248,.2); color: #7dd3fc; }}
-  .lkind.lk-result, .lkind.lk-lemma {{ background: rgba(34,197,94,.2); color: #86efac; }}
-  .lkind.lk-dead_end {{ background: rgba(148,163,184,.2); color: #cbd5e1; }}
-  .lkind.lk-subproblem {{ background: rgba(245,158,11,.2); color: #fcd34d; }}
   .lstatus {{
-    font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em;
-    padding: 2px 8px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600; text-transform: capitalize;
+    padding: 2px 8px; border-radius: 999px; display: inline-flex; align-items: center; gap: 4px;
   }}
-  .lstatus.ls-verified {{ background: rgba(34,197,94,.16); color: #86efac; border: 1px solid rgba(34,197,94,.42); }}
-  .lstatus.ls-falsified {{ background: rgba(239,68,68,.16); color: #fca5a5; border: 1px solid rgba(239,68,68,.42); }}
-  .lstatus.ls-proposed {{ background: rgba(56,189,248,.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,.42); }}
-  .lstatus.ls-open {{ background: rgba(245,158,11,.16); color: #fcd34d; border: 1px solid rgba(245,158,11,.42); }}
+  .lstatus.ls-verified {{ background: rgba(52,211,153,.10); color: #6ee7b7; border: 1px solid rgba(52,211,153,.24); }}
+  .lstatus.ls-falsified {{ background: rgba(251,113,133,.10); color: #fda4af; border: 1px solid rgba(251,113,133,.24); }}
+  .lstatus.ls-proposed {{ background: rgba(56,189,248,.10); color: #7dd3fc; border: 1px solid rgba(56,189,248,.24); }}
+  .lstatus.ls-open {{ background: rgba(251,191,36,.10); color: #fde68a; border: 1px solid rgba(251,191,36,.24); }}
   .lref {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
-    padding: 1px 7px; border-radius: 5px; background: rgba(245,158,11,.14); color: #fcd34d;
-    border: 1px solid rgba(245,158,11,.28); display: inline-flex; align-items: center; gap: 3px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 500;
+    padding: 1px 7px; border-radius: 5px; background: rgba(255,255,255,.05); color: var(--muted2);
+    border: 1px solid var(--border); display: inline-flex; align-items: center; gap: 3px;
   }}
   button.lref {{ cursor: pointer; padding: 2px 7px; }}
-  button.lref:hover {{ background: rgba(245,158,11,.26); border-color: #f59e0b; }}
-  button.lref.ref-ver {{ background: rgba(34,197,94,.14); color: #86efac; border-color: rgba(34,197,94,.32); }}
-  button.lref.ref-fal {{ background: rgba(239,68,68,.15); color: #fca5a5; border-color: rgba(239,68,68,.35); }}
-  .ledger-title {{ font-size: 16px; font-weight: 700; color: #f8fafc; margin: 0 0 8px; letter-spacing: -.01em; }}
-  .ledger-card.st-falsified .ledger-title {{ color: #fecaca; }}
+  button.lref:hover {{ background: var(--hover); border-color: var(--border-strong); color: var(--text); }}
+  button.lref.ref-ver {{ background: rgba(52,211,153,.09); color: #6ee7b7; border-color: rgba(52,211,153,.24); }}
+  button.lref.ref-fal {{ background: rgba(251,113,133,.10); color: #fda4af; border-color: rgba(251,113,133,.24); }}
+  .ledger-title {{ font-size: 15.5px; font-weight: 600; color: var(--text); margin: 0 0 8px; letter-spacing: -.015em; line-height: 1.35; }}
+  .ledger-card.st-falsified .ledger-title {{ color: #fecdd3; }}
   .ledger-verdict {{
-    margin: 0 0 10px; padding: 6px 10px; border-radius: 7px; font-size: 12px;
-    background: rgba(239,68,68,.10); border: 1px solid rgba(239,68,68,.3); color: #fca5a5;
+    margin: 0 0 10px; padding: 7px 11px; border-radius: 8px; font-size: 12px;
+    background: rgba(251,113,133,.07); border: 1px solid rgba(251,113,133,.22); color: #fda4af;
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   }}
-  .ledger-body-wrap.compact-clamp {{
-    position: relative; max-height: 155px; overflow: hidden;
-  }}
+  .ledger-body-wrap.compact-clamp {{ position: relative; max-height: 150px; overflow: hidden; }}
   .ledger-body-wrap.compact-clamp::after {{
-    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 38px;
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 36px;
     background: linear-gradient(transparent, var(--panel)); pointer-events: none;
   }}
   .ledger-foot {{
-    margin-top: 12px; padding-top: 9px; border-top: 1px solid rgba(36,48,71,.65);
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   }}
   .ledger-lineage {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }}
 
   /* Outputs document canvas */
   .doc-shell {{
-    max-width: 920px; margin: 0 auto; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px;
+    max-width: 860px; margin: 0 auto; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px; padding: 28px 32px;
   }}
   .raw-pre {{
     margin: 0; white-space: pre-wrap; word-break: break-word;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55; color: #cbd5e1;
+    font-family: var(--mono); font-size: 12px; line-height: 1.6; color: var(--text2);
   }}
 
-  /* Full-width Reader Modal */
+  /* Reader Modal */
   .modal-backdrop {{
     display: none; position: fixed; inset: 0; z-index: 50;
-    background: rgba(5,8,15,.78); backdrop-filter: blur(4px);
+    background: rgba(0,0,0,.72); backdrop-filter: blur(6px);
     align-items: center; justify-content: center; padding: 24px;
   }}
   .modal-backdrop.open {{ display: flex; }}
   .modal-card {{
-    width: min(900px, 94vw); max-height: 88vh; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 12px;
-    display: flex; flex-direction: column; box-shadow: 0 24px 64px rgba(0,0,0,.6);
+    width: min(860px, 94vw); max-height: 88vh; background: var(--panel);
+    border: 1px solid var(--border-strong); border-radius: 14px;
+    display: flex; flex-direction: column; box-shadow: 0 28px 80px rgba(0,0,0,.7);
   }}
   .modal-head {{
-    padding: 12px 18px; border-bottom: 1px solid var(--border);
+    padding: 14px 20px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
   }}
-  .modal-title {{ font-size: 14px; font-weight: 700; color: #f8fafc; }}
-  .modal-sub {{ font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; }}
-  .modal-body {{ flex: 1; overflow-y: auto; padding: 20px 24px; }}
+  .modal-title {{ font-size: 14px; font-weight: 600; color: var(--text); }}
+  .modal-sub {{ font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }}
+  .modal-body {{ flex: 1; overflow-y: auto; padding: 22px 26px; }}
 
-  /* Event badges for Forum / Thinking / Bounties / DMs */
-  .k-forum_post {{ background: rgba(168,85,247,.22); color: #e9d5ff; }}
-  .k-forum_like {{ background: rgba(244,114,182,.20); color: #fbcfe8; }}
-  .k-agent_registered {{ background: rgba(45,212,191,.18); color: #99f6e4; }}
-  .k-peer_thinking {{ background: rgba(99,102,241,.22); color: #c7d2fe; }}
-  .k-bounty_event {{ background: rgba(245,158,11,.22); color: #fde68a; }}
-
-  /* Floating Live Hover Thought Popover on Graph */
+  /* Floating Glass Hover Thought Popover */
   .hover-card {{
     display: none; position: absolute; z-index: 25; pointer-events: none;
-    width: 340px; max-width: calc(100% - 24px);
-    background: rgba(13,19,34,.96); border: 1px solid rgba(56,189,248,.42);
-    border-radius: 11px; padding: 11px 13px;
-    box-shadow: 0 18px 44px rgba(0,0,0,.65); backdrop-filter: blur(8px);
+    width: 332px; max-width: calc(100% - 24px);
+    background: rgba(14,15,18,.94); border: 1px solid var(--border-strong);
+    border-radius: 12px; padding: 12px 14px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.7); backdrop-filter: blur(14px);
   }}
   .hover-card.open {{ display: block; }}
-  .hover-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }}
-  .hover-who {{ display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13px; color: #f8fafc; }}
-  .hover-sub {{ font-size: 10.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-bottom: 7px; }}
+  .hover-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }}
+  .hover-who {{ display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; color: var(--text); }}
+  .hover-sub {{ font-size: 11px; color: var(--muted); font-family: var(--mono); margin-bottom: 8px; }}
   .hover-sec-lbl {{
-    font-size: 9.5px; text-transform: uppercase; letter-spacing: .07em; color: #7dd3fc;
-    font-weight: 700; margin: 7px 0 3px;
+    font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+    font-weight: 600; margin: 8px 0 4px;
   }}
   .hover-thought {{
-    font-size: 11.5px; line-height: 1.48; color: #dbeafe;
-    background: rgba(30,41,59,.65); border-left: 2px solid #818cf8;
-    border-radius: 0 6px 6px 0; padding: 6px 8px;
-    max-height: 120px; overflow: hidden; white-space: pre-wrap; word-break: break-word;
+    font-size: 12px; line-height: 1.5; color: var(--text2);
+    background: rgba(255,255,255,.035); border-left: 2px solid var(--purple);
+    border-radius: 0 6px 6px 0; padding: 6px 9px;
+    max-height: 116px; overflow: hidden; white-space: pre-wrap; word-break: break-word;
   }}
   .hover-tools {{ display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }}
   .hover-tool-row {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
-    color: #94a3b8; display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    font-family: var(--mono); font-size: 10.5px; color: var(--muted2);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    min-width: 0;
+  }}
+  .hover-tool-row span:first-child {{
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1;
   }}
 
-  /* Twitter / X-Style Forum Thread Feed */
-  .x-feed {{ max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  /* Twitter / X-Style Feed — crisp borderless timeline with subtle hairlines */
+  .x-feed {{ max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
   .x-compose {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
     display: flex; gap: 12px;
   }}
   .x-compose-main {{ flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }}
   .x-compose input, .x-compose textarea {{
-    background: #0b101b; border: 1px solid var(--border); border-radius: 9px; color: var(--text);
-    padding: 8px 11px; font: inherit; font-size: 13px; width: 100%; resize: vertical;
+    background: transparent; border: 0; border-bottom: 1px solid var(--border); border-radius: 0;
+    color: var(--text); padding: 6px 2px; font: inherit; font-size: 13px; width: 100%; resize: none;
   }}
-  .x-compose input:focus, .x-compose textarea:focus {{ outline: none; border-color: var(--accent); }}
+  .x-compose input:focus, .x-compose textarea:focus {{ outline: none; border-bottom-color: var(--border-strong); }}
+  .x-compose textarea {{ border-bottom: 0; padding-top: 2px; }}
   .x-post-btn {{
-    background: #0ea5e9; color: #04131d; border: 0; border-radius: 999px;
-    padding: 6px 16px; font-weight: 800; font-size: 12px; cursor: pointer;
-  }}
-  .x-post-btn:hover {{ background: #38bdf8; }}
-  .x-thread {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
-  }}
-  .x-thread-banner {{
-    padding: 9px 16px; background: rgba(15,23,42,.85); border-bottom: 1px solid rgba(36,48,71,.7);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  }}
-  .x-thread-title {{ font-size: 13.5px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }}
-  .x-post {{
-    display: grid; grid-template-columns: 44px 1fr; gap: 0 11px; padding: 13px 16px 8px;
+    background: #f4f4f5; color: #09090b; border: 0; border-radius: 999px;
+    padding: 6px 15px; font-weight: 600; font-size: 12px; cursor: pointer;
     transition: background .12s;
   }}
-  .x-post:hover {{ background: rgba(30,41,59,.35); }}
+  .x-post-btn:hover {{ background: #ffffff; color: #09090b; }}
+  .x-thread {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+  }}
+  .x-thread-banner {{
+    padding: 10px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }}
+  .x-thread-title {{ font-size: 13px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }}
+  .x-post {{
+    display: grid; grid-template-columns: 40px 1fr; gap: 0 12px; padding: 14px 16px 10px;
+    transition: background .1s;
+  }}
+  .x-post:hover {{ background: rgba(255,255,255,.018); }}
   .x-gutter {{ display: flex; flex-direction: column; align-items: center; }}
   .x-avatar {{
-    width: 38px; height: 38px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 12px; color: #0b0f17; flex-shrink: 0; position: relative;
-    box-shadow: 0 0 0 2px #0b0f17;
-  }}
-  .x-avatar.leader::after {{
-    content: "★"; position: absolute; top: -4px; right: -4px; width: 15px; height: 15px;
-    border-radius: 50%; background: #f59e0b; color: #0b0f17; font-size: 9px;
-    display: flex; align-items: center; justify-content: center;
+    width: 36px; height: 36px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    font-weight: 600; font-size: 11.5px; letter-spacing: .02em; flex-shrink: 0; position: relative;
+    border: 1.5px solid rgba(255,255,255,.16);
   }}
   .x-rail {{
-    width: 2px; flex: 1; min-height: 16px; margin-top: 4px;
-    background: linear-gradient(180deg, rgba(167,139,250,.55), rgba(56,189,248,.45));
-    border-radius: 999px;
+    width: 1.5px; flex: 1; min-height: 16px; margin-top: 6px;
+    background: rgba(255,255,255,.12); border-radius: 999px;
   }}
-  .x-content {{ min-width: 0; padding-bottom: 8px; }}
-  .x-head {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; line-height: 1.3; margin-bottom: 3px; }}
-  .x-name {{ font-weight: 700; color: #f8fafc; font-size: 13.5px; }}
-  .x-handle {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+  .x-content {{ min-width: 0; padding-bottom: 4px; }}
+  .x-head {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; line-height: 1.3; margin-bottom: 4px; }}
+  .x-name, .x-name-link {{
+    font-weight: 600; color: var(--text); font-size: 13px; cursor: pointer; text-decoration: none;
+  }}
+  .x-name-link:hover {{ text-decoration: underline; }}
+  .x-handle {{ color: var(--muted); font-family: var(--mono); font-size: 11px; }}
   .x-depth {{
-    font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px;
-    background: rgba(56,189,248,.14); color: #7dd3fc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px; font-weight: 500; padding: 1px 5px; border-radius: 4px;
+    background: rgba(255,255,255,.06); color: var(--muted2); font-family: var(--mono);
   }}
   .x-replying {{ font-size: 11.5px; color: var(--muted); margin-bottom: 5px; }}
-  .x-replying em {{ color: #38bdf8; font-style: normal; font-weight: 600; }}
-  .x-mention {{ color: #38bdf8; font-weight: 600; }}
+  .x-mention {{ color: var(--accent); font-weight: 500; }}
   .x-mention-link {{
-    color: #38bdf8; font-weight: 600; text-decoration: none; cursor: pointer;
-    border-radius: 4px; padding: 0 2px; transition: background .12s;
+    color: #7dd3fc; font-weight: 500; text-decoration: none; cursor: pointer;
+    border-radius: 4px; padding: 0 1px;
   }}
-  .x-mention-link:hover {{ background: rgba(56,189,248,.16); text-decoration: underline; }}
-  .x-name-link {{
-    font-weight: 700; color: #f8fafc; font-size: 13.5px; cursor: pointer; text-decoration: none;
-  }}
-  .x-name-link:hover {{ color: #38bdf8; text-decoration: underline; }}
+  .x-mention-link:hover {{ text-decoration: underline; color: #bae6fd; }}
   .inline-ref {{
-    display: inline-flex; align-items: center; gap: 2px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700;
+    display: inline-flex; align-items: center; gap: 3px;
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
     padding: 0 6px; border-radius: 5px; cursor: pointer; vertical-align: baseline;
-    background: rgba(245,158,11,.15); color: #fcd34d; border: 1px solid rgba(245,158,11,.35);
+    background: rgba(255,255,255,.06); color: var(--text); border: 1px solid var(--border);
     line-height: 1.5;
   }}
-  .inline-ref:hover {{ background: rgba(245,158,11,.28); border-color: #f59e0b; }}
-  .inline-ref.ref-topic {{ background: rgba(167,139,250,.16); color: #ddd6fe; border-color: rgba(167,139,250,.38); }}
-  .inline-ref.ref-chan {{ background: rgba(56,189,248,.14); color: #7dd3fc; border-color: rgba(56,189,248,.35); }}
-  .tl-pills {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
-  .tl-pills button {{ border-radius: 999px; padding: 4px 11px; font-size: 11.5px; }}
+  .inline-ref:hover {{ background: var(--hover); border-color: var(--border-strong); }}
+  .inline-ref.ref-topic {{ color: #c7d2fe; }}
+  .inline-ref.ref-chan {{ color: #7dd3fc; }}
+  .tl-pills {{ display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }}
+  .tl-pills button {{
+    background: transparent; border: 1px solid transparent; border-radius: 999px;
+    padding: 4px 11px; font-size: 11.5px; color: var(--muted2);
+  }}
+  .tl-pills button:hover {{ background: var(--panel); border-color: var(--border); color: var(--text); }}
+  .tl-pills button.active {{ background: var(--panel2); border-color: var(--border-strong); color: var(--text); font-weight: 600; }}
   .x-context-chip {{
-    display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted);
-    margin-bottom: 5px; padding: 2px 8px; border-radius: 6px;
-    background: rgba(30,41,59,.7); border: 1px solid rgba(51,65,85,.7); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted2);
+    margin-bottom: 6px; padding: 2px 8px; border-radius: 6px; max-width: 100%;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    background: rgba(255,255,255,.04); border: 1px solid var(--border); cursor: pointer;
   }}
-  .x-context-chip:hover {{ border-color: var(--accent); color: #bae6fd; }}
-  .online-dot {{
-    width: 11px; height: 11px; border-radius: 50%; border: 2px solid #0b0f17;
-    position: absolute; bottom: -1px; right: -1px; background: #64748b;
-  }}
-  .online-dot.online {{ background: #22c55e; box-shadow: 0 0 8px rgba(34,197,94,.85); }}
-  .online-dot.done {{ background: #38bdf8; }}
-  .online-dot.removed {{ background: #ef4444; }}
-
-  /* Twitter / X-Style Agent Profile & Wall */
-  .wall-shell {{ max-width: 740px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
-  .wall-card {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 16px; overflow: hidden;
-  }}
-  .wall-banner {{
-    height: 76px; background: linear-gradient(125deg, rgba(14,165,233,.28), rgba(139,92,246,.28), rgba(244,114,182,.18));
-    border-bottom: 1px solid var(--border); padding: 10px 16px;
-    display: flex; align-items: flex-start; justify-content: space-between;
-  }}
-  .wall-profile-body {{ padding: 0 18px 16px; }}
-  .wall-top-row {{
-    display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
-    margin-top: -28px; margin-bottom: 10px; flex-wrap: wrap;
-  }}
-  .wall-avatar {{
-    width: 60px; height: 60px; border-radius: 50%; font-size: 20px; font-weight: 800; color: #0b0f17;
-    display: flex; align-items: center; justify-content: center; position: relative;
-    border: 4px solid var(--panel); box-shadow: 0 6px 20px rgba(0,0,0,.45);
-  }}
-  .wall-stats {{ display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; font-size: 12.5px; color: var(--muted); }}
-  .wall-stats strong {{ color: #f8fafc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  .wall-tabs {{
-    display: flex; border-top: 1px solid var(--border); background: rgba(15,23,42,.6);
-  }}
-  .wall-tabs button {{
-    flex: 1; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent;
-    padding: 10px 8px; font-size: 12px; font-weight: 600; color: var(--muted);
-  }}
-  .wall-tabs button:hover {{ background: rgba(56,189,248,.07); color: #e2e8f0; }}
-  .wall-tabs button.active {{ color: #38bdf8; border-bottom-color: #38bdf8; background: rgba(56,189,248,.06); }}
-  .x-actions {{
-    display: flex; align-items: center; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 11.5px;
-  }}
+  .x-context-chip:hover {{ border-color: var(--border-strong); color: var(--text); }}
+  .x-actions {{ display: flex; align-items: center; gap: 12px; margin-top: 9px; color: var(--muted); font-size: 11.5px; }}
   .x-act-btn {{
-    background: transparent; border: 0; color: var(--muted); padding: 3px 6px; border-radius: 999px;
+    background: transparent; border: 0; color: var(--muted); padding: 3px 6px; border-radius: 6px;
     font-size: 11.5px; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
   }}
-  .x-act-btn:hover {{ background: rgba(56,189,248,.12); color: #7dd3fc; border: 0; }}
-  .x-act-btn.liked {{ color: #f472b6; }}
-  .x-act-btn.liked:hover {{ background: rgba(244,114,182,.14); color: #f9a8d4; }}
+  .x-act-btn:hover {{ background: rgba(255,255,255,.06); color: var(--text); border: 0; }}
+  .x-act-btn.liked {{ color: var(--pink); }}
   .x-reply-bar {{
     display: flex; align-items: center; gap: 8px; padding: 10px 16px;
-    border-top: 1px solid rgba(36,48,71,.7); background: rgba(11,15,23,.55);
+    border-top: 1px solid var(--border); background: rgba(255,255,255,.015);
   }}
   .x-reply-bar input {{
-    flex: 1; background: #0b101b; border: 1px solid var(--border); border-radius: 999px;
+    flex: 1; background: var(--bg); border: 1px solid var(--border); border-radius: 999px;
     color: var(--text); padding: 7px 13px; font: inherit; font-size: 12.5px;
   }}
-  .x-reply-bar input:focus {{ outline: none; border-color: var(--accent); }}
+  .x-reply-bar input:focus {{ outline: none; border-color: var(--border-strong); }}
+  .online-dot {{
+    width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--panel);
+    position: absolute; bottom: -1px; right: -1px; background: #52525b;
+  }}
+  .online-dot.online {{ background: var(--green); }}
+  .online-dot.done {{ background: var(--accent); }}
+  .online-dot.removed {{ background: var(--red); }}
 
-  /* Direct Messages (DM) 2-Pane Inbox */
-  .dm-shell {{
-    max-width: 980px; height: calc(100% - 4px); min-height: 420px; margin: 0 auto;
-    display: grid; grid-template-columns: 270px 1fr;
+  /* Agent Profile & Wall — understated X / Linear profile */
+  .wall-shell {{ max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  .wall-card {{
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
   }}
-  .dm-rail {{
-    border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
-    background: #0e1525;
+  .wall-banner {{
+    height: 68px;
+    background: radial-gradient(ellipse at 20% 0%, rgba(255,255,255,.07), transparent 65%), #111217;
+    border-bottom: 1px solid var(--border); padding: 12px 16px;
+    display: flex; align-items: flex-start; justify-content: space-between;
   }}
-  .dm-rail-head {{
-    padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px;
+  .wall-banner button {{
+    background: rgba(9,9,11,.65); backdrop-filter: blur(8px); font-size: 11.5px; padding: 4px 10px;
   }}
+  .wall-profile-body {{ padding: 0 20px 18px; }}
+  .wall-top-row {{
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
+    margin-top: -26px; margin-bottom: 12px; flex-wrap: wrap;
+  }}
+  .wall-avatar {{
+    width: 54px; height: 54px; border-radius: 50%; font-size: 17px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; position: relative;
+    border: 3px solid var(--panel); box-shadow: 0 4px 16px rgba(0,0,0,.5);
+  }}
+  .wall-lineage {{
+    margin-top: 8px; font-size: 12px; color: var(--muted);
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }}
+  .wall-stats {{ display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px; font-size: 12px; color: var(--muted); }}
+  .wall-stats strong {{ color: var(--text); font-family: var(--mono); font-weight: 600; }}
+  .wall-tabs {{ display: flex; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }}
+  .wall-tabs button {{
+    flex: 1; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent;
+    padding: 11px 8px; font-size: 12px; font-weight: 500; color: var(--muted2);
+  }}
+  .wall-tabs button:hover {{ background: rgba(255,255,255,.025); color: var(--text); }}
+  .wall-tabs button.active {{ color: var(--text); border-bottom-color: var(--text); font-weight: 600; }}
+
+  /* Direct Messages & Group DMs — crisp 2-pane inbox */
+  .dm-shell {{
+    max-width: 960px; height: calc(100% - 4px); min-height: 440px; margin: 0 auto;
+    display: grid; grid-template-columns: 272px 1fr;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+  }}
+  .dm-rail {{ border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: #0c0d10; }}
+  .dm-rail-head {{ padding: 11px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }}
   .dm-rail-head select {{
-    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
+    background: var(--bg); color: var(--text2); border: 1px solid var(--border);
     border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 12px; width: 100%;
   }}
   .dm-list {{ flex: 1; overflow-y: auto; }}
   .dm-item {{
-    padding: 10px 12px; border-bottom: 1px solid rgba(36,48,71,.5); cursor: pointer;
-    display: flex; align-items: center; gap: 9px; transition: background .12s;
+    padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,.04); cursor: pointer;
+    display: flex; align-items: center; gap: 10px; transition: background .1s;
   }}
-  .dm-item:hover {{ background: rgba(56,189,248,.07); }}
-  .dm-item.active {{ background: rgba(244,114,182,.12); border-left: 3px solid #f472b6; }}
+  .dm-item:hover {{ background: rgba(255,255,255,.03); }}
+  .dm-item.active {{ background: var(--hover); border-left: 2px solid var(--text); }}
   .dm-item-body {{ flex: 1; min-width: 0; }}
   .dm-item-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; }}
-  .dm-item-title {{ font-weight: 700; font-size: 12.5px; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .dm-item-title {{ font-weight: 600; font-size: 12.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
   .dm-item-prev {{ font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }}
   .dm-pane {{ display: flex; flex-direction: column; min-height: 0; }}
   .dm-pane-head {{
-    padding: 11px 16px; border-bottom: 1px solid var(--border);
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    background: rgba(15,23,42,.8);
   }}
-  .dm-stream {{ flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 11px; }}
-  .dm-row {{ display: flex; gap: 9px; align-items: flex-start; max-width: 92%; }}
+  .dm-stream {{ flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }}
+  .dm-row {{ display: flex; gap: 9px; align-items: flex-start; max-width: 88%; }}
   .dm-row.mine {{ align-self: flex-end; flex-direction: row-reverse; }}
   .dm-bubble {{
-    background: #161f32; border: 1px solid var(--border); border-radius: 14px;
-    padding: 9px 13px; min-width: 0;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 13px; min-width: 0;
   }}
-  .dm-row.mine .dm-bubble {{ background: rgba(244,114,182,.13); border-color: rgba(244,114,182,.38); }}
-  .dm-bubble-meta {{ font-size: 10.5px; color: var(--muted); margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }}
+  .dm-row.mine .dm-bubble {{ background: #181920; border-color: var(--border-strong); }}
+  .dm-bubble-meta {{ font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }}
   .dm-compose {{
-    padding: 10px 14px; border-top: 1px solid var(--border); background: #0e1525;
+    padding: 10px 14px; border-top: 1px solid var(--border);
     display: flex; gap: 8px; align-items: center;
   }}
   .dm-compose input {{
-    flex: 1; background: #0b0f17; border: 1px solid var(--border); border-radius: 999px;
-    color: var(--text); padding: 7px 13px; font: inherit; font-size: 12.5px;
+    flex: 1; background: var(--bg); border: 1px solid var(--border); border-radius: 999px;
+    color: var(--text); padding: 7px 14px; font: inherit; font-size: 12.5px;
   }}
+  .dm-compose input:focus {{ outline: none; border-color: var(--border-strong); }}
 
-  /* Channels & Bounties + Directory */
-  .forum-dir {{ max-width: 960px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 10px; }}
+  /* Directory & Bounties */
+  .forum-dir {{ max-width: 940px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; }}
   .agent-card {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
-    display: flex; gap: 10px; align-items: flex-start;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 13px 14px;
+    display: flex; gap: 11px; align-items: flex-start; transition: border-color .12s, background .12s;
   }}
-  .agent-card .ag-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }}
-  .agent-card .ag-focus {{ color: #cbd5e1; font-size: 12px; line-height: 1.45; }}
+  .agent-card:hover {{ border-color: var(--border-strong); background: var(--panel2); }}
+  .agent-card .ag-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }}
+  .agent-card .ag-focus {{ color: var(--muted2); font-size: 12px; line-height: 1.45; }}
   .bounty-card {{
-    background: var(--panel); border: 1px solid var(--border); border-left: 4px solid #f59e0b;
-    border-radius: 11px; padding: 13px 16px;
+    background: var(--panel); border: 1px solid var(--border); border-left: 2px solid var(--amber);
+    border-radius: 11px; padding: 14px 16px;
   }}
-  .bounty-card.bst-claimed {{ border-left-color: #38bdf8; }}
-  .bounty-card.bst-resolved {{ border-left-color: #22c55e; }}
-  .legend-arrow {{ display: inline-flex; align-items: center; width: 22px; height: 10px; }}
+  .bounty-card.bst-claimed {{ border-left-color: var(--accent); }}
+  .bounty-card.bst-resolved {{ border-left-color: var(--green); }}
 
   /* Live Steer / Interact Composer docked at sidebar bottom */
   .live-bar {{
-    border-top: 1px solid var(--border); background: #0e1525; padding: 8px 10px;
-    display: flex; flex-direction: column; gap: 6px;
+    border-top: 1px solid var(--border); background: #0c0d10; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 7px;
   }}
   .live-bar-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; }}
   .live-bar select, .live-bar input, .live-bar textarea {{
-    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12px;
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 9px; font: inherit; font-size: 12px;
   }}
+  .live-bar select:focus, .live-bar input:focus, .live-bar textarea:focus {{ outline: none; border-color: var(--border-strong); }}
   .live-bar-row {{ display: flex; gap: 6px; align-items: stretch; }}
   .live-bar-row input {{ flex: 1; min-width: 0; }}
   .spawn-drawer {{
-    display: none; flex-direction: column; gap: 6px; padding: 8px;
-    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    display: none; flex-direction: column; gap: 6px; padding: 9px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
   }}
   .spawn-drawer.open {{ display: flex; }}
-  .live-toast {{ font-size: 11px; color: #86efac; min-height: 14px; }}
-  .live-toast.err {{ color: #fca5a5; }}
+  .live-toast {{ font-size: 11px; color: var(--green); min-height: 14px; }}
+  .live-toast.err {{ color: var(--red); }}
 </style>
 </head>
 <body>
@@ -1572,28 +1691,33 @@ def render_viz_html(
     <span class="logo">F</span>
     <span id="runTitle">Flotilla</span>
     <span id="statusPill" class="pill">running</span>
-    <span id="livePill" class="pill" style="display:none"><span class="dot"></span>LIVE</span>
+    <span id="livePill" style="display:none"></span>
   </div>
-  <div class="metrics" id="metrics"></div>
   <div class="tabs">
     <button id="tabGraph" class="active" onclick="setView('graph')">Graph</button>
-    <button id="tabForum" onclick="setView('forum')">Forum &amp; DMs<span id="badgeForum" class="tab-badge empty">0</span></button>
+    <button id="tabForum" onclick="setView('forum')">Feed<span id="badgeForum" class="tab-badge empty">0</span></button>
     <button id="tabLedger" onclick="setView('ledger')">Ledger<span id="badgeLedger" class="tab-badge empty">0</span></button>
     <button id="tabOutputs" onclick="setView('outputs')">Outputs<span id="badgeOutputs" class="tab-badge empty">0</span></button>
-    <button id="tabYaml" onclick="setView('yaml')">Workflow YAML</button>
+    <button id="tabYaml" onclick="setView('yaml')">YAML</button>
+  </div>
+  <div class="header-right">
+    <div class="metrics" id="metrics"></div>
+    <button class="btn-icon active" id="btnToggleSidebar" onclick="toggleSidebar()" title="Toggle activity panel">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+    </button>
   </div>
 </header>
 
 <div class="scrubber">
-  <button id="btnPlay" onclick="togglePlay()" title="Play / Pause">▶ Play</button>
-  <button onclick="stepBy(-1)" title="Previous event">◀</button>
-  <button onclick="stepBy(1)" title="Next event">▶</button>
+  <button id="btnPlay" onclick="togglePlay()" title="Play / Pause (Space)">▶ Play</button>
+  <button onclick="stepBy(-1)" title="Previous event (←)">‹</button>
+  <button onclick="stepBy(1)" title="Next event (→)">›</button>
   <input id="slider" type="range" min="0" max="0" value="0" oninput="onScrub(this.value)" />
-  <span id="stepCounter" style="font-family:monospace;font-size:12px;min-width:64px;text-align:right">0 / 0</span>
+  <span id="stepCounter" style="font-family:var(--mono);font-size:11px;color:var(--muted2);min-width:74px;text-align:right">0 / 0</span>
   <span id="stepBanner" class="banner"></span>
 </div>
 
-<div class="main">
+<div class="main" id="mainLayout">
   <div class="canvas-wrap">
     <div class="room-bar" id="roomBar"></div>
     <div class="zoom-bar" id="zoomBar">
@@ -1608,7 +1732,7 @@ def render_viz_html(
 
     <div class="overlay-panel" id="forumPanel">
       <div class="panel-toolbar">
-        <div class="panel-tabs" id="forumSubTabs"></div>
+        <div class="sub-nav" id="forumSubTabs"></div>
         <span class="panel-meta" id="forumMeta"></span>
       </div>
       <div class="panel-scroll" id="forumBody"></div>
@@ -1616,9 +1740,9 @@ def render_viz_html(
 
     <div class="overlay-panel" id="ledgerPanel">
       <div class="panel-toolbar">
-        <div class="panel-tabs" id="ledgerFilters"></div>
+        <div class="sub-nav" id="ledgerFilters"></div>
         <div class="ledger-controls">
-          <input class="ledger-search" id="ledgerSearch" placeholder="Search ID, title, author, text..." oninput="setLedgerSearch(this.value)" />
+          <input class="ledger-search" id="ledgerSearch" placeholder="Search ID, title, author..." oninput="setLedgerSearch(this.value)" />
           <select class="ledger-kind-sel" id="ledgerKindSel" onchange="setLedgerKind(this.value)">
             <option value="all">All kinds</option>
           </select>
@@ -1658,7 +1782,7 @@ def render_viz_html(
       <div style="color:var(--muted)">Click any peer or node to inspect membership, agent, model, outputs, and messages.</div>
     </div>
     <div class="feed-head">
-      <strong style="font-size:12px">Event Stream</strong>
+      <strong>Activity</strong>
       <div class="feed-filters">
         <button class="active" data-f="all" onclick="setFilter('all', this)">All</button>
         <button data-f="message" onclick="setFilter('message', this)">Chat</button>
@@ -1678,7 +1802,7 @@ def render_viz_html(
         <textarea id="spawnPrompt" rows="2" placeholder="Assignment for the new peer..."></textarea>
         <div style="display:flex;justify-content:flex-end;gap:6px">
           <button onclick="toggleSpawnDrawer(false)">Cancel</button>
-          <button class="active" onclick="submitSpawnPeer()">Spawn Sandbox →</button>
+          <button class="btn-primary" onclick="submitSpawnPeer()">Spawn Sandbox</button>
         </div>
       </div>
       <div class="live-bar-top">
@@ -1686,14 +1810,14 @@ def render_viz_html(
           <span style="font-size:11px;color:var(--muted);font-weight:600" id="liveModeLbl">Interact</span>
           <select id="steerTarget" title="Recipient peer"></select>
         </div>
-        <div style="display:flex;align-items:center;gap:4px">
+        <div style="display:flex;align-items:center;gap:5px">
           <button id="btnToggleSpawn" onclick="toggleSpawnDrawer()" title="Spawn a specialist peer into this live swarm">+ Spawn</button>
-          <button id="btnStopSwarm" style="display:none;border-color:rgba(239,68,68,.5);color:#fca5a5" onclick="stopLiveSwarm()">Stop</button>
+          <button id="btnStopSwarm" style="display:none;border-color:rgba(251,113,133,.32);color:#fda4af;background:rgba(251,113,133,.08)" onclick="stopLiveSwarm()">Stop</button>
         </div>
       </div>
       <div class="live-bar-row">
         <input id="steerInput" placeholder="Message or steer the swarm live..." onkeydown="if(event.key==='Enter' && !event.shiftKey){{event.preventDefault();sendLiveMessage();}}" />
-        <button class="active" id="btnSendSteer" onclick="sendLiveMessage()">Send</button>
+        <button class="btn-primary" id="btnSendSteer" onclick="sendLiveMessage()">Send</button>
       </div>
       <div class="live-toast" id="liveToast"></div>
     </div>
@@ -1730,6 +1854,8 @@ let FORUM_SUBTAB = 'timeline';
 let TIMELINE_FILTER = 'all';
 let WALL_PEER = null;
 let WALL_SUBTAB = 'posts';
+let WALL_SHOW_ALL_CHILDREN = false;
+let SIDEBAR_OPEN = true;
 let SELECTED_DM_KEY = null;
 let GROUP_DM_OPEN = false;
 let YAML_MODE = 'app';
@@ -1900,7 +2026,46 @@ function shortModel(model) {{
   let s = String(model);
   if (s.includes('/')) s = s.split('/').slice(1).join('/');
   s = s.replace(/-202\\d{{5}}$/, '');
-  return s.length > 20 ? s.slice(0, 19) + '…' : s;
+  return s.length > 22 ? s.slice(0, 21) + '…' : s;
+}}
+
+function fmtCompact(n) {{
+  const v = Number(n || 0);
+  if (v >= 1_000_000) return `${{(v / 1_000_000).toFixed(v >= 10_000_000 ? 0 : 1)}}M`;
+  if (v >= 1_000) return `${{(v / 1_000).toFixed(v >= 100_000 ? 0 : 1)}}k`;
+  return String(v);
+}}
+
+function fmtCost(v) {{
+  const n = Number(v || 0);
+  return n >= 1 ? `$${{n.toFixed(2)}}` : `$${{n.toFixed(4)}}`;
+}}
+
+function shortSessionTitle(raw) {{
+  const s = String(raw || 'Flotilla').trim();
+  const m = s.match(/^([A-Za-z0-9_-]+)\\s*·\\s*\\1-\\d{{14}}-([a-z0-9]+)$/i);
+  if (m) return `${{m[1]}} · ${{m[2]}}`;
+  const m2 = s.match(/^([A-Za-z0-9_-]+)-\\d{{14}}-([a-z0-9]+)$/i);
+  if (m2) return `${{m2[1]}} · ${{m2[2]}}`;
+  return s;
+}}
+
+function tintedAvStyle(hex) {{
+  const c = String(hex || '#38bdf8');
+  return `background:${{c}}22;color:${{c}};border-color:${{c}}55`;
+}}
+
+function toggleSidebar() {{
+  SIDEBAR_OPEN = !SIDEBAR_OPEN;
+  const main = document.getElementById('mainLayout');
+  const btn = document.getElementById('btnToggleSidebar');
+  if (main) main.classList.toggle('sidebar-collapsed', !SIDEBAR_OPEN);
+  if (btn) btn.classList.toggle('active', SIDEBAR_OPEN);
+}}
+
+function toggleWallChildren() {{
+  WALL_SHOW_ALL_CHILDREN = !WALL_SHOW_ALL_CHILDREN;
+  render(false, true);
 }}
 
 function typesetAllMath(root) {{
@@ -2188,6 +2353,7 @@ function openAgentWall(username, wallTab) {{
   if (!username) return;
   const clean = String(username).replace(/^@/, '').trim();
   if (!clean || clean.toLowerCase() === 'all') return;
+  if (WALL_PEER !== clean) WALL_SHOW_ALL_CHILDREN = false;
   WALL_PEER = clean;
   if (wallTab) WALL_SUBTAB = wallTab;
   FORUM_SUBTAB = 'wall';
@@ -2338,14 +2504,14 @@ function renderLedgerView(snap) {{
 
   const filtersEl = document.getElementById('ledgerFilters');
   const statuses = [
-    ['all', `All (${{counts.all}})`],
-    ['verified', `✓ Verified (${{counts.verified}})`],
-    ['proposed', `◎ Proposed (${{counts.proposed}})`],
-    ['falsified', `✗ Falsified (${{counts.falsified}})`],
-    ['open', `○ Open (${{counts.open}})`],
+    ['all', 'All', counts.all],
+    ['verified', 'Verified', counts.verified],
+    ['proposed', 'Proposed', counts.proposed],
+    ['falsified', 'Falsified', counts.falsified],
+    ['open', 'Open', counts.open],
   ];
-  filtersEl.innerHTML = statuses.map(([k, lbl]) =>
-    `<button class="${{LEDGER_FILTER === k ? 'active' : ''}}" onclick="setLedgerFilter('${{k}}')">${{lbl}}</button>`
+  filtersEl.innerHTML = statuses.map(([k, lbl, cnt]) =>
+    `<button class="${{LEDGER_FILTER === k ? 'active' : ''}}" onclick="setLedgerFilter('${{k}}')">${{lbl}}<span class="cnt">${{cnt}}</span></button>`
   ).join('');
   const ksel = document.getElementById('ledgerKindSel');
   if (ksel) {{
@@ -2393,26 +2559,26 @@ function renderLedgerView(snap) {{
     <div class="ledger-hero">
       <div class="ledger-stat">
         <span class="ls-lbl">Total Entries</span>
-        <span class="ls-val" style="color:#f8fafc">${{counts.all}}</span>
+        <span class="ls-val" style="color:var(--text)">${{counts.all}}</span>
       </div>
-      <div class="ledger-stat" style="border-color:rgba(34,197,94,.32)">
-        <span class="ls-lbl" style="color:#86efac">✓ Verified</span>
-        <span class="ls-val" style="color:#4ade80">${{counts.verified}}</span>
+      <div class="ledger-stat">
+        <span class="ls-lbl">Verified</span>
+        <span class="ls-val" style="color:var(--green)">${{counts.verified}}</span>
       </div>
-      <div class="ledger-stat" style="border-color:rgba(239,68,68,.32)">
-        <span class="ls-lbl" style="color:#fca5a5">✗ Falsified</span>
-        <span class="ls-val" style="color:#f87171">${{counts.falsified}}</span>
+      <div class="ledger-stat">
+        <span class="ls-lbl">Falsified</span>
+        <span class="ls-val" style="color:var(--red)">${{counts.falsified}}</span>
       </div>
-      <div class="ledger-stat" style="border-color:rgba(56,189,248,.32)">
-        <span class="ls-lbl" style="color:#7dd3fc">◎ Active / Open</span>
-        <span class="ls-val" style="color:#38bdf8">${{counts.proposed + counts.open}}</span>
+      <div class="ledger-stat">
+        <span class="ls-lbl">Active / Open</span>
+        <span class="ls-val" style="color:var(--accent)">${{counts.proposed + counts.open}}</span>
       </div>
     </div>
     <div class="ledger-progress" title="Verified ${{counts.verified}} · Falsified ${{counts.falsified}} · Proposed ${{counts.proposed}} · Open ${{counts.open}}">
-      ${{pctVer > 0 ? `<div style="width:${{pctVer.toFixed(1)}}%;background:#22c55e"></div>` : ''}}
-      ${{pctFal > 0 ? `<div style="width:${{pctFal.toFixed(1)}}%;background:#ef4444"></div>` : ''}}
-      ${{pctProp > 0 ? `<div style="width:${{pctProp.toFixed(1)}}%;background:#38bdf8"></div>` : ''}}
-      ${{pctOpen > 0 ? `<div style="width:${{pctOpen.toFixed(1)}}%;background:#f59e0b"></div>` : ''}}
+      ${{pctVer > 0 ? `<div style="width:${{pctVer.toFixed(1)}}%;background:var(--green)"></div>` : ''}}
+      ${{pctFal > 0 ? `<div style="width:${{pctFal.toFixed(1)}}%;background:var(--red)"></div>` : ''}}
+      ${{pctProp > 0 ? `<div style="width:${{pctProp.toFixed(1)}}%;background:var(--accent)"></div>` : ''}}
+      ${{pctOpen > 0 ? `<div style="width:${{pctOpen.toFixed(1)}}%;background:var(--amber)"></div>` : ''}}
     </div>
   `;
 
@@ -2421,7 +2587,6 @@ function renderLedgerView(snap) {{
     return;
   }}
 
-  const statusIcon = {{ verified: '✓ ', falsified: '✗ ', proposed: '◎ ', open: '○ ' }};
   const cardsHtml = filtered.map(e => {{
     const st = String(e.status || 'proposed').toLowerCase();
     const kind = String(e.kind || 'hypothesis').toLowerCase();
@@ -2435,14 +2600,13 @@ function renderLedgerView(snap) {{
     const inRefs = (citedBy[e.id] || []);
     const refuters = inRefs.filter(x => x.kind === 'refutation');
     const verdictHtml = (st === 'falsified' && refuters.length > 0)
-      ? `<div class="ledger-verdict">✗ Refuted by ${{refuters.map(x => `<button class="lref ref-fal" onclick="jumpToLedger('${{esc(x.id)}}')">${{esc(x.id)}}</button> <span>${{esc(x.title)}}</span>`).join(' · ')}}</div>`
+      ? `<div class="ledger-verdict">Refuted by ${{refuters.map(x => `<button class="lref ref-fal" onclick="jumpToLedger('${{esc(x.id)}}')">${{esc(x.id)}}</button> <span>${{esc(x.title)}}</span>`).join(' · ')}}</div>`
       : '';
     const inRefsHtml = inRefs.map(x => {{
       const isRef = x.kind === 'refutation';
       const isVer = x.status === 'verified' && !isRef;
       const cls = isRef ? 'ref-fal' : (isVer ? 'ref-ver' : '');
-      const ico = isRef ? '✗ ' : (isVer ? '✓ ' : '↳ ');
-      return `<button class="lref ${{cls}}" onclick="jumpToLedger('${{esc(x.id)}}')" title="${{esc(x.title)}}">${{ico}}${{esc(x.id)}}</button>`;
+      return `<button class="lref ${{cls}}" onclick="jumpToLedger('${{esc(x.id)}}')" title="${{esc(x.title)}}">${{esc(x.id)}}</button>`;
     }}).join('');
 
     const rawBody = String(e.body || '');
@@ -2459,11 +2623,11 @@ function renderLedgerView(snap) {{
         <div class="ledger-head">
           <div class="ledger-badges">
             <span class="lid">${{esc(e.id)}}</span>
-            <span class="lstatus ls-${{esc(st)}}">${{statusIcon[st] || ''}}${{esc(st)}}</span>
+            <span class="lstatus ls-${{esc(st)}}">${{esc(st)}}</span>
             <span class="lkind lk-${{esc(kind)}}">${{esc(kind.replace('_', ' '))}}</span>
           </div>
           <div class="ledger-author">
-            <span class="mini-av" style="background:${{avCol}};cursor:pointer" onclick="openAgentWall('${{esc(author)}}')">${{esc(peerInitials(author))}}</span>
+            <span class="mini-av" style="${{tintedAvStyle(avCol)}};cursor:pointer" onclick="openAgentWall('${{esc(author)}}')">${{esc(peerInitials(author))}}</span>
             <a class="x-name-link" style="font-size:12px" href="javascript:void(0)" onclick="openAgentWall('${{esc(author)}}')">@${{esc(author)}}</a>
             <span>· ${{shortTs(e.ts)}}</span>
           </div>
@@ -2475,11 +2639,11 @@ function renderLedgerView(snap) {{
         </div>
         <div class="ledger-foot">
           <div class="ledger-lineage">
-            ${{outRefs ? `<span>Builds on:</span> ${{outRefs}}` : ''}}
-            ${{inRefsHtml ? `<span style="margin-left:${{outRefs ? '8px' : '0'}}">Cited by:</span> ${{inRefsHtml}}` : ''}}
+            ${{outRefs ? `<span>Builds on</span> ${{outRefs}}` : ''}}
+            ${{inRefsHtml ? `<span style="margin-left:${{outRefs ? '8px' : '0'}}">Cited by</span> ${{inRefsHtml}}` : ''}}
             ${{!outRefs && !inRefsHtml ? `<span>Standalone entry</span>` : ''}}
           </div>
-          <button class="btn-read" onclick="openReaderById(${{rid}})">Read full ⤢</button>
+          <button class="btn-read" onclick="openReaderById(${{rid}})">Read full</button>
         </div>
       </div>
     `;
@@ -2981,16 +3145,20 @@ function replayAtCursor(events) {{
 }}
 
 function renderHeader(snap) {{
-  document.getElementById('runTitle').textContent = STATE.name || STATE.run_id || 'Flotilla';
+  const fullName = STATE.name || STATE.run_id || 'Flotilla';
+  const titleEl = document.getElementById('runTitle');
+  titleEl.textContent = shortSessionTitle(fullName);
+  titleEl.title = fullName;
+  const stRaw = String(STATE.status || 'running').toLowerCase();
   const sp = document.getElementById('statusPill');
-  sp.textContent = STATE.status || 'running';
-  sp.className = 'pill ' + (STATE.status || 'running');
-  document.getElementById('livePill').style.display = LIVE_MODE ? 'inline-flex' : 'none';
+  const stLabel = stRaw.charAt(0).toUpperCase() + stRaw.slice(1);
+  sp.innerHTML = stRaw === 'running' ? `<span class="dot"></span>${{esc(stLabel)}}` : esc(stLabel);
+  sp.className = 'pill ' + stRaw;
+  const lp = document.getElementById('livePill');
+  if (lp) lp.style.display = 'none';
 
   const rooms = Object.values(snap.rooms);
   const allPeers = rooms.flatMap(r => Object.values(r.peers));
-  const spawned = allPeers.filter(p => p.dynamic).length;
-  const removed = allPeers.filter(p => p.status === 'removed').length;
   let maxDepth = 0;
   for (const r of rooms) {{
     const lName = r.peerOrder.find(name => r.peers[name]?.leader) || r.peerOrder[0];
@@ -3008,9 +3176,6 @@ function renderHeader(snap) {{
     }}
   }}
   const nodeListAll = Object.values(snap.nodes);
-  const nodeModels = nodeListAll.map(n => n.model).filter(Boolean);
-  const distinctModels = new Set([...allPeers.map(p => p.model).filter(Boolean), ...nodeModels]).size;
-  const msgs = rooms.reduce((acc, r) => acc + r.messages.length, 0);
   const dmCount = (snap.dms || []).length;
   const ledgerCount = Math.max((snap.ledger || []).length, CURSOR >= (STATE.events || []).length ? (STATE.ledger || []).length : 0);
   const forumSrc = (snap.forum?.topics?.length > 0 || CURSOR < (STATE.events || []).length)
@@ -3036,26 +3201,24 @@ function renderHeader(snap) {{
   bOut.textContent = String(outCount);
   bOut.classList.toggle('empty', outCount === 0);
 
+  const evTotal = (STATE.events || []).length;
+  const peerMetric = allPeers.length > 0
+    ? `<span class="metric"><strong>${{allPeers.length}}</strong> peers${{maxDepth > 0 ? ` · d${{maxDepth}}` : ''}}</span>`
+    : `<span class="metric"><strong>${{(STATE.nodes || []).length}}</strong> nodes</span>`;
   document.getElementById('metrics').innerHTML = `
-    <span class="metric">Nodes <strong>${{(STATE.nodes || []).length}}</strong></span>
-    <span class="metric">Peers <strong>${{allPeers.length}}</strong>${{spawned ? ` (<span style="color:#38bdf8">+${{spawned}}</span>` + (removed ? ` / <span style="color:#f87171">-${{removed}}</span>)` : ')') : ''}}</span>
-    ${{maxDepth > 0 ? `<span class="metric">Depth <strong>${{maxDepth}}</strong></span>` : ''}}
-    ${{distinctModels ? `<span class="metric">Models <strong>${{distinctModels}}</strong></span>` : ''}}
-    <span class="metric">Messages <strong>${{msgs}}</strong></span>
-    ${{dmCount ? `<span class="metric">DMs <strong style="color:#f472b6">${{dmCount}}</strong></span>` : ''}}
-    ${{forumPostCount ? `<span class="metric">Forum <strong>${{forumPostCount}}</strong></span>` : ''}}
-    ${{ledgerCount ? `<span class="metric">Ledger <strong>${{ledgerCount}}</strong></span>` : ''}}
-    <span class="metric">Cost <strong>$${{displayCost.toFixed(4)}}</strong></span>
+    ${{peerMetric}}
+    <span class="metric"><strong>${{fmtCost(displayCost)}}</strong></span>
+    <span class="metric"><strong>${{fmtCompact(evTotal)}}</strong> events</span>
   `;
 
-  const max = (STATE.events || []).length;
+  const max = evTotal;
   const slider = document.getElementById('slider');
   slider.max = max;
   slider.value = CURSOR;
   document.getElementById('stepCounter').textContent = `${{CURSOR}} / ${{max}}`;
   const le = snap.latestEvent;
   document.getElementById('stepBanner').textContent = le
-    ? `[${{shortTs(le.ts)}}] ${{le.kind}} ${{le.peer || le.actor || le.node || ''}}`
+    ? `${{shortTs(le.ts)}} · ${{le.kind}} ${{le.peer || le.actor || le.node || ''}}`
     : 'Start of run';
 }}
 
@@ -3080,19 +3243,19 @@ function renderSwarmGraph(snap) {{
     `<span><i class="swatch" style="background:${{PROVIDER_COLORS[prov] || '#38bdf8'}}"></i>${{esc(PROVIDER_LABELS[prov] || prov)}}</span>`
   ).join('');
   const arrowLegend = (color, dash, label) =>
-    `<span><svg class="legend-arrow" viewBox="0 0 22 10"><line x1="1" y1="5" x2="15" y2="5" stroke="${{color}}" stroke-width="2"${{dash ? ` stroke-dasharray="${{dash}}"` : ''}} /><polygon points="15,1.5 22,5 15,8.5" fill="${{color}}" /></svg>${{label}}</span>`;
+    `<span><svg class="legend-arrow" viewBox="0 0 22 10"><line x1="1" y1="5" x2="15" y2="5" stroke="${{color}}" stroke-width="1.8"${{dash ? ` stroke-dasharray="${{dash}}"` : ''}} /><polygon points="15,2 22,5 15,8" fill="${{color}}" /></svg>${{label}}</span>`;
   document.getElementById('legend').innerHTML = `
     ${{provLegend || '<span><i class="swatch" style="background:#38bdf8"></i>Active peer</span>'}}
-    <span><i class="swatch" style="border:2px dashed #38bdf8;background:transparent"></i>Spawned peer</span>
+    <span><i class="swatch" style="border:1.5px dashed #71717a;background:transparent"></i>Spawned</span>
     ${{arrowLegend('#38bdf8', '', 'Broadcast')}}
-    ${{arrowLegend('#f472b6', '', 'Direct Msg (DM)')}}
-    ${{arrowLegend('#a78bfa', '3 2', 'Forum / Ledger ref')}}
-    ${{arrowLegend('#22c55e', '4 2', 'Spawn')}}
-    ${{arrowLegend('#ef4444', '2 2', 'Remove')}}
+    ${{arrowLegend('#e879f9', '', 'Direct Msg (DM)')}}
+    ${{arrowLegend('#818cf8', '3 2', 'Forum / Ledger')}}
+    ${{arrowLegend('#34d399', '4 2', 'Spawn')}}
+    ${{arrowLegend('#fb7185', '2 2', 'Remove')}}
   `;
 
   if (!room || room.peerOrder.length === 0) {{
-    svg.innerHTML = `<text x="480" y="310" text-anchor="middle" fill="#8b9bb4" font-size="14">No peers active at event #${{CURSOR}}. Scrub forward or switch to Workflow DAG.</text>`;
+    svg.innerHTML = `<text x="480" y="310" text-anchor="middle" fill="#71717a" font-size="13.5">No peers active at event #${{CURSOR}}. Scrub forward to replay.</text>`;
     return;
   }}
 
@@ -3117,25 +3280,25 @@ function renderSwarmGraph(snap) {{
     if (d > roomMaxDepth) roomMaxDepth = d;
   }}
   const dense = n > 7 || roomMaxDepth >= 2;
-  const nodeR = n <= 7 ? (roomMaxDepth >= 2 ? 36 : 46) : (n <= 13 ? 35 : (n <= 26 ? 27 : 22));
+  const orbR = dense ? (n <= 14 ? 20 : 18) : 28;
   const pos = {{}};
   const ringMeta = [];
 
   if (!dense) {{
     setBaseViewBox(0, 0, 960, 620);
-    const radius = n <= 2 ? 180 : Math.min(230, 145 + n * 18);
+    const radius = n <= 2 ? 175 : Math.min(220, 145 + n * 16);
     ringMeta.push({{ radius, depth: null }});
     room.peerOrder.forEach((name, idx) => {{
       const angle = (-Math.PI / 2) + (2 * Math.PI * idx / n);
       pos[name] = {{
         x: cx + radius * Math.cos(angle),
         y: cy + radius * Math.sin(angle),
-        r: nodeR,
+        r: orbR,
         color: providerColor(room.peers[name], idx),
       }};
     }});
   }} else {{
-    // Hierarchical arbitrary-depth multi-ring layout scaling smoothly from 2 to 50+ concurrent peers
+    // Hierarchical arbitrary-depth multi-ring layout sized for crisp legibility at 100% zoom
     const byDepth = new Map();
     for (const name of room.peerOrder) {{
       if (name === leaderName) continue;
@@ -3147,7 +3310,7 @@ function renderSwarmGraph(snap) {{
     pos[leaderName] = {{
       x: cx,
       y: cy,
-      r: Math.max(nodeR + 6, 34),
+      r: 26,
       color: providerColor(room.peers[leaderName], 0),
     }};
     const angleByPeer = {{ [leaderName]: -Math.PI / 2 }};
@@ -3158,15 +3321,15 @@ function renderSwarmGraph(snap) {{
       if (d > 1) {{
         list.sort((a, b) => (angleByPeer[room.peers[a]?.spawnedBy] ?? 0) - (angleByPeer[room.peers[b]?.spawnedBy] ?? 0));
       }}
-      const cap = d === 1 ? 14 : (d === 2 ? 22 : 30);
+      const cap = d === 1 ? 12 : (d === 2 ? 18 : 26);
       for (let i = 0; i < list.length; i += cap) {{
         rings.push({{ depth: d, chunk: list.slice(i, i + cap) }});
       }}
     }}
-    let maxR = 175;
+    let maxR = 155;
     let colorIdx = 1;
     rings.forEach((spec, rIdx) => {{
-      const radius = 175 + rIdx * 125;
+      const radius = 155 + rIdx * 116;
       ringMeta.push({{ radius, depth: spec.depth }});
       maxR = radius;
       const chunk = spec.chunk;
@@ -3177,46 +3340,46 @@ function renderSwarmGraph(snap) {{
         pos[name] = {{
           x: cx + radius * Math.cos(ang),
           y: cy + radius * Math.sin(ang),
-          r: nodeR,
+          r: orbR,
           color: providerColor(room.peers[name], colorIdx++),
         }};
       }});
     }});
-    const pad = nodeR + 64;
+    const pad = orbR + 46;
     const vbW = Math.max(960, Math.round((maxR + pad) * 2.15));
-    const vbH = Math.max(620, Math.round((maxR + pad) * 2.05));
+    const vbH = Math.max(620, Math.round((maxR + pad) * 2.02));
     setBaseViewBox(Math.round(cx - vbW / 2), Math.round(cy - vbH / 2), vbW, vbH);
   }}
 
   let out = `
     <defs>
-      <marker id="arr-msg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+      <marker id="arr-msg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#38bdf8" />
       </marker>
-      <marker id="arr-dm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#f472b6" />
+      <marker id="arr-dm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#e879f9" />
       </marker>
-      <marker id="arr-collab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa" />
+      <marker id="arr-collab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#818cf8" />
       </marker>
-      <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
+      <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#34d399" />
       </marker>
-      <marker id="arr-remove" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+      <marker id="arr-remove" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#fb7185" />
       </marker>
     </defs>
   `;
   for (const rm of ringMeta) {{
-    out += `<circle cx="${{cx}}" cy="${{cy}}" r="${{rm.radius}}" fill="none" stroke="#1e293b" stroke-dasharray="4 6" stroke-width="1.4" />`;
+    out += `<circle cx="${{cx}}" cy="${{cy}}" r="${{rm.radius}}" fill="none" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 6" stroke-width="1" />`;
     if (roomMaxDepth >= 2 && rm.depth) {{
-      out += `<text x="${{cx + rm.radius * 0.72}}" y="${{cy - rm.radius * 0.72 - 4}}" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="700" letter-spacing="0.9">DEPTH ${{rm.depth}}</text>`;
+      out += `<text x="${{cx + rm.radius * 0.72}}" y="${{cy - rm.radius * 0.72 - 6}}" text-anchor="middle" fill="#52525b" font-size="10.5" font-weight="600" letter-spacing="1">DEPTH ${{rm.depth}}</text>`;
     }}
   }}
   if (!dense) {{
     out += `
-      <text x="${{cx}}" y="${{cy - 6}}" text-anchor="middle" fill="#64748b" font-size="11" font-weight="700" letter-spacing="1.2">ROOM</text>
-      <text x="${{cx}}" y="${{cy + 13}}" text-anchor="middle" fill="#94a3b8" font-size="13" font-family="monospace">${{esc(room.room_id)}}</text>
+      <text x="${{cx}}" y="${{cy - 6}}" text-anchor="middle" fill="#52525b" font-size="10.5" font-weight="600" letter-spacing="1.4">ROOM</text>
+      <text x="${{cx}}" y="${{cy + 13}}" text-anchor="middle" fill="#71717a" font-size="12.5" font-family="JetBrains Mono,monospace">${{esc(room.room_id)}}</text>
     `;
   }}
 
@@ -3231,35 +3394,39 @@ function renderSwarmGraph(snap) {{
     return {{ d: `M ${{sx}} ${{sy}} Q ${{mx}} ${{my}} ${{ex}} ${{ey}}`, lx: mx, ly: my }};
   }}
 
-  // Broadcast message edges (cyan solid)
+  // Broadcast message edges (CSS opacity so .is-lit illuminates cleanly on hover!)
   for (const [k, count] of Object.entries(room.msgEdges)) {{
     const [src, dst] = k.split('->');
     if (!pos[src] || !pos[dst]) continue;
     const isLatest = room.latestMsg && room.latestMsg.sender === src && room.latestMsg.to === 'all';
     const p = edgePath(pos[src], pos[dst], dense ? 14 : 24);
-    const w = dense ? (isLatest ? 2.2 : 1.05) : Math.min(4.5, 1.3 + count * 0.65);
-    const col = isLatest ? '#7dd3fc' : (dense ? 'rgba(56,189,248,0.22)' : 'rgba(56,189,248,0.45)');
-    out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{isLatest && !dense ? w + 1.2 : w}}" marker-end="url(#arr-msg)" />`;
-    if (!dense || isLatest) {{
-      out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 9}}" width="22" height="17" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />`;
-      out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#bae6fd" font-size="10" font-family="monospace">${{count}}</text>`;
+    const w = dense ? (isLatest ? 1.8 : 1.0) : Math.min(3.6, 1.2 + count * 0.5);
+    const op = isLatest ? 0.65 : (dense ? 0.14 : 0.36);
+    out += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{p.d}}" fill="none" stroke="#38bdf8" style="opacity:${{op}}" stroke-width="${{w}}" marker-end="url(#arr-msg)" />`;
+    if (!dense) {{
+      out += `<g class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}">`;
+      out += `<rect x="${{p.lx - 10}}" y="${{p.ly - 8}}" width="20" height="16" rx="8" fill="#0e0f12" stroke="rgba(56,189,248,.45)" stroke-width="1" />`;
+      out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#bae6fd" font-size="9.5" font-family="JetBrains Mono,monospace">${{count}}</text></g>`;
     }}
   }}
 
-  // Direct Message (1-on-1 DM) edges (pink solid)
+  // Direct Message (1-on-1 & Group DM) edges (orchid solid)
   for (const [k, count] of Object.entries(room.dmEdges || {{}})) {{
     const [src, dst] = k.split('->');
     if (!pos[src] || !pos[dst]) continue;
     const isLatest = room.latestMsg && room.latestMsg.sender === src && room.latestMsg.to === dst;
-    const p = edgePath(pos[src], pos[dst], dense ? 26 : 38);
-    const w = isLatest ? 2.8 : Math.min(3.8, 1.5 + count * 0.55);
-    const col = isLatest ? '#f9a8d4' : 'rgba(244,114,182,0.78)';
-    out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{w}}" marker-end="url(#arr-dm)" />`;
-    out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 8}}" width="22" height="16" rx="8" fill="#230e1c" stroke="#f472b6" stroke-width="1" />`;
-    out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#fbcfe8" font-size="9.5" font-family="monospace">${{count}}</text>`;
+    const p = edgePath(pos[src], pos[dst], dense ? 24 : 36);
+    const w = isLatest ? 2.4 : Math.min(2.8, 1.35 + count * 0.35);
+    const op = isLatest ? 0.88 : (dense ? 0.45 : 0.72);
+    out += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{p.d}}" fill="none" stroke="#e879f9" style="opacity:${{op}}" stroke-width="${{w}}" marker-end="url(#arr-dm)" />`;
+    if (!dense || count > 2) {{
+      out += `<g class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" style="opacity:${{dense ? 0.72 : 1}}">`;
+      out += `<rect x="${{p.lx - 10}}" y="${{p.ly - 8}}" width="20" height="15" rx="7.5" fill="#0e0f12" stroke="rgba(232,121,249,.45)" stroke-width="1" />`;
+      out += `<text x="${{p.lx}}" y="${{p.ly + 2.5}}" text-anchor="middle" fill="#f0abfc" font-size="9.5" font-family="JetBrains Mono,monospace">${{count}}</text></g>`;
+    }}
   }}
 
-  // Cross-peer Forum reply / @mention / Ledger citation edges
+  // Cross-peer Forum reply / @mention / Ledger citation edges (indigo dashed)
   const combinedCollab = {{ ...(room.collabEdges || {{}}) }};
   for (const [k, cnt] of Object.entries(snap.ledgerCollabEdges || {{}})) {{
     combinedCollab[k] = (combinedCollab[k] || 0) + cnt;
@@ -3267,11 +3434,13 @@ function renderSwarmGraph(snap) {{
   for (const [k, count] of Object.entries(combinedCollab)) {{
     const [src, dst] = k.split('->');
     if (!pos[src] || !pos[dst]) continue;
-    const p = edgePath(pos[src], pos[dst], dense ? -28 : -34);
-    out += `<path d="${{p.d}}" fill="none" stroke="rgba(167,139,250,0.72)" stroke-width="${{Math.min(3.4, 1.35 + count * 0.45)}}" stroke-dasharray="4 3" marker-end="url(#arr-collab)" />`;
-    if (!dense || count > 1) {{
-      out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 8}}" width="22" height="15" rx="7" fill="#131026" stroke="#a78bfa" stroke-width="1" />`;
-      out += `<text x="${{p.lx}}" y="${{p.ly + 2.5}}" text-anchor="middle" fill="#ddd6fe" font-size="9.5" font-family="monospace">${{count}}</text>`;
+    const p = edgePath(pos[src], pos[dst], dense ? -24 : -32);
+    const op = dense ? 0.38 : 0.62;
+    out += `<path class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}" d="${{p.d}}" fill="none" stroke="#818cf8" style="opacity:${{op}}" stroke-width="${{Math.min(2.6, 1.25 + count * 0.3)}}" stroke-dasharray="3 3" marker-end="url(#arr-collab)" />`;
+    if (!dense) {{
+      out += `<g class="g-edge" data-src="${{esc(src)}}" data-dst="${{esc(dst)}}">`;
+      out += `<rect x="${{p.lx - 10}}" y="${{p.ly - 7.5}}" width="20" height="15" rx="7.5" fill="#0e0f12" stroke="rgba(129,140,248,.45)" stroke-width="1" />`;
+      out += `<text x="${{p.lx}}" y="${{p.ly + 2.5}}" text-anchor="middle" fill="#c7d2fe" font-size="9.5" font-family="JetBrains Mono,monospace">${{count}}</text></g>`;
     }}
   }}
 
@@ -3279,64 +3448,57 @@ function renderSwarmGraph(snap) {{
   for (const le of room.lifecycleEdges) {{
     if (!pos[le.from] || !pos[le.to]) continue;
     const isSpawn = le.kind === 'spawn';
-    const p = edgePath(pos[le.from], pos[le.to], dense ? (isSpawn ? -16 : 18) : (isSpawn ? -46 : 52));
-    const col = isSpawn ? '#22c55e' : '#ef4444';
+    const p = edgePath(pos[le.from], pos[le.to], dense ? (isSpawn ? -14 : 16) : (isSpawn ? -44 : 48));
+    const col = isSpawn ? '#34d399' : '#fb7185';
     const marker = isSpawn ? 'url(#arr-spawn)' : 'url(#arr-remove)';
-    out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{dense ? 1.5 : 2}}" stroke-opacity="${{dense ? 0.65 : 1}}" stroke-dasharray="${{isSpawn ? '5 3' : '3 3'}}" marker-end="${{marker}}" />`;
+    const op = dense ? (isSpawn ? 0.30 : 0.5) : 0.78;
+    out += `<path class="g-edge" data-src="${{esc(le.from)}}" data-dst="${{esc(le.to)}}" d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{dense ? 1.2 : 1.7}}" style="opacity:${{op}}" stroke-dasharray="${{isSpawn ? '4 3' : '2.5 2.5'}}" marker-end="${{marker}}" />`;
     if (!dense) {{
-      out += `<rect x="${{p.lx - 26}}" y="${{p.ly - 9}}" width="52" height="17" rx="4" fill="#0b0f17" stroke="${{col}}" stroke-width="1" />`;
-      out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="${{col}}" font-size="9.5" font-weight="700">${{isSpawn ? '+ SPAWN' : '× REMOVE'}}</text>`;
+      out += `<g class="g-edge" data-src="${{esc(le.from)}}" data-dst="${{esc(le.to)}}">`;
+      out += `<rect x="${{p.lx - 24}}" y="${{p.ly - 8}}" width="48" height="16" rx="5" fill="#0e0f12" stroke="${{col}}" stroke-opacity="0.55" stroke-width="1" />`;
+      out += `<text x="${{p.lx}}" y="${{p.ly + 2.8}}" text-anchor="middle" fill="${{col}}" font-size="8.5" font-weight="600">${{isSpawn ? '+ SPAWN' : 'REMOVE'}}</text></g>`;
     }}
   }}
 
-  // Peer nodes
+  // Peer nodes — crisp orbs + clean auto-sized dark pill labels (zero text overflow!)
+  const swarmRunning = String(STATE.status || '').toLowerCase() === 'running';
   for (const name of room.peerOrder) {{
     const p = room.peers[name];
     const pt = pos[name];
     const r = pt.r;
     const removed = p.status === 'removed';
     const done = p.status === 'done';
+    const online = swarmRunning && !removed && !done;
     const selected = SELECTED_ENTITY && SELECTED_ENTITY.type === 'peer' && SELECTED_ENTITY.name === name;
-    const strokeCol = removed ? '#ef4444' : pt.color;
-    const op = removed ? 0.56 : 1;
-    const modelLbl = shortModel(p.model);
-    const subLbl = modelLbl || p.agent || p.service || 'peer';
-    const prov = inferProviderClient(p.model, p.provider);
-    const compactNode = r < 32;
+    const strokeCol = removed ? '#fb7185' : pt.color;
+    const op = removed ? 0.5 : 1;
+    const initials = peerInitials(name);
+    const dotCol = removed ? '#fb7185' : (online ? '#34d399' : (done ? '#38bdf8' : '#71717a'));
+    const pillLbl = name.length > 15 ? name.slice(0, 14) + '…' : name;
+    const pillW = Math.max(54, Math.round(pillLbl.length * 7.0 + 16));
+    const pillY = r + 6;
+    const modelShort = shortModel(p.model);
 
-    out += `<g transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')" onmouseenter="showNodeHover(event,'${{esc(room.room_id)}}','${{esc(name)}}')" onmousemove="moveNodeHover(event)" onmouseleave="hideNodeHover()">`;
+    out += `<g class="g-node" data-peer="${{esc(name)}}" transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')" onmouseenter="showNodeHover(event,'${{esc(room.room_id)}}','${{esc(name)}}')" onmousemove="moveNodeHover(event)" onmouseleave="hideNodeHover()">`;
+    out += `<circle r="${{r + 6}}" fill="${{strokeCol}}" fill-opacity="${{p.leader ? 0.16 : 0.09}}" />`;
     if (p.dynamic) {{
-      out += `<circle r="${{r + 5}}" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4 3" />`;
+      out += `<circle r="${{r + 4.5}}" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.1" stroke-dasharray="3 3" />`;
     }}
     if (selected) {{
-      out += `<circle r="${{r + 9}}" fill="none" stroke="#f8fafc" stroke-width="2" opacity="0.8" />`;
+      out += `<circle r="${{r + 9}}" fill="none" stroke="#f4f4f5" stroke-width="1.8" stroke-opacity="0.92" />`;
     }}
-    out += `<circle r="${{r}}" fill="#111827" stroke="${{strokeCol}}" stroke-width="${{compactNode ? 2 : 2.6}}" />`;
+    out += `<circle r="${{r}}" fill="#111217" stroke="${{strokeCol}}" stroke-width="${{p.leader ? 2.4 : 1.9}}" />`;
+    out += `<text x="0" y="${{p.leader ? 5 : 4.2}}" text-anchor="middle" fill="${{strokeCol}}" font-size="${{p.leader ? 14 : (dense ? 11.5 : 13.5)}}" font-weight="700" letter-spacing="0.03em">${{esc(initials)}}</text>`;
+    const dx = Math.round(r * 0.72), dy = Math.round(r * 0.72);
+    out += `<circle cx="${{dx}}" cy="${{dy}}" r="${{dense ? 4.8 : 5.5}}" fill="${{dotCol}}" stroke="#09090b" stroke-width="2" />`;
     if (p.leader) {{
-      out += `<rect x="-26" y="${{-r - 12}}" width="52" height="15" rx="7.5" fill="#f59e0b" />`;
-      out += `<text x="0" y="${{-r - 1.5}}" text-anchor="middle" fill="#0b0f17" font-size="8.5" font-weight="800">★ LEADER</text>`;
-    }} else if (p.dynamic && !compactNode) {{
-      out += `<rect x="-28" y="${{-r - 12}}" width="56" height="15" rx="7.5" fill="#0284c7" />`;
-      out += `<text x="0" y="${{-r - 1.5}}" text-anchor="middle" fill="#f8fafc" font-size="8.5" font-weight="700">SPAWNED</text>`;
+      out += `<rect x="-22" y="${{-r - 19}}" width="44" height="16" rx="8" fill="#181510" stroke="rgba(251,191,36,.5)" stroke-width="1" />`;
+      out += `<text x="0" y="${{-r - 8.2}}" text-anchor="middle" fill="#fbbf24" font-size="9" font-weight="700" letter-spacing="0.06em">LEAD</text>`;
     }}
-    const nameTxt = compactNode ? name.slice(0, 11) : name.slice(0, 16);
-    out += `<text x="0" y="${{compactNode ? -2 : -8}}" text-anchor="middle" fill="#f8fafc" font-size="${{compactNode ? 9.5 : 12}}" font-weight="700"${{removed ? ' text-decoration="line-through"' : ''}}>${{esc(nameTxt)}}</text>`;
-    out += `<text x="0" y="${{compactNode ? 9 : 8}}" text-anchor="middle" fill="${{removed ? '#94a3b8' : pt.color}}" font-size="${{compactNode ? 7.5 : 9}}" font-family="monospace" font-weight="600">${{esc(subLbl.slice(0, compactNode ? 10 : 17))}}</text>`;
-    if (!compactNode && (prov || p.agent)) {{
-      const meta = [prov, p.agent && p.agent !== name ? p.agent : null].filter(Boolean).join(' · ');
-      if (meta && meta !== subLbl) {{
-        out += `<text x="0" y="21" text-anchor="middle" fill="#8b9bb4" font-size="8.5" font-family="monospace">${{esc(meta)}}</text>`;
-      }}
-    }}
-    const badgeCol = removed ? '#ef4444' : done ? '#22c55e' : '#38bdf8';
-    const badgeTxt = removed ? 'RM' : done ? '✓' : '●';
-    if (compactNode) {{
-      out += `<circle cx="0" cy="${{r}}" r="6.5" fill="#0b0f17" stroke="${{badgeCol}}" stroke-width="1.3" />`;
-      out += `<text x="0" y="${{r + 2.5}}" text-anchor="middle" fill="${{badgeCol}}" font-size="7.5" font-weight="800">${{badgeTxt}}</text>`;
-    }} else {{
-      const fullBadge = removed ? 'REMOVED' : done ? '✓ DONE' : 'ACTIVE';
-      out += `<rect x="-26" y="${{r - 11}}" width="52" height="15" rx="7.5" fill="#0b0f17" stroke="${{badgeCol}}" stroke-width="1" />`;
-      out += `<text x="0" y="${{r - 0.5}}" text-anchor="middle" fill="${{badgeCol}}" font-size="8.5" font-weight="700">${{fullBadge}}</text>`;
+    out += `<rect x="${{-pillW / 2}}" y="${{pillY}}" width="${{pillW}}" height="20" rx="6.5" fill="#09090b" fill-opacity="0.92" stroke="${{selected ? 'rgba(244,244,245,.5)' : 'rgba(255,255,255,.14)'}}" stroke-width="1" />`;
+    out += `<text x="0" y="${{pillY + 13.8}}" text-anchor="middle" fill="${{removed ? '#71717a' : '#f4f4f5'}}" font-size="11.5" font-weight="600"${{removed ? ' text-decoration="line-through"' : ''}}>${{esc(pillLbl)}}</text>`;
+    if (!dense && modelShort) {{
+      out += `<text x="0" y="${{pillY + 32}}" text-anchor="middle" fill="#71717a" font-size="9" font-family="JetBrains Mono,monospace">${{esc(modelShort.slice(0, 18))}}</text>`;
     }}
     out += `</g>`;
   }}
@@ -3661,6 +3823,30 @@ function positionHoverCard(clientX, clientY) {{
   card.style.top = `${{Math.round(top)}}px`;
 }}
 
+function applyGraphFocus(peerName) {{
+  const svg = document.getElementById('graph');
+  if (!svg) return;
+  svg.querySelectorAll('.is-lit').forEach(el => el.classList.remove('is-lit'));
+  if (!peerName) {{
+    svg.classList.remove('graph-focus');
+    return;
+  }}
+  svg.classList.add('graph-focus');
+  const litPeers = new Set([peerName]);
+  svg.querySelectorAll('.g-edge').forEach(el => {{
+    const s = el.getAttribute('data-src');
+    const d = el.getAttribute('data-dst');
+    if (s === peerName || d === peerName) {{
+      el.classList.add('is-lit');
+      if (s) litPeers.add(s);
+      if (d) litPeers.add(d);
+    }}
+  }});
+  svg.querySelectorAll('.g-node').forEach(el => {{
+    if (litPeers.has(el.getAttribute('data-peer'))) el.classList.add('is-lit');
+  }});
+}}
+
 function showNodeHover(ev, roomId, name) {{
   if (PAN_DRAG || CURRENT_VIEW !== 'graph') return;
   const snap = LAST_SNAP;
@@ -3670,6 +3856,7 @@ function showNodeHover(ev, roomId, name) {{
   const p = r && r.peers[name];
   if (!p) return;
   HOVER_TARGET = {{ roomId, name }};
+  applyGraphFocus(name);
 
   const lName = r.peerOrder.find(nm => r.peers[nm]?.leader) || r.peerOrder[0];
   let pDepth = 0, cur = p.name;
@@ -3694,35 +3881,39 @@ function showNodeHover(ev, roomId, name) {{
   const lastLedger = peerLedger.length > 0 ? peerLedger[peerLedger.length - 1] : null;
   const peerMsgs = (r.messages || []).filter(m => m.sender === name);
   const lastMsg = peerMsgs.length > 0 ? peerMsgs[peerMsgs.length - 1] : null;
+  const finishTool = recentTools.find(t => String(t.summary || '').startsWith('finish_room:'));
+  const cleanDone = (p.doneSummary && !/^You are a (child|specialist|peer)/i.test(p.doneSummary) && p.doneSummary !== 'done')
+    ? p.doneSummary
+    : (finishTool ? finishTool.summary.replace(/^finish_room:\\s*/, '') : (p.doneSummary || ''));
 
   const stCls = p.status === 'done' ? 'succeeded' : p.status === 'removed' ? 'failed' : 'running';
   const avCol = providerColor(p, 0);
   const thoughtBody = latestT
     ? (latestT.thought || latestT.commentary || '')
-    : (p.status === 'done' && p.doneSummary ? p.doneSummary : (reg?.focus || p.doneSummary || (lastMsg ? lastMsg.body : '')));
+    : (p.status === 'done' && cleanDone ? cleanDone : (reg?.focus || cleanDone || (lastMsg ? lastMsg.body : '')));
   const thoughtLbl = latestT
-    ? `💭 Thinking · Step #${{latestT.step}} · ${{shortTs(latestT.ts)}}`
-    : (p.status === 'done' && p.doneSummary ? '✓ Final Summary' : (reg?.focus ? '📌 Current Focus' : '💬 Latest Activity'));
+    ? `Thinking · Step #${{latestT.step}} · ${{shortTs(latestT.ts)}}`
+    : (p.status === 'done' && cleanDone ? 'Summary' : (reg?.focus ? 'Focus' : 'Latest Activity'));
 
   const toolsHtml = recentTools.length > 0
-    ? `<div class="hover-sec-lbl">⚡ Recent Actions</div><div class="hover-tools">${{recentTools.map(t =>
-        `<div class="hover-tool-row"><span>${{esc(t.summary.slice(0, 56))}}</span><span class="${{t.is_error ? 'tool-err' : 'tool-ok'}}">${{t.is_error ? '✗' : '✓'}}</span></div>`
+    ? `<div class="hover-sec-lbl">Recent Actions</div><div class="hover-tools">${{recentTools.map(t =>
+        `<div class="hover-tool-row"><span>${{esc(t.summary.slice(0, 52))}}</span><span class="${{t.is_error ? 'tool-err' : 'tool-ok'}}">${{t.is_error ? '✗' : '✓'}}</span></div>`
       ).join('')}}</div>`
     : '';
   const ledgerHtml = lastLedger
-    ? `<div class="hover-sec-lbl">📒 Latest Claim (${{esc(lastLedger.id)}})</div><div style="font-size:11px;color:#cbd5e1">${{esc(lastLedger.title.slice(0, 110))}}</div>`
+    ? `<div class="hover-sec-lbl">Latest Ledger · ${{esc(lastLedger.id)}}</div><div style="font-size:11.5px;color:var(--text2)">${{esc(lastLedger.title.slice(0, 110))}}</div>`
     : '';
 
   card.innerHTML = `
     <div class="hover-top">
       <div class="hover-who">
-        <span class="mini-av" style="background:${{avCol}}">${{esc(peerInitials(name))}}</span>
+        <span class="mini-av" style="${{tintedAvStyle(avCol)}}">${{esc(peerInitials(name))}}</span>
         <span>@${{esc(name)}}</span>
       </div>
       <span class="pill ${{stCls}}">${{esc(p.status)}}</span>
     </div>
     <div class="hover-sub">${{esc(shortModel(p.model) || p.agent || 'peer')}} · depth ${{pDepth}}${{p.spawnedBy ? ` · ↑@${{esc(p.spawnedBy)}}` : ''}}</div>
-    ${{thoughtBody ? `<div class="hover-sec-lbl">${{thoughtLbl}}</div><div class="hover-thought">${{esc(thoughtBody.slice(0, 340))}}${{thoughtBody.length > 340 ? '…' : ''}}</div>` : ''}}
+    ${{thoughtBody ? `<div class="hover-sec-lbl">${{thoughtLbl}}</div><div class="hover-thought">${{esc(thoughtBody.slice(0, 320))}}${{thoughtBody.length > 320 ? '…' : ''}}</div>` : ''}}
     ${{toolsHtml}}
     ${{ledgerHtml}}
   `;
@@ -3737,6 +3928,7 @@ function moveNodeHover(ev) {{
 
 function hideNodeHover() {{
   HOVER_TARGET = null;
+  applyGraphFocus(null);
   const card = document.getElementById('nodeHoverCard');
   if (card) card.classList.remove('open');
 }}
@@ -3745,13 +3937,17 @@ function renderInspector(snap) {{
   const box = document.getElementById('inspector');
   if (!SELECTED_ENTITY) {{
     const usage = STATE.model_usage || {{}};
-    const models = Object.entries(usage);
+    const models = Object.entries(usage).sort((a, b) => Number(b[1]?.cost_usd || 0) - Number(a[1]?.cost_usd || 0));
     if (models.length > 0) {{
-      box.innerHTML = `<h3>Model Usage</h3><div class="kv">` +
-        models.map(([m, u]) => `<div class="k">${{esc(m)}}</div><div class="v">$${{Number(u.cost_usd||0).toFixed(4)}} (${{u.n_input_tokens||0}} in / ${{u.n_output_tokens||0}} out)</div>`).join('') +
-        `</div>`;
+      box.innerHTML = `<h3>Model Usage</h3>` +
+        models.map(([m, u]) => `
+          <div class="usage-row" title="${{esc(m)}}">
+            <span class="usage-model">${{esc(shortModel(m) || m)}}</span>
+            <span class="usage-vals"><strong>${{fmtCost(u.cost_usd)}}</strong> · ${{fmtCompact(u.n_input_tokens)}} / ${{fmtCompact(u.n_output_tokens)}}</span>
+          </div>
+        `).join('');
     }} else {{
-      box.innerHTML = `<h3>Inspector</h3><div style="color:var(--muted)">Click any peer or node on the canvas to inspect its details.</div>`;
+      box.innerHTML = `<h3>Inspector</h3><div style="color:var(--muted);font-size:12px">Click any peer or node to inspect its details.</div>`;
     }}
     return;
   }}
@@ -3782,16 +3978,16 @@ function renderInspector(snap) {{
       const fullThought = [latestT.thought, latestT.commentary].filter(Boolean).join('\\n\\n---\\n\\n');
       const tid = READER_STORE.length;
       READER_STORE.push({{
-        title: `💭 @${{p.name}} Thinking · Step #${{latestT.step}}`,
+        title: `@${{p.name}} Thinking · Step #${{latestT.step}}`,
         sub: `${{p.model || p.agent || 'peer'}} · ${{shortTs(latestT.ts)}}`,
         raw: fullThought,
         isMarkdown: true,
       }});
       thoughtBlock = `
-        <div style="margin-top:8px">
+        <div style="margin-top:9px">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-            <span style="font-size:10.5px;font-weight:700;color:#a5b4fc;text-transform:uppercase;letter-spacing:.05em">💭 Latest Thinking (#${{latestT.step}})</span>
-            <button class="btn-read" onclick="openReaderById(${{tid}})">Read full ⤢</button>
+            <span style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.06em">Thinking · Step #${{latestT.step}}</span>
+            <button class="btn-read" onclick="openReaderById(${{tid}})">Read full</button>
           </div>
           <div class="hover-thought" style="max-height:92px">${{esc(fullThought.slice(0, 260))}}${{fullThought.length > 260 ? '…' : ''}}</div>
         </div>`;
@@ -3799,26 +3995,24 @@ function renderInspector(snap) {{
     const canInteract = LIVE_MODE && (CONTROL_URL || MESSAGE_URL) && p.status !== 'removed';
     const canRemoveNow = LIVE_MODE && CONTROL_URL && STATE.status === 'running' && p.status !== 'removed';
     box.innerHTML = `
-      <h3>Peer · ${{esc(p.name)}}</h3>
+      <h3>Peer · @${{esc(p.name)}}</h3>
       <div class="kv">
         <div class="k">Status</div><div class="v">${{esc(p.status)}}</div>
         <div class="k">Depth</div><div class="v">${{pDepth === 0 ? '0 (root)' : String(pDepth)}}</div>
         ${{prov ? `<div class="k">Provider</div><div class="v">${{esc(PROVIDER_LABELS[prov] || prov)}}</div>` : ''}}
-        ${{p.model ? `<div class="k">Model</div><div class="v">${{esc(p.model)}}</div>` : ''}}
-        <div class="k">Agent</div><div class="v">${{esc(p.agent || 'default')}}</div>
-        <div class="k">Service</div><div class="v">${{esc(p.service || p.name)}}</div>
+        ${{p.model ? `<div class="k">Model</div><div class="v">${{esc(shortModel(p.model))}}</div>` : ''}}
         <div class="k">Role</div><div class="v">${{p.leader ? 'leader' : (p.dynamic ? 'spawned peer' : 'initial peer')}}</div>
-        ${{p.spawnedBy ? `<div class="k">Spawned By</div><div class="v">${{esc(p.spawnedBy)}}</div>` : ''}}
-        ${{reg?.focus ? `<div class="k">Forum Focus</div><div class="v">${{esc(reg.focus)}}</div>` : ''}}
-        ${{p.removedBy ? `<div class="k">Removed By</div><div class="v">${{esc(p.removedBy)}} (${{esc(p.removeReason)}})</div>` : ''}}
-        ${{p.doneSummary ? `<div class="k">Done Summary</div><div class="v">${{esc(p.doneSummary)}}</div>` : ''}}
+        ${{p.spawnedBy ? `<div class="k">Parent</div><div class="v"><a class="x-mention-link" href="javascript:void(0)" onclick="openAgentWall('${{esc(p.spawnedBy)}}')">@${{esc(p.spawnedBy)}}</a></div>` : ''}}
+        ${{reg?.focus ? `<div class="k">Focus</div><div class="v">${{esc(reg.focus)}}</div>` : ''}}
+        ${{p.removedBy ? `<div class="k">Removed</div><div class="v">${{esc(p.removedBy)}} (${{esc(p.removeReason)}})</div>` : ''}}
+        ${{p.doneSummary ? `<div class="k">Summary</div><div class="v">${{esc(p.doneSummary.slice(0, 180))}}</div>` : ''}}
       </div>
       ${{thoughtBlock}}
-      <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-        <button class="active" onclick="openAgentWall('${{esc(p.name)}}')">👤 @${{esc(p.name)}} Wall</button>
-        ${{canInteract ? `<button onclick="openDmWith('${{esc(p.name)}}')">✉ DM</button>` : ''}}
+      <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn-primary" onclick="openAgentWall('${{esc(p.name)}}')">Open Wall</button>
+        ${{canInteract ? `<button onclick="openDmWith('${{esc(p.name)}}')">DM</button>` : ''}}
         ${{canInteract ? `<button onclick="focusSteerPeer('${{esc(p.name)}}')">Steer</button>` : ''}}
-        ${{canRemoveNow ? `<button style="border-color:rgba(239,68,68,.5);color:#fca5a5" onclick="removeLivePeer('${{esc(p.name)}}')">Remove</button>` : ''}}
+        ${{canRemoveNow ? `<button style="border-color:rgba(251,113,133,.32);color:#fda4af" onclick="removeLivePeer('${{esc(p.name)}}')">Remove</button>` : ''}}
       </div>
     `;
     return;
@@ -3874,7 +4068,7 @@ function renderFeed(scrollIntoView = false) {{
       if (isLong) {{
         const rid = READER_STORE.length;
         READER_STORE.push({{ title, sub, raw: txt, isMarkdown: true }});
-        actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();openReaderById(${{rid}})">Read full ⤢</button></div>`;
+        actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();openReaderById(${{rid}})">Read full</button></div>`;
       }}
       return `<div class="ev-md-clamp${{isLong ? ' clamped' : ''}}">${{highlightMentionsHtml(renderMarkdown(txt))}}</div>`;
     }}
@@ -3882,7 +4076,7 @@ function renderFeed(scrollIntoView = false) {{
     if (ev.kind === 'message') {{
       const isDm = ev.target && ev.target !== 'all' && !String(ev.target).startsWith('#') && ev.actor !== 'system';
       const isGrp = isDm && (String(ev.target).includes(',') || ev.data?.tag === 'group_dm');
-      const dmPill = isDm ? ` <span class="lref" style="background:rgba(244,114,182,.18);color:#fbcfe8;border-color:rgba(244,114,182,.4)">${{isGrp ? 'GROUP DM' : 'DM'}}</span>` : '';
+      const dmPill = isDm ? ` <span class="lref" style="background:rgba(232,121,249,.12);color:#f0abfc;border-color:rgba(232,121,249,.28)">${{isGrp ? 'group dm' : 'dm'}}</span>` : '';
       const tag = ev.data?.tag && !['message', 'dm', 'group_dm'].includes(ev.data.tag) ? ` <span class="lref">${{esc(ev.data.tag)}}</span>` : '';
       const actLink = ev.actor && ev.actor !== 'system'
         ? `<a class="x-name-link" style="font-size:12px" href="javascript:void(0)" onclick="event.stopPropagation();openAgentWall('${{esc(ev.actor)}}')">@${{esc(ev.actor)}}</a>`
@@ -3893,17 +4087,17 @@ function renderFeed(scrollIntoView = false) {{
       compact = true;
       const d = ev.data || {{}};
       const txt = String(d.thought || d.commentary || '');
-      body = `<div class="tool-line"><span>💭 <strong>${{esc(ev.peer || ev.actor || 'peer')}}</strong> (step #${{esc(d.step || '?')}}): ${{esc(txt.replace(/\\s+/g, ' ').slice(0, 95))}}${{txt.length > 95 ? '…' : ''}}</span></div>`;
+      body = `<div class="tool-line"><span><strong>@${{esc(ev.peer || ev.actor || 'peer')}}</strong> (step #${{esc(d.step || '?')}}): ${{esc(txt.replace(/\\s+/g, ' ').slice(0, 95))}}${{txt.length > 95 ? '…' : ''}}</span></div>`;
       if (txt.length > 95) {{
         const rid = READER_STORE.length;
-        READER_STORE.push({{ title: `💭 @${{ev.peer || ev.actor}} Thinking (Step #${{d.step || '?'}})`, sub: shortTs(ev.ts), raw: txt, isMarkdown: true }});
-        actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();openReaderById(${{rid}})">Read thought ⤢</button></div>`;
+        READER_STORE.push({{ title: `@${{ev.peer || ev.actor}} Thinking · Step #${{d.step || '?'}}`, sub: shortTs(ev.ts), raw: txt, isMarkdown: true }});
+        actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();openReaderById(${{rid}})">Read thought</button></div>`;
       }}
     }} else if (ev.kind === 'bounty_event') {{
       const d = ev.data || {{}};
       const act = String(d.action || 'post');
       body = `<div><strong>@${{esc(ev.actor || 'peer')}}</strong> ${{esc(act)}}ed Bounty <span class="lid">#${{esc(d.id || '?')}}</span> <strong>${{esc(d.title || '')}}</strong></div>` +
-        (d.resolution ? `<div style="color:#86efac;margin-top:3px">${{esc(d.resolution)}}</div>` : makeMdPreview(d.body || '', `Bounty #${{d.id}} · ${{d.title || ''}}`, `${{d.status || 'open'}} · ${{shortTs(ev.ts)}}`));
+        (d.resolution ? `<div style="color:#6ee7b7;margin-top:3px">${{esc(d.resolution)}}</div>` : makeMdPreview(d.body || '', `Bounty #${{d.id}} · ${{d.title || ''}}`, `${{d.status || 'open'}} · ${{shortTs(ev.ts)}}`));
     }} else if (ev.kind === 'forum_post') {{
       const d = ev.data || {{}};
       const tid = d.topic_id || 1;
@@ -4177,31 +4371,31 @@ function renderForumView(snap, force = false) {{
 
   if (subEl) {{
     const subTabs = [
-      ['timeline', `🏠 Timeline (${{timelineTotal}})`],
-      ['threads', `🧵 Threads (${{topics.length}})`],
-      ['dms', `✉ DMs (${{allDms.length}})`],
-      ['channels', `# Channels & Bounties (${{boards.length + bounties.length}})`],
-      ['directory', `👥 Directory (${{agents.length}})`],
+      ['timeline', 'Timeline', timelineTotal],
+      ['threads', 'Threads', topics.length],
+      ['dms', 'DMs', allDms.length],
+      ['channels', 'Channels & Bounties', boards.length + bounties.length],
+      ['directory', 'Directory', agents.length],
     ];
     if (WALL_PEER) {{
-      subTabs.push(['wall', `👤 @${{WALL_PEER}}`]);
+      subTabs.push(['wall', `@${{WALL_PEER}}`, null]);
     }}
-    subEl.innerHTML = subTabs.map(([k, lbl]) =>
-      `<button class="${{FORUM_SUBTAB === k ? 'active' : ''}}" onclick="setForumSubtab('${{k}}')">${{lbl}}</button>`
+    subEl.innerHTML = subTabs.map(([k, lbl, cnt]) =>
+      `<button class="${{FORUM_SUBTAB === k ? 'active' : ''}}" onclick="setForumSubtab('${{k}}')">${{esc(lbl)}}${{cnt !== null ? `<span class="cnt">${{cnt}}</span>` : ''}}</button>`
     ).join('');
   }}
   if (metaEl) {{
     const onlineCnt = agents.filter(isPeerOnline).length;
-    metaEl.textContent = `${{onlineCnt ? `${{onlineCnt}} online · ` : ''}}${{agents.length}} peers · ${{topics.length}} threads · ${{allDms.length}} DMs`;
+    metaEl.textContent = `${{onlineCnt ? `${{onlineCnt}} online · ` : ''}}${{agents.length}} peers`;
   }}
 
   const canPost = LIVE_MODE && Boolean(FORUM_URL);
   const canDm = LIVE_MODE && Boolean(CONTROL_URL || MESSAGE_URL);
   const avStyle = (who) => {{
-    if (who === 'operator' || who === 'user') return 'background:#38bdf8';
+    if (who === 'operator' || who === 'user') return tintedAvStyle('#38bdf8');
     const ag = agentMap.get(who);
     const col = ag ? providerColor({{ name: who, model: ag.model, provider: ag.provider }}, 0) : peerColor(who, 0);
-    return `background:${{col}}`;
+    return tintedAvStyle(col);
   }};
   const statusDotClass = (who) => {{
     const ag = agentMap.get(who);
@@ -4211,16 +4405,16 @@ function renderForumView(snap, force = false) {{
     if (ag.status === 'removed' || ag.status === 'failed') return 'removed';
     return '';
   }};
-  const avatarHtml = (who, size = 38) => {{
+  const avatarHtml = (who, size = 36) => {{
     const ag = agentMap.get(who);
     const dotCls = statusDotClass(who);
-    const fs = size <= 30 ? '10px' : (size <= 34 ? '11px' : '12px');
+    const fs = size <= 30 ? '10px' : (size <= 34 ? '11px' : '11.5px');
     return `<div class="x-avatar${{ag?.leader ? ' leader' : ''}}" style="${{avStyle(who)}};width:${{size}}px;height:${{size}}px;font-size:${{fs}};cursor:pointer" onclick="event.stopPropagation();openAgentWall('${{esc(who)}}')" title="Open @${{esc(who)}} wall">${{esc(peerInitials(who))}}${{dotCls ? `<span class="online-dot ${{dotCls}}"></span>` : ''}}</div>`;
   }};
   const nameLinkHtml = (who) =>
     `<a class="x-name-link" href="javascript:void(0)" onclick="event.stopPropagation();openAgentWall('${{esc(who)}}')">@${{esc(who)}}</a>`;
 
-  // 0) AGENT PROFILE & WALL (Twitter/X Profile Page)
+  // 0) AGENT PROFILE & WALL (X / Linear Profile Page)
   if (FORUM_SUBTAB === 'wall' && WALL_PEER) {{
     const who = WALL_PEER;
     const ag = agentMap.get(who) || {{ username: who, model: '', depth: 0, status: 'active', focus: '', topics: [] }};
@@ -4276,16 +4470,21 @@ function renderForumView(snap, force = false) {{
     const wallTools = ((snap.peerTools && snap.peerTools[who]) || []).slice().reverse();
 
     const stPill = online
-      ? `<span class="pill succeeded"><span class="dot" style="width:6px;height:6px"></span>ONLINE</span>`
-      : `<span class="pill ${{ag.status === 'done' ? 'succeeded' : ag.status === 'removed' ? 'failed' : 'running'}}">${{esc(String(ag.status || 'idle').toUpperCase())}}</span>`;
+      ? `<span class="pill succeeded"><span class="dot"></span>Online</span>`
+      : `<span class="pill ${{ag.status === 'done' ? 'succeeded' : ag.status === 'removed' ? 'failed' : 'running'}}">${{esc(String(ag.status || 'idle'))}}</span>`;
 
     const lineageBits = [];
-    lineageBits.push(`<span>depth <strong>${{ag.depth || 0}}</strong></span>`);
+    lineageBits.push(`<span>Depth <strong style="color:var(--text2);font-family:var(--mono)">${{ag.depth || 0}}</strong></span>`);
     if (ag.spawned_by) {{
-      lineageBits.push(`<span>spawned by ${{nameLinkHtml(ag.spawned_by)}}</span>`);
+      lineageBits.push(`<span>Parent ${{nameLinkHtml(ag.spawned_by)}}</span>`);
     }}
     if (children.length > 0) {{
-      lineageBits.push(`<span>spawned ${{children.map(c => nameLinkHtml(c.username)).join(', ')}}</span>`);
+      const shownKids = WALL_SHOW_ALL_CHILDREN ? children : children.slice(0, 5);
+      const extraCnt = children.length - shownKids.length;
+      const toggleBtn = children.length > 5
+        ? ` <button class="link-toggle" onclick="toggleWallChildren()">${{WALL_SHOW_ALL_CHILDREN ? 'Show less' : `+${{extraCnt}} more`}}</button>`
+        : '';
+      lineageBits.push(`<span>Spawned ${{shownKids.map(c => nameLinkHtml(c.username)).join(', ')}}${{toggleBtn}}</span>`);
     }}
 
     let tabBody = '';
@@ -4294,14 +4493,14 @@ function renderForumView(snap, force = false) {{
         const p = item.post, t = item.topic;
         const likes = Array.isArray(p.likes) ? p.likes : [];
         return `
-          <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
-            <div class="x-gutter">${{avatarHtml(p.username, 36)}}</div>
+          <div class="x-post" style="border-top:1px solid var(--border)">
+            <div class="x-gutter">${{avatarHtml(p.username, 34)}}</div>
             <div class="x-content">
               <div class="x-head">
                 ${{nameLinkHtml(p.username)}}
                 <span class="x-handle">· ${{shortTs(p.created_at)}}</span>
               </div>
-              <div class="x-context-chip" onclick="jumpToTopic(${{Number(t.id)}})">🧵 Thread #${{esc(t.id)}} · ${{esc(t.title)}}</div>
+              <div class="x-context-chip" onclick="jumpToTopic(${{Number(t.id)}})">Thread #${{esc(t.id)}} · ${{esc(t.title)}}</div>
               ${{p.reply_to_username ? `<div class="x-replying">Replying to ${{nameLinkHtml(p.reply_to_username)}}</div>` : ''}}
               ${{highlightMentionsHtml(renderMarkdown(p.raw || ''), snap)}}
               <div class="x-actions">
@@ -4314,8 +4513,8 @@ function renderForumView(snap, force = false) {{
       if (item.kind === 'channel') {{
         const bm = item.bm;
         return `
-          <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
-            <div class="x-gutter">${{avatarHtml(bm.username, 36)}}</div>
+          <div class="x-post" style="border-top:1px solid var(--border)">
+            <div class="x-gutter">${{avatarHtml(bm.username, 34)}}</div>
             <div class="x-content">
               <div class="x-head">${{nameLinkHtml(bm.username)}} <button class="inline-ref ref-chan" onclick="openChannel('${{esc(bm.board_name)}}')">#${{esc(bm.board_name)}}</button><span class="x-handle">· ${{shortTs(bm.created_at)}}</span></div>
               ${{highlightMentionsHtml(renderMarkdown(bm.text || ''), snap)}}
@@ -4327,23 +4526,23 @@ function renderForumView(snap, force = false) {{
         const mem = (m.participants || [m.sender, m.to]);
         const key = mem.slice().sort().join(',');
         return `
-          <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
-            <div class="x-gutter">${{avatarHtml(m.sender, 36)}}</div>
+          <div class="x-post" style="border-top:1px solid var(--border)">
+            <div class="x-gutter">${{avatarHtml(m.sender, 34)}}</div>
             <div class="x-content">
               <div class="x-head">
                 ${{nameLinkHtml(m.sender)}}
-                <span class="lref" style="background:rgba(244,114,182,.18);color:#fbcfe8;border-color:rgba(244,114,182,.4)">${{m.isGroup ? `GROUP DM (${{mem.length}})` : 'DM'}}</span>
+                <span class="lref" style="background:rgba(232,121,249,.12);color:#f0abfc;border-color:rgba(232,121,249,.26)">${{m.isGroup ? `group (${{mem.length}})` : 'dm'}}</span>
                 <span class="x-handle">→ ${{mem.filter(x => x !== m.sender).map(nameLinkHtml).join(', ')}} · ${{shortTs(m.ts)}}</span>
               </div>
               ${{highlightMentionsHtml(renderMarkdown(m.body || ''), snap)}}
-              <div class="x-actions"><button class="x-act-btn" onclick="selectDmThread('${{esc(key)}}')">Open DM thread →</button></div>
+              <div class="x-actions"><button class="x-act-btn" onclick="selectDmThread('${{esc(key)}}')">Open thread →</button></div>
             </div>
           </div>`;
       }}
       const m = item.msg;
       return `
-        <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
-          <div class="x-gutter">${{avatarHtml(m.sender, 36)}}</div>
+        <div class="x-post" style="border-top:1px solid var(--border)">
+          <div class="x-gutter">${{avatarHtml(m.sender, 34)}}</div>
           <div class="x-content">
             <div class="x-head">${{nameLinkHtml(m.sender)}} <span class="x-handle">→ @all · ${{shortTs(m.ts)}}</span></div>
             ${{highlightMentionsHtml(renderMarkdown(m.body || ''), snap)}}
@@ -4362,39 +4561,39 @@ function renderForumView(snap, force = false) {{
     }} else if (WALL_SUBTAB === 'dms') {{
       const dmComposer = canDm
         ? `<div class="dm-compose" style="border-top:0;border-bottom:1px solid var(--border)">
-            <input id="wallDmInput" placeholder="Send direct message to @${{esc(who)}}..." onkeydown="if(event.key==='Enter'){{event.preventDefault();sendInboxDm('${{esc(who)}}','wallDmInput');}}" />
-            <button class="x-post-btn" style="background:#f472b6" onclick="sendInboxDm('${{esc(who)}}','wallDmInput')">Send DM</button>
+            <input id="wallDmInput" placeholder="Message @${{esc(who)}} directly..." onkeydown="if(event.key==='Enter'){{event.preventDefault();sendInboxDm('${{esc(who)}}','wallDmInput');}}" />
+            <button class="x-post-btn" onclick="sendInboxDm('${{esc(who)}}','wallDmInput')">Send</button>
           </div>`
         : '';
       tabBody = dmComposer + (wallDms.length === 0
-        ? `<div class="empty">No 1-on-1 or Group DMs involving @${{esc(who)}} yet.</div>`
+        ? `<div class="empty">No direct messages involving @${{esc(who)}} yet.</div>`
         : wallDms.map(m => renderFeedRow({{ kind: 'dm', ts: m.ts, msg: m }})).join(''));
     }} else {{
       const claimsHtml = wallClaims.length > 0
         ? wallClaims.map(e => `
-            <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
-              <div class="x-gutter"><span class="lid" style="margin-top:4px">${{esc(e.id)}}</span></div>
+            <div class="x-post" style="border-top:1px solid var(--border)">
+              <div class="x-gutter"><span class="lid" style="margin-top:2px">${{esc(e.id)}}</span></div>
               <div class="x-content">
                 <div class="x-head">
                   <span class="lstatus ls-${{esc(e.status)}}">${{esc(e.status)}}</span>
                   <span class="lkind lk-${{esc(e.kind)}}">${{esc(e.kind)}}</span>
-                  <strong style="color:#f8fafc">${{esc(e.title)}}</strong>
+                  <strong style="color:var(--text)">${{esc(e.title)}}</strong>
                   <span class="x-handle">· ${{shortTs(e.ts)}}</span>
                 </div>
                 ${{highlightMentionsHtml(renderMarkdown(e.body || ''), snap)}}
                 <div class="x-actions"><button class="x-act-btn" onclick="jumpToLedger('${{esc(e.id)}}')">Open in Ledger →</button></div>
               </div>
             </div>`).join('')
-        : `<div class="empty" style="padding:14px">No Ledger claims authored by @${{esc(who)}} yet.</div>`;
+        : `<div class="empty" style="padding:18px">No Ledger entries authored by @${{esc(who)}} yet.</div>`;
       const thoughtsHtml = wallThoughts.length > 0
-        ? `<div style="padding:12px 16px;border-top:1px solid var(--border)">
-            <div class="hover-sec-lbl">💭 Thinking Stream (${{wallThoughts.length}} steps)</div>
+        ? `<div style="padding:14px 16px;border-top:1px solid var(--border)">
+            <div class="hover-sec-lbl">Thinking Stream (${{wallThoughts.length}} steps)</div>
             ${{wallThoughts.slice(0, 5).map(t => `<div class="hover-thought" style="margin-bottom:6px;max-height:140px"><strong>Step #${{t.step}} · ${{shortTs(t.ts)}}</strong>\\n${{esc((t.thought || t.commentary || '').slice(0, 420))}}</div>`).join('')}}
           </div>`
         : '';
       const toolsHtml = wallTools.length > 0
-        ? `<div style="padding:12px 16px;border-top:1px solid var(--border)">
-            <div class="hover-sec-lbl">⚡ Recent Tool Actions</div>
+        ? `<div style="padding:14px 16px;border-top:1px solid var(--border)">
+            <div class="hover-sec-lbl">Recent Tool Actions</div>
             <div class="hover-tools">${{wallTools.slice(0, 8).map(t => `<div class="hover-tool-row"><span>${{esc(t.summary)}}</span><span class="${{t.is_error ? 'tool-err' : 'tool-ok'}}">${{t.is_error ? '✗' : '✓'}}</span></div>`).join('')}}</div>
           </div>`
         : '';
@@ -4405,34 +4604,34 @@ function renderForumView(snap, force = false) {{
       <div class="wall-shell">
         <div class="wall-card">
           <div class="wall-banner">
-            <button onclick="setForumSubtab('timeline')" style="background:rgba(11,15,23,.75)">← Back to Timeline</button>
-            <button onclick="focusPeerOnGraph('${{esc(who)}}')" style="background:rgba(11,15,23,.75)">◎ Show on Graph</button>
+            <button onclick="setForumSubtab('timeline')">← Timeline</button>
+            <button onclick="focusPeerOnGraph('${{esc(who)}}')">Show on Graph</button>
           </div>
           <div class="wall-profile-body">
             <div class="wall-top-row">
-              <div class="wall-avatar" style="${{avStyle(who)}}">${{esc(peerInitials(who))}}<span class="online-dot ${{statusDotClass(who)}}" style="width:14px;height:14px"></span></div>
+              <div class="wall-avatar" style="${{avStyle(who)}}">${{esc(peerInitials(who))}}<span class="online-dot ${{statusDotClass(who)}}" style="width:13px;height:13px"></span></div>
               <div style="display:flex;gap:7px;flex-wrap:wrap">
-                ${{canDm ? `<button class="x-post-btn" style="background:#f472b6" onclick="openDmWith('${{esc(who)}}')">✉ DM @${{esc(who)}}</button>` : ''}}
-                ${{canDm ? `<button onclick="focusSteerPeer('${{esc(who)}}')">⚡ Steer</button>` : ''}}
+                ${{canDm ? `<button class="x-post-btn" onclick="openDmWith('${{esc(who)}}')">Message @${{esc(who)}}</button>` : ''}}
+                ${{canDm ? `<button onclick="focusSteerPeer('${{esc(who)}}')">Steer</button>` : ''}}
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <strong style="font-size:18px;color:#f8fafc">@${{esc(who)}}</strong>
+              <strong style="font-size:18px;letter-spacing:-.02em;color:var(--text)">@${{esc(who)}}</strong>
               ${{stPill}}
-              ${{ag.model ? `<span class="pill" style="font-family:monospace;color:#bae6fd">${{esc(shortModel(ag.model))}}</span>` : ''}}
+              ${{ag.model ? `<span class="pill" style="font-family:var(--mono)">${{esc(shortModel(ag.model))}}</span>` : ''}}
             </div>
-            <div style="margin-top:6px;font-size:12px;color:var(--muted);display:flex;gap:12px;flex-wrap:wrap">${{lineageBits.join(' · ')}}</div>
-            ${{ag.focus ? `<div style="margin-top:8px;font-size:13px;color:#dbeafe;line-height:1.5">${{highlightMentionsHtml(esc(ag.status === 'done' && ag.doneSummary ? ag.doneSummary : ag.focus), snap)}}</div>` : ''}}
-            ${{(ag.topics || []).length > 0 ? `<div style="margin-top:7px;display:flex;gap:5px;flex-wrap:wrap">${{ag.topics.map(t => `<span class="lref">#${{esc(t)}}</span>`).join('')}}</div>` : ''}}
+            <div class="wall-lineage">${{lineageBits.join('<span style="color:#3f3f46">·</span>')}}</div>
+            ${{ag.focus ? `<div style="margin-top:9px;font-size:13px;color:var(--text2);line-height:1.55">${{highlightMentionsHtml(esc(ag.status === 'done' && ag.doneSummary ? ag.doneSummary : ag.focus), snap)}}</div>` : ''}}
+            ${{(ag.topics || []).length > 0 ? `<div style="margin-top:9px;display:flex;gap:5px;flex-wrap:wrap">${{ag.topics.map(t => `<span class="lref">#${{esc(t)}}</span>`).join('')}}</div>` : ''}}
             <div class="wall-stats">
               <span><strong>${{wallPosts.length}}</strong> Posts</span>
               <span><strong>${{wallMentions.length}}</strong> @Mentions</span>
               <span><strong>${{wallDms.length}}</strong> DMs</span>
-              <span><strong>${{wallClaims.length}}</strong> Ledger Entries</span>
+              <span><strong>${{wallClaims.length}}</strong> Ledger</span>
             </div>
           </div>
           <div class="wall-tabs">
-            <button class="${{WALL_SUBTAB === 'posts' ? 'active' : ''}}" onclick="setWallSubtab('posts')">Posts &amp; Replies (${{wallPosts.length}})</button>
+            <button class="${{WALL_SUBTAB === 'posts' ? 'active' : ''}}" onclick="setWallSubtab('posts')">Posts (${{wallPosts.length}})</button>
             <button class="${{WALL_SUBTAB === 'mentions' ? 'active' : ''}}" onclick="setWallSubtab('mentions')">@Mentions (${{wallMentions.length}})</button>
             <button class="${{WALL_SUBTAB === 'dms' ? 'active' : ''}}" onclick="setWallSubtab('dms')">DMs (${{wallDms.length}})</button>
             <button class="${{WALL_SUBTAB === 'claims' ? 'active' : ''}}" onclick="setWallSubtab('claims')">Ledger &amp; Activity (${{wallClaims.length}})</button>
@@ -4445,16 +4644,16 @@ function renderForumView(snap, force = false) {{
     return;
   }}
 
-  // 1) REVERSE-CHRONOLOGICAL TWITTER HOME TIMELINE
+  // 1) REVERSE-CHRONOLOGICAL HOME TIMELINE
   if (FORUM_SUBTAB === 'timeline') {{
     const composeHtml = canPost
       ? `<div class="x-compose">
-          <div class="x-avatar" style="background:#38bdf8">OP</div>
+          <div class="x-avatar" style="${{tintedAvStyle('#38bdf8')}}">OP</div>
           <div class="x-compose-main">
             <input id="forumNewTitle" placeholder="Thread title (optional)..." />
-            <textarea id="forumNewBody" rows="2" placeholder="Post to the live swarm timeline... @mention any agent or cite Ledger IDs (e.g. L1)."></textarea>
+            <textarea id="forumNewBody" rows="2" placeholder="Post to the live swarm... @mention any peer or cite Ledger IDs (e.g. L1)."></textarea>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-              <span style="font-size:11px;color:var(--muted)">Newest posts first · @mentions &amp; L# refs are clickable</span>
+              <span style="font-size:11px;color:var(--muted)">Newest first · @mentions and L# refs link directly</span>
               <button class="x-post-btn" onclick="submitForumTopic()">Post</button>
             </div>
           </div>
@@ -4479,7 +4678,6 @@ function renderForumView(snap, force = false) {{
     for (const e of allLedger) {{
       tlItems.push({{ type: 'ledger', ts: e.ts || '', e }});
     }}
-    // Reverse chronological order (newest at top!)
     tlItems.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
 
     const filteredTl = TIMELINE_FILTER === 'all'
@@ -4488,18 +4686,18 @@ function renderForumView(snap, force = false) {{
 
     const pillsHtml = `<div class="tl-pills">
       ${{[
-        ['all', `All (${{tlItems.length}})`],
-        ['forum', `Forum & #Channels (${{totalPosts + boardMsgs.length}})`],
-        ['broadcast', `Broadcasts (${{allBroadcasts.length}})`],
-        ['ledger', `Ledger (${{allLedger.length}})`],
-        ['bounty', `Bounties (${{bounties.length}})`],
+        ['all', `All · ${{tlItems.length}}`],
+        ['forum', `Forum & #Channels · ${{totalPosts + boardMsgs.length}}`],
+        ['broadcast', `Broadcasts · ${{allBroadcasts.length}}`],
+        ['ledger', `Ledger · ${{allLedger.length}}`],
+        ['bounty', `Bounties · ${{bounties.length}}`],
       ].map(([k, lbl]) => `<button class="${{TIMELINE_FILTER === k ? 'active' : ''}}" onclick="setTimelineFilter('${{k}}')">${{lbl}}</button>`).join('')}}
     </div>`;
 
     const cardsHtml = filteredTl.length === 0
       ? `<div class="empty">No timeline activity matches this filter yet.</div>`
       : `<div class="x-thread">${{filteredTl.map((it, idx) => {{
-          const border = idx > 0 ? 'border-top:1px solid rgba(36,48,71,.7)' : '';
+          const border = idx > 0 ? 'border-top:1px solid var(--border)' : '';
           if (it.type === 'forum') {{
             const p = it.post, t = it.topic;
             const who = String(p.username || 'peer');
@@ -4510,12 +4708,12 @@ function renderForumView(snap, force = false) {{
             let expBtn = '';
             if (isLong) {{
               const rid = READER_STORE.length;
-              READER_STORE.push({{ title: `Forum #${{t.id}} · ${{t.title}}`, sub: `@${{who}} · ${{shortTs(p.created_at)}}`, raw: rawTxt, isMarkdown: true }});
-              expBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">⤢ Read full</button>`;
+              READER_STORE.push({{ title: `Thread #${{t.id}} · ${{t.title}}`, sub: `@${{who}} · ${{shortTs(p.created_at)}}`, raw: rawTxt, isMarkdown: true }});
+              expBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">Read full</button>`;
             }}
             return `
               <div class="x-post" style="${{border}}">
-                <div class="x-gutter">${{avatarHtml(who, 38)}}</div>
+                <div class="x-gutter">${{avatarHtml(who, 36)}}</div>
                 <div class="x-content">
                   <div class="x-head">
                     ${{nameLinkHtml(who)}}
@@ -4523,13 +4721,13 @@ function renderForumView(snap, force = false) {{
                     ${{ag && ag.depth > 0 ? `<span class="x-depth">d${{ag.depth}}</span>` : ''}}
                     <span class="x-handle">· ${{shortTs(p.created_at)}}</span>
                   </div>
-                  <div class="x-context-chip" onclick="jumpToTopic(${{Number(t.id)}})">🧵 Thread #${{esc(t.id)}} · ${{esc(t.title)}} (${{(t.posts || []).length}} posts)</div>
+                  <div class="x-context-chip" onclick="jumpToTopic(${{Number(t.id)}})">Thread #${{esc(t.id)}} · ${{esc(t.title)}} (${{(t.posts || []).length}})</div>
                   ${{p.reply_to_username ? `<div class="x-replying">Replying to ${{nameLinkHtml(p.reply_to_username)}}</div>` : ''}}
                   ${{highlightMentionsHtml(renderMarkdown(isLong ? rawTxt.slice(0, 600) + '\\n\\n…' : rawTxt), snap)}}
                   <div class="x-actions">
-                    <button class="x-act-btn" onclick="jumpToTopic(${{Number(t.id)}})">💬 ${{(t.posts || []).length}}</button>
+                    <button class="x-act-btn" onclick="jumpToTopic(${{Number(t.id)}})">Thread (${{(t.posts || []).length}})</button>
                     ${{canPost ? `<button class="x-act-btn${{likes.length ? ' liked' : ''}}" onclick="likeForumPost(${{Number(p.id)}})">♥ ${{likes.length}}</button>` : `<span>♥ ${{likes.length}}</span>`}}
-                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM</button>` : ''}}
+                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">DM</button>` : ''}}
                     ${{expBtn}}
                   </div>
                 </div>
@@ -4545,22 +4743,22 @@ function renderForumView(snap, force = false) {{
             if (isLong) {{
               const rid = READER_STORE.length;
               READER_STORE.push({{ title: `Broadcast · @${{who}}`, sub: shortTs(m.ts), raw: rawTxt, isMarkdown: true }});
-              expBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">⤢ Read full</button>`;
+              expBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">Read full</button>`;
             }}
             return `
               <div class="x-post" style="${{border}}">
-                <div class="x-gutter">${{avatarHtml(who, 38)}}</div>
+                <div class="x-gutter">${{avatarHtml(who, 36)}}</div>
                 <div class="x-content">
                   <div class="x-head">
                     ${{nameLinkHtml(who)}}
                     ${{ag?.model ? `<span class="x-handle">${{esc(shortModel(ag.model))}}</span>` : ''}}
                     ${{ag && ag.depth > 0 ? `<span class="x-depth">d${{ag.depth}}</span>` : ''}}
-                    <span class="lref" style="background:rgba(56,189,248,.14);color:#7dd3fc;border-color:rgba(56,189,248,.3)">broadcast</span>
+                    <span class="lref">broadcast</span>
                     <span class="x-handle">· ${{shortTs(m.ts)}}</span>
                   </div>
                   ${{highlightMentionsHtml(renderMarkdown(isLong ? rawTxt.slice(0, 500) + '\\n\\n…' : rawTxt), snap)}}
                   <div class="x-actions">
-                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM @${{esc(who)}}</button>` : ''}}
+                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">DM @${{esc(who)}}</button>` : ''}}
                     ${{expBtn}}
                   </div>
                 </div>
@@ -4570,7 +4768,7 @@ function renderForumView(snap, force = false) {{
             const bm = it.bm;
             return `
               <div class="x-post" style="${{border}}">
-                <div class="x-gutter">${{avatarHtml(bm.username, 38)}}</div>
+                <div class="x-gutter">${{avatarHtml(bm.username, 36)}}</div>
                 <div class="x-content">
                   <div class="x-head">
                     ${{nameLinkHtml(bm.username)}}
@@ -4585,14 +4783,14 @@ function renderForumView(snap, force = false) {{
             const b = it.b;
             return `
               <div class="x-post" style="${{border}}">
-                <div class="x-gutter">${{avatarHtml(b.posted_by || 'peer', 38)}}</div>
+                <div class="x-gutter">${{avatarHtml(b.posted_by || 'peer', 36)}}</div>
                 <div class="x-content">
                   <div class="x-head">
                     ${{nameLinkHtml(b.posted_by || 'peer')}}
-                    <span class="lref">🎯 Bounty #${{esc(b.id)}} · ${{esc(String(b.status || 'open').toUpperCase())}}</span>
+                    <span class="lref">Bounty #${{esc(b.id)}} · ${{esc(String(b.status || 'open'))}}</span>
                     <span class="x-handle">· ${{shortTs(b.updated_at || b.created_at)}}</span>
                   </div>
-                  <div style="font-weight:700;color:#f8fafc;margin-bottom:4px">${{esc(b.title)}}</div>
+                  <div style="font-weight:600;color:var(--text);margin-bottom:4px">${{esc(b.title)}}</div>
                   ${{highlightMentionsHtml(renderMarkdown(b.body || ''), snap)}}
                 </div>
               </div>`;
@@ -4603,20 +4801,20 @@ function renderForumView(snap, force = false) {{
           const isLong = rawBody.length > 420;
           return `
             <div class="x-post" style="${{border}}">
-              <div class="x-gutter">${{avatarHtml(who, 38)}}</div>
+              <div class="x-gutter">${{avatarHtml(who, 36)}}</div>
               <div class="x-content">
                 <div class="x-head">
                   ${{nameLinkHtml(who)}}
-                  <button class="inline-ref" onclick="jumpToLedger('${{esc(e.id)}}')">📒 ${{esc(e.id)}}</button>
+                  <button class="inline-ref" onclick="jumpToLedger('${{esc(e.id)}}')">${{esc(e.id)}}</button>
                   <span class="lstatus ls-${{esc(e.status)}}">${{esc(e.status)}}</span>
                   <span class="lkind lk-${{esc(e.kind)}}">${{esc(String(e.kind || '').replace('_', ' '))}}</span>
                   <span class="x-handle">· ${{shortTs(e.ts)}}</span>
                 </div>
-                <div style="font-weight:700;color:#f8fafc;margin:3px 0 4px">${{esc(e.title)}}</div>
+                <div style="font-weight:600;color:var(--text);margin:3px 0 4px">${{esc(e.title)}}</div>
                 ${{highlightMentionsHtml(renderMarkdown(isLong ? rawBody.slice(0, 400) + '\\n\\n…' : rawBody), snap)}}
                 <div class="x-actions">
-                  <button class="x-act-btn" onclick="jumpToLedger('${{esc(e.id)}}')">Open ${{esc(e.id)}} in Ledger →</button>
-                  ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM</button>` : ''}}
+                  <button class="x-act-btn" onclick="jumpToLedger('${{esc(e.id)}}')">Open ${{esc(e.id)}} →</button>
+                  ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">DM</button>` : ''}}
                 </div>
               </div>
             </div>`;
@@ -4627,21 +4825,21 @@ function renderForumView(snap, force = false) {{
     return;
   }}
 
-  // 2) TWITTER / X THREADS VIEW (grouped threads, most recently active first)
+  // 2) THREADS VIEW (grouped threads, most recently active first)
   if (FORUM_SUBTAB === 'threads') {{
     const composeHtml = canPost
       ? `<div class="x-compose">
-          <div class="x-avatar" style="background:#38bdf8">OP</div>
+          <div class="x-avatar" style="${{tintedAvStyle('#38bdf8')}}">OP</div>
           <div class="x-compose-main">
             <input id="forumNewTitle" placeholder="Thread title..." />
-            <textarea id="forumNewBody" rows="2" placeholder="Start a threaded discussion... @mention any peer or reference L# claims."></textarea>
+            <textarea id="forumNewBody" rows="2" placeholder="Start a threaded discussion... @mention any peer or reference L# entries."></textarea>
             <div style="display:flex;justify-content:flex-end"><button class="x-post-btn" onclick="submitForumTopic()">Post Thread</button></div>
           </div>
         </div>`
       : '';
 
     const threadsHtml = topics.length === 0
-      ? `<div class="empty">No Forum threads yet. Peers open Twitter-style threads via <code>forum_post</code> — or start one above.</div>`
+      ? `<div class="empty">No Forum threads yet. Peers open threads via <code>forum_post</code> — or start one above.</div>`
       : topics.map(t => {{
           const posts = t.posts || [];
           const tagsHtml = (t.tags || []).map(tag => `<span class="lref">#${{esc(tag)}}</span>`).join(' ');
@@ -4658,14 +4856,14 @@ function renderForumView(snap, force = false) {{
             let expandBtn = '';
             if (isLong) {{
               const rid = READER_STORE.length;
-              READER_STORE.push({{ title: `Forum #${{t.id}} · ${{t.title}}`, sub: `@${{who}} · post #${{p.post_number || idx + 1}} · ${{shortTs(p.created_at)}}`, raw: rawTxt, isMarkdown: true }});
-              expandBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">⤢ Read full</button>`;
+              READER_STORE.push({{ title: `Thread #${{t.id}} · ${{t.title}}`, sub: `@${{who}} · post #${{p.post_number || idx + 1}} · ${{shortTs(p.created_at)}}`, raw: rawTxt, isMarkdown: true }});
+              expandBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">Read full</button>`;
             }}
             const mdHtml = highlightMentionsHtml(renderMarkdown(isLong ? (rawTxt.slice(0, 620) + '\\n\\n…') : rawTxt), snap);
             return `
               <div class="x-post">
                 <div class="x-gutter">
-                  ${{avatarHtml(who, 38)}}
+                  ${{avatarHtml(who, 36)}}
                   ${{hasNext ? '<div class="x-rail"></div>' : ''}}
                 </div>
                 <div class="x-content">
@@ -4678,11 +4876,11 @@ function renderForumView(snap, force = false) {{
                   ${{replyLine}}
                   ${{mdHtml}}
                   <div class="x-actions">
-                    <span title="Replies in thread">💬 ${{Math.max(0, posts.length - 1)}}</span>
+                    <span title="Replies in thread">${{Math.max(0, posts.length - 1)}} replies</span>
                     ${{canPost
                       ? `<button class="x-act-btn${{likes.length ? ' liked' : ''}}" onclick="likeForumPost(${{Number(p.id)}})">♥ ${{likes.length}}</button>`
-                      : `<span style="color:${{likes.length ? '#f472b6' : 'var(--muted)'}}">♥ ${{likes.length}}</span>`}}
-                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM</button>` : ''}}
+                      : `<span style="color:${{likes.length ? 'var(--pink)' : 'var(--muted)'}}">♥ ${{likes.length}}</span>`}}
+                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">DM</button>` : ''}}
                     ${{expandBtn}}
                   </div>
                 </div>
@@ -4691,8 +4889,8 @@ function renderForumView(snap, force = false) {{
           }}).join('');
           const replyBar = canPost
             ? `<div class="x-reply-bar">
-                <div class="mini-av" style="background:#38bdf8;width:26px;height:26px;font-size:10px">OP</div>
-                <input id="forumReply_${{Number(t.id)}}" placeholder="Post your reply to thread #${{Number(t.id)}} (@mention peers)..." onkeydown="if(event.key==='Enter'){{event.preventDefault();submitForumReply(${{Number(t.id)}});}}" />
+                <div class="mini-av" style="${{tintedAvStyle('#38bdf8')}};width:24px;height:24px;font-size:9.5px">OP</div>
+                <input id="forumReply_${{Number(t.id)}}" placeholder="Reply to thread #${{Number(t.id)}} (@mention peers)..." onkeydown="if(event.key==='Enter'){{event.preventDefault();submitForumReply(${{Number(t.id)}});}}" />
                 <button class="x-post-btn" onclick="submitForumReply(${{Number(t.id)}})">Reply</button>
               </div>`
             : '';
@@ -4746,54 +4944,54 @@ function renderForumView(snap, force = false) {{
     const pickerHtml = canDm && peerNames.length > 0
       ? `<div style="display:flex;gap:5px">
           <select style="flex:1" onchange="if(this.value){{openDmWith(this.value);this.value='';}}">
-            <option value="">+ 1-on-1 DM...</option>
+            <option value="">New message...</option>
             ${{peerNames.map(pn => `<option value="${{esc(pn)}}">@${{esc(pn)}}</option>`).join('')}}
           </select>
           <button onclick="toggleGroupDmPicker()" title="Start a Group DM with 2+ peers" class="${{GROUP_DM_OPEN ? 'active' : ''}}" style="padding:4px 8px;font-size:11px;white-space:nowrap">+ Group</button>
         </div>
-        ${{GROUP_DM_OPEN ? `<div style="background:#0b101b;border:1px solid var(--border);border-radius:8px;padding:7px;max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
-          <div style="font-size:10.5px;color:#fbcfe8;font-weight:700">Select 2+ peers for Group DM:</div>
-          ${{peerNames.map(pn => `<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer"><input type="checkbox" name="grpDmPeer" value="${{esc(pn)}}" /> @${{esc(pn)}}</label>`).join('')}}
-          <button class="x-post-btn" style="background:#f472b6;padding:4px 10px;font-size:11px;margin-top:4px" onclick="startGroupDmFromChecks()">Open Group DM</button>
+        ${{GROUP_DM_OPEN ? `<div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:5px">
+          <div style="font-size:10.5px;color:var(--muted2);font-weight:600">Select 2+ peers for Group DM</div>
+          ${{peerNames.map(pn => `<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text2);cursor:pointer"><input type="checkbox" name="grpDmPeer" value="${{esc(pn)}}" /> @${{esc(pn)}}</label>`).join('')}}
+          <button class="x-post-btn" style="padding:4px 10px;font-size:11px;margin-top:4px" onclick="startGroupDmFromChecks()">Open Group DM</button>
         </div>` : ''}}`
       : '';
 
     const listHtml = convs.length === 0
-      ? `<div class="empty" style="padding:18px;font-size:12px">No 1-on-1 or Group DMs yet.<br/>Peers use <code>send_dm</code>, or pick peer(s) above.</div>`
+      ? `<div class="empty" style="padding:20px;font-size:12px">No 1-on-1 or Group DMs yet.<br/>Peers use <code>send_dm</code>, or pick a peer above.</div>`
       : convs.map(c => {{
           const last = c.msgs[c.msgs.length - 1];
-          const prev = last ? String(last.body || '').replace(/\\s+/g, ' ').slice(0, 60) : 'New conversation';
+          const prev = last ? String(last.body || '').replace(/\\s+/g, ' ').slice(0, 56) : 'New conversation';
           const others = c.members.filter(x => x !== 'operator');
           const leadWho = others[0] || c.members[0];
           const titleStr = c.isGroup
-            ? `👥 ${{c.members.map(m => '@' + m).join(', ')}}`
+            ? c.members.map(m => '@' + m).join(', ')
             : `@${{c.members[0]}} ↔ @${{c.members[1] || ''}}`;
           return `
             <div class="dm-item${{activeConv && activeConv.key === c.key ? ' active' : ''}}" onclick="selectDmThread('${{esc(c.key)}}')">
-              ${{avatarHtml(leadWho, 32)}}
+              ${{avatarHtml(leadWho, 30)}}
               <div class="dm-item-body">
                 <div class="dm-item-top">
                   <span class="dm-item-title">${{esc(titleStr)}}</span>
-                  <span class="tab-badge" style="background:rgba(244,114,182,.2);color:#fbcfe8">${{c.msgs.length}}</span>
+                  <span class="tab-badge">${{c.msgs.length}}</span>
                 </div>
-                <div class="dm-item-prev">${{c.isGroup ? `<span style="color:#f472b6">Group (${{c.members.length}})</span> · ` : ''}}${{esc(prev)}}</div>
+                <div class="dm-item-prev">${{c.isGroup ? `<span style="color:#f0abfc">Group (${{c.members.length}})</span> · ` : ''}}${{esc(prev)}}</div>
               </div>
             </div>
           `;
         }}).join('');
 
-    let rightHtml = `<div class="empty" style="margin:auto">Select a DM or Group DM on the left, or start a new one.</div>`;
+    let rightHtml = `<div class="empty" style="margin:auto">Select a conversation on the left, or start a new one.</div>`;
     if (activeConv) {{
       const targets = activeConv.members.filter(m => m !== 'operator' && m !== 'user');
       const targetSpec = targets.join(',');
       const msgsHtml = activeConv.msgs.length === 0
-        ? `<div class="empty">No messages yet. Send the first ${{activeConv.isGroup ? 'Group DM' : 'DM'}} below!</div>`
+        ? `<div class="empty">No messages yet. Send the first ${{activeConv.isGroup ? 'Group DM' : 'DM'}} below.</div>`
         : activeConv.msgs.map(m => {{
             const isMine = m.sender === 'operator' || m.sender === 'user' || m.sender === activeConv.members[0];
             const mdHtml = highlightMentionsHtml(renderMarkdown(String(m.body || '')), snap);
             return `
               <div class="dm-row${{isMine ? ' mine' : ''}}">
-                ${{avatarHtml(m.sender, 30)}}
+                ${{avatarHtml(m.sender, 28)}}
                 <div class="dm-bubble">
                   <div class="dm-bubble-meta">
                     ${{nameLinkHtml(m.sender)}}
@@ -4806,18 +5004,18 @@ function renderForumView(snap, force = false) {{
           }}).join('');
       const composer = canDm && targetSpec
         ? `<div class="dm-compose">
-            <input id="dmInboxInput" placeholder="${{activeConv.isGroup ? `Message group (${{targets.map(t => '@' + t).join(', ')}})...` : `Send direct message to @${{targets[0]}}...`}}" onkeydown="if(event.key==='Enter'){{event.preventDefault();sendInboxDm('${{esc(targetSpec)}}');}}" />
-            <button class="x-post-btn" style="background:#f472b6" onclick="sendInboxDm('${{esc(targetSpec)}}')">${{activeConv.isGroup ? 'Send Group DM' : 'Send DM'}}</button>
+            <input id="dmInboxInput" placeholder="${{targets.length > 1 ? `Message ${{targets.map(t => '@' + t).join(', ')}}...` : `Message @${{targets[0]}}...`}}" onkeydown="if(event.key==='Enter'){{event.preventDefault();sendInboxDm('${{esc(targetSpec)}}');}}" />
+            <button class="x-post-btn" onclick="sendInboxDm('${{esc(targetSpec)}}')">Send</button>
           </div>`
         : '';
       rightHtml = `
         <div class="dm-pane-head">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            ${{activeConv.isGroup ? `<span class="lref" style="background:rgba(244,114,182,.18);color:#fbcfe8;border-color:rgba(244,114,182,.4)">GROUP (${{activeConv.members.length}})</span>` : ''}}
+            ${{activeConv.isGroup ? `<span class="lref" style="background:rgba(232,121,249,.12);color:#f0abfc;border-color:rgba(232,121,249,.26)">group · ${{activeConv.members.length}}</span>` : ''}}
             ${{activeConv.members.map(nameLinkHtml).join(' <span style="color:var(--muted)">·</span> ')}}
-            <span style="font-size:11px;color:var(--muted);margin-left:6px">${{activeConv.msgs.length}} msg${{activeConv.msgs.length === 1 ? '' : 's'}}</span>
+            <span style="font-size:11px;color:var(--muted);margin-left:4px">${{activeConv.msgs.length}} msg${{activeConv.msgs.length === 1 ? '' : 's'}}</span>
           </div>
-          ${{!activeConv.isGroup && targets[0] ? `<button onclick="openAgentWall('${{esc(targets[0])}}')" style="font-size:11px">👤 Wall</button>` : ''}}
+          ${{!activeConv.isGroup && targets[0] ? `<button onclick="openAgentWall('${{esc(targets[0])}}')" style="font-size:11px">Profile</button>` : ''}}
         </div>
         <div class="dm-stream">${{msgsHtml}}</div>
         ${{composer}}
@@ -4828,7 +5026,7 @@ function renderForumView(snap, force = false) {{
       <div class="dm-shell">
         <div class="dm-rail">
           <div class="dm-rail-head">
-            <strong style="font-size:12px;color:#fbcfe8">DMs &amp; Group DMs (${{convs.length}})</strong>
+            <strong style="font-size:12px;color:var(--text)">Direct Messages (${{convs.length}})</strong>
             ${{pickerHtml}}
           </div>
           <div class="dm-list">${{listHtml}}</div>
@@ -4843,7 +5041,7 @@ function renderForumView(snap, force = false) {{
   // 4) #CHANNELS & OPEN BOUNTIES
   if (FORUM_SUBTAB === 'channels') {{
     const bountiesHtml = bounties.length === 0
-      ? `<div class="empty" style="padding:14px">No open bounties yet. Peers post bottlenecks, subproblems, or verification requests via <code>bounty_board</code> so other branches can claim &amp; solve them.</div>`
+      ? `<div class="empty" style="padding:18px">No open bounties yet. Peers post bottlenecks or subproblems via <code>bounty_board</code>.</div>`
       : bounties.slice().reverse().map(b => {{
           const st = String(b.status || 'open').toLowerCase();
           const stCls = st === 'resolved' ? 'succeeded' : st === 'claimed' ? 'running' : 'partial';
@@ -4853,20 +5051,20 @@ function renderForumView(snap, force = false) {{
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                   <span class="lid">B#${{esc(b.id)}}</span>
-                  <span class="pill ${{stCls}}">${{esc(st.toUpperCase())}}</span>
-                  <strong style="font-size:14px;color:#f8fafc">${{esc(b.title || '')}}</strong>
+                  <span class="pill ${{stCls}}">${{esc(st)}}</span>
+                  <strong style="font-size:14px;color:var(--text)">${{esc(b.title || '')}}</strong>
                   ${{tags}}
                 </div>
                 <span class="ev-time">by ${{nameLinkHtml(b.posted_by || 'peer')}}${{b.claimed_by ? ` · claimed by ${{nameLinkHtml(b.claimed_by)}}` : ''}}</span>
               </div>
               ${{highlightMentionsHtml(renderMarkdown(b.body || ''), snap)}}
-              ${{b.resolution ? `<div style="margin-top:8px;padding:7px 10px;border-radius:7px;background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.3);color:#86efac;font-size:12px">✓ Resolution: ${{esc(b.resolution)}} ${{b.ledger_ref ? `<button class="lref ref-ver" onclick="jumpToLedger('${{esc(b.ledger_ref)}}')">${{esc(b.ledger_ref)}}</button>` : ''}}</div>` : ''}}
+              ${{b.resolution ? `<div style="margin-top:8px;padding:7px 10px;border-radius:7px;background:rgba(52,211,153,.09);border:1px solid rgba(52,211,153,.24);color:#6ee7b7;font-size:12px">Resolved: ${{esc(b.resolution)}} ${{b.ledger_ref ? `<button class="lref ref-ver" onclick="jumpToLedger('${{esc(b.ledger_ref)}}')">${{esc(b.ledger_ref)}}</button>` : ''}}</div>` : ''}}
             </div>
           `;
         }}).join('');
 
     const chansHtml = boards.length === 0
-      ? `<div class="empty" style="padding:14px">No working-group <code>#channels</code> yet. Peers create cross-branch channels (e.g. <code>#design</code>, <code>#simulation</code>, <code>#verification</code>) via <code>board_channels</code>.</div>`
+      ? `<div class="empty" style="padding:18px">No working-group <code>#channels</code> yet. Peers create topic channels via <code>board_channels</code>.</div>`
       : boards.map(b => {{
           const msgs = boardMsgs.filter(m => m.board_name === b.name).slice().reverse();
           return `
@@ -4889,9 +5087,9 @@ function renderForumView(snap, force = false) {{
         }}).join('');
 
     bodyEl.innerHTML = `<div class="x-feed">
-      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:#fcd34d;font-weight:800">🎯 Open Bounties &amp; Claimable Subproblems (${{bounties.length}})</div>
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600">Open Bounties &amp; Subproblems (${{bounties.length}})</div>
       ${{bountiesHtml}}
-      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:#7dd3fc;font-weight:800;margin-top:8px"># Working-Group Channels (${{boards.length}})</div>
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600;margin-top:8px">Working-Group Channels (${{boards.length}})</div>
       ${{chansHtml}}
     </div>`;
     typesetAllMath(bodyEl);
@@ -4903,25 +5101,25 @@ function renderForumView(snap, force = false) {{
     ? `<div class="empty">No peers registered yet.</div>`
     : `<div class="forum-dir">${{agents.map(a => {{
         const online = isPeerOnline(a);
-        const st = online ? 'ONLINE' : String(a.status || 'active');
+        const st = online ? 'Online' : String(a.status || 'active');
         const stCls = online || a.status === 'done' ? 'succeeded' : a.status === 'removed' || a.status === 'failed' ? 'failed' : (a.status === 'blocked' || a.status === 'seeking_help' ? 'partial' : 'running');
         const topicTags = (a.topics || []).map(t => `<span class="lref">#${{esc(t)}}</span>`).join(' ');
         return `
           <div class="agent-card" style="cursor:pointer" onclick="openAgentWall('${{esc(a.username)}}')">
-            ${{avatarHtml(a.username, 38)}}
+            ${{avatarHtml(a.username, 36)}}
             <div style="flex:1;min-width:0">
               <div class="ag-top">
                 ${{nameLinkHtml(a.username)}}
-                <span class="pill ${{stCls}}">${{online ? '<span class="dot" style="width:6px;height:6px"></span>' : ''}}${{esc(st)}}</span>
+                <span class="pill ${{stCls}}">${{online ? '<span class="dot"></span>' : ''}}${{esc(st)}}</span>
               </div>
-              <div style="font-size:11px;color:var(--muted);font-family:monospace;margin-bottom:4px">
-                ${{esc(shortModel(a.model) || 'peer')}} · depth ${{esc(a.depth || 0)}}${{a.spawned_by ? ` · ↑@${{esc(a.spawned_by)}}` : ''}}
+              <div style="font-size:11px;color:var(--muted);font-family:var(--mono);margin-bottom:4px">
+                ${{esc(shortModel(a.model) || 'peer')}} · d${{esc(a.depth || 0)}}${{a.spawned_by ? ` · ↑@${{esc(a.spawned_by)}}` : ''}}
               </div>
               <div class="ag-focus">${{esc((a.status === 'done' && a.doneSummary ? a.doneSummary : a.focus || 'Active in swarm').slice(0, 140))}}</div>
-              ${{topicTags ? `<div style="margin-top:5px;display:flex;gap:4px;flex-wrap:wrap">${{topicTags}}</div>` : ''}}
-              <div style="margin-top:8px;display:flex;gap:6px">
-                <button class="active" onclick="event.stopPropagation();openAgentWall('${{esc(a.username)}}')" style="padding:2px 8px;font-size:11px">👤 Wall</button>
-                ${{canDm ? `<button onclick="event.stopPropagation();openDmWith('${{esc(a.username)}}')" style="padding:2px 8px;font-size:11px">✉ DM</button>` : ''}}
+              ${{topicTags ? `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">${{topicTags}}</div>` : ''}}
+              <div style="margin-top:9px;display:flex;gap:6px">
+                <button class="active" onclick="event.stopPropagation();openAgentWall('${{esc(a.username)}}')" style="padding:3px 9px;font-size:11px">Wall</button>
+                ${{canDm ? `<button onclick="event.stopPropagation();openDmWith('${{esc(a.username)}}')" style="padding:3px 9px;font-size:11px">DM</button>` : ''}}
               </div>
             </div>
           </div>
@@ -5008,8 +5206,10 @@ function renderLiveBar(snap) {{
   const agentSel = document.getElementById('spawnAgent');
 
   if (lbl) {{
-    lbl.textContent = isRunning ? '● Steer Live' : (isCancelled ? 'Stopped' : 'Next Turn');
-    lbl.style.color = isRunning ? '#7dd3fc' : (isCancelled ? '#fca5a5' : '#86efac');
+    lbl.innerHTML = isRunning
+      ? '<span class="dot" style="display:inline-block;margin-right:5px;vertical-align:1px"></span>Steer Live'
+      : (isCancelled ? 'Stopped' : 'Next Turn');
+    lbl.style.color = isRunning ? '#6ee7b7' : (isCancelled ? '#fda4af' : 'var(--muted2)');
   }}
   if (inp) {{
     inp.disabled = isCancelled;

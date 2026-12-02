@@ -887,7 +887,7 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
     # FastAPI `/forum/{session_id}` endpoints, Lean 4 inline Dockerfile compilation, and v0.5.0 Viz UI
     app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
     swarm_app = SwarmApp.model_validate_yaml(app_yaml)
-    assert swarm_app.version == "0.5.1"
+    assert swarm_app.version == "0.6.1"
     assert swarm_app.environment is not None and swarm_app.environment.inline_dockerfile is not None
     assert "lean --version" in swarm_app.environment.inline_dockerfile
 
