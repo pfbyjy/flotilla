@@ -34,6 +34,11 @@ from harbor.models.trial.paths import EnvironmentPaths
 from harbor.models.trial.result import ExceptionInfo, StepResult, TimingInfo
 from harbor.trial.trial import load_model_usage_from_trajectory, resolve_task_verifier_mode
 
+from flotilla.agents.shell_agent import (
+    AgentRuntimeContext,
+    reset_active_agent_context,
+    set_active_agent_context,
+)
 from flotilla.bridges.collab import CollabBridge, ControlRequest
 from flotilla.control import ControlChannel, get_active_control_channel
 from flotilla.events import EventLog
@@ -531,6 +536,7 @@ class FlotillaDagRunner:
         extra_env: dict[str, str] | None = None,
         timeout_sec: float | None = None,
         ctx: AgentContext | None = None,
+        rt_ctx: AgentRuntimeContext | None = None,
     ) -> tuple[AgentContext, str]:
         agent_cfg, spec = self.resolve_agent_config(
             agent_ref=agent_ref,
@@ -556,20 +562,28 @@ class FlotillaDagRunner:
             and hasattr(agent, "resume")
         )
 
-        async with self._acquire_provider_slot(provider):
-            with (
-                svc_env.with_default_user(self.config.agent.user),
-                svc_env.scoped_exec_env(merged_env),
-            ):
-                coro = (
-                    agent.resume(instruction, svc_env, ctx)  # type: ignore[arg-type]
-                    if use_resume
-                    else agent.run(instruction, svc_env, ctx)  # type: ignore[arg-type]
-                )
-                if timeout_sec is not None:
-                    await asyncio.wait_for(coro, timeout=timeout_sec)
-                else:
-                    await coro
+        effective_rt = rt_ctx or AgentRuntimeContext(
+            event_log=self._event_log,
+            node_name=step_name,
+        )
+        rt_token = set_active_agent_context(effective_rt)
+        try:
+            async with self._acquire_provider_slot(provider):
+                with (
+                    svc_env.with_default_user(self.config.agent.user),
+                    svc_env.scoped_exec_env(merged_env),
+                ):
+                    coro = (
+                        agent.resume(instruction, svc_env, ctx)  # type: ignore[arg-type]
+                        if use_resume
+                        else agent.run(instruction, svc_env, ctx)  # type: ignore[arg-type]
+                    )
+                    if timeout_sec is not None:
+                        await asyncio.wait_for(coro, timeout=timeout_sec)
+                    else:
+                        await coro
+        finally:
+            reset_active_agent_context(rt_token)
 
         await self._sync_step_agent_logs_and_context(
             agent=agent,
@@ -688,6 +702,23 @@ class FlotillaDagRunner:
                 p_ctx = AgentContext()
                 participant_contexts[p.name] = p_ctx
                 participant_models[p.name] = p_cfg.model_name or p_cfg.name or "default"
+                p_rt = AgentRuntimeContext(
+                    event_log=self._event_log,
+                    node_name=step.name,
+                    room_id=bridge.room_id,
+                    peer_name=p.name,
+                    dynamic=step.board.dynamic,
+                    can_spawn=(
+                        step.board.allow_spawn == "any"
+                        or (step.board.allow_spawn == "leader" and p.leader)
+                    ),
+                    can_remove=(
+                        step.board.allow_remove == "any"
+                        or (step.board.allow_remove == "leader" and p.leader)
+                    ),
+                    max_peers=step.board.max_peers,
+                    agent_models=dict(bridge._agent_models),
+                )
                 try:
                     ctx, model_label = await self._run_agent_once(
                         step_name=f"{step.name}__{p.name}",
@@ -699,6 +730,7 @@ class FlotillaDagRunner:
                         extra_env=bridge.env_for_participant(p.name),
                         timeout_sec=step.retry.attempt_timeout_sec or step.timeout_sec,
                         ctx=p_ctx,
+                        rt_ctx=p_rt,
                     )
                     participant_contexts[p.name] = ctx
                     participant_models[p.name] = model_label

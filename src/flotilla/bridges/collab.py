@@ -13,6 +13,7 @@ Injects a polyglot `/usr/local/bin/collab` CLI into every participant container:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -73,6 +74,27 @@ class ControlRequest(BaseModel):
     reason: str | None = None
 
 
+class LedgerEntry(BaseModel):
+    """Structured research claim, lemma, experiment, refutation, or dead end shared across a swarm."""
+
+    id: str
+    ts: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    author: str
+    kind: Literal[
+        "hypothesis",
+        "lemma",
+        "experiment",
+        "refutation",
+        "dead_end",
+        "subproblem",
+        "result",
+    ] = "hypothesis"
+    status: Literal["proposed", "verified", "falsified", "open"] = "proposed"
+    title: str
+    body: str
+    refs: list[str] = Field(default_factory=list)
+
+
 class CollabTranscript(BaseModel):
     """Summary exported after a collab or pure-swarm session completes."""
 
@@ -85,6 +107,8 @@ class CollabTranscript(BaseModel):
     removed_participants: dict[str, str] = Field(default_factory=dict)
     membership_events: list[MembershipEvent] = Field(default_factory=list)
     messages: list[CollabMessage] = Field(default_factory=list)
+    ledger_entries: list[LedgerEntry] = Field(default_factory=list)
+    shared_files: list[str] = Field(default_factory=list)
 
 
 # Polyglot shell entrypoint: delegates to embedded Python 3 if available, else pure POSIX sh.
@@ -272,6 +296,40 @@ def cmd_history(args: argparse.Namespace) -> int:
 def cmd_done(args: argparse.Namespace) -> int:
     room_dir = _room_dir()
     peer = _peer()
+    peers_file = room_dir / "peers.json"
+    if peers_file.is_file():
+        try:
+            roster = json.loads(peers_file.read_text(encoding="utf-8"))
+        except Exception:
+            roster = {}
+        if roster.get("leader") == peer:
+            min_ledger = int(roster.get("min_ledger_entries") or 0)
+            min_spawned = int(roster.get("min_peers_spawned") or 0)
+            ledger_count = int(roster.get("ledger_count") or 0)
+            lfile = room_dir / "ledger.json"
+            if lfile.is_file():
+                try:
+                    ledger_count = max(ledger_count, len(json.loads(lfile.read_text(encoding="utf-8"))))
+                except Exception:
+                    pass
+            lout = room_dir / "ledger_outbox"
+            if lout.is_dir():
+                ledger_count += len(list(lout.glob("*.json")))
+            spawned_count = int(roster.get("spawned_count") or 0)
+            unmet = []
+            if min_ledger > 0 and ledger_count < min_ledger:
+                unmet.append(f"Research Ledger has {ledger_count}/{min_ledger} entries")
+            if min_spawned > 0 and spawned_count < min_spawned:
+                unmet.append(f"spawned {spawned_count}/{min_spawned} specialist peers")
+            if unmet:
+                msg = (
+                    "Rejected premature done: "
+                    + "; ".join(unmet)
+                    + ". Keep exploring, spawn independent specialists/falsifiers, and record "
+                    "concrete hypotheses, experiments, or refutations in the Research Ledger before concluding."
+                )
+                print(json.dumps({"ok": False, "rejected": True, "error": msg}), file=sys.stderr)
+                return 1
     done_dir = room_dir / "done"
     done_dir.mkdir(parents=True, exist_ok=True)
     summary = " ".join(args.summary) if args.summary else "done"
@@ -329,6 +387,108 @@ def cmd_peers(args: argparse.Namespace) -> int:
         print(peers_file.read_text(encoding="utf-8"))
     else:
         print(json.dumps({"active": _env("FLOTILLA_PEERS", "").split(","), "removed": {}, "done": {}}))
+    return 0
+
+
+def cmd_ledger_add(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    peer = _peer()
+    if args.file:
+        body = Path(args.file).read_text(encoding="utf-8")
+    elif args.body:
+        body = " ".join(args.body)
+    else:
+        body = sys.stdin.read()
+    out = room_dir / "ledger_outbox"
+    out.mkdir(parents=True, exist_ok=True)
+    eid = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.json"
+    payload = {
+        "ts": _now_iso(),
+        "author": peer,
+        "kind": args.kind,
+        "status": args.status,
+        "title": args.title,
+        "body": body,
+        "refs": list(args.ref or []),
+    }
+    tmp = out / f".{eid}.tmp"
+    dst = out / eid
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(dst)
+    print(json.dumps({"ok": True, "queued": eid, "kind": args.kind, "title": args.title}))
+    return 0
+
+
+def cmd_ledger_list(args: argparse.Namespace) -> int:
+    room_dir = _room_dir()
+    ledger_file = room_dir / "ledger.json"
+    if not ledger_file.exists():
+        print("[]" if args.json else "(Research ledger is empty)")
+        return 0
+    raw = ledger_file.read_text(encoding="utf-8")
+    if args.json:
+        print(raw)
+        return 0
+    entries = json.loads(raw)
+    if not entries:
+        print("(Research ledger is empty)")
+        return 0
+    for e in entries:
+        refs = f" refs={','.join(e.get('refs') or [])}" if e.get("refs") else ""
+        print(f"[{e['id']}] ({e['kind']} | {e['status']}) by {e['author']}{refs}: {e['title']}\n{e['body']}\n")
+    return 0
+
+
+def cmd_share(args: argparse.Namespace) -> int:
+    import base64
+    room_dir = _room_dir()
+    src = Path(args.path)
+    if not src.is_file():
+        print(json.dumps({"ok": False, "error": f"File not found: {src}"}), file=sys.stderr)
+        return 1
+    data = src.read_bytes()
+    if len(data) > 512 * 1024:
+        print(json.dumps({"ok": False, "error": "Shared file exceeds 512 KB limit."}), file=sys.stderr)
+        return 1
+    alias = Path(args.name or src.name).name
+    out = room_dir / "shared_outbox"
+    out.mkdir(parents=True, exist_ok=True)
+    fid = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.json"
+    payload = {
+        "ts": _now_iso(),
+        "author": _peer(),
+        "name": alias,
+        "content_b64": base64.b64encode(data).decode("ascii"),
+    }
+    tmp = out / f".{fid}.tmp"
+    dst = out / fid
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(dst)
+    print(json.dumps({"ok": True, "shared": alias, "bytes": len(data)}))
+    return 0
+
+
+def cmd_shared(args: argparse.Namespace) -> int:
+    sdir = _room_dir() / "shared"
+    files = sorted(p.name for p in sdir.iterdir() if p.is_file()) if sdir.is_dir() else []
+    print(json.dumps({"files": files, "dir": str(sdir)}))
+    return 0
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    import shutil
+    alias = Path(args.name).name
+    src = _room_dir() / "shared" / alias
+    if not src.is_file():
+        print(json.dumps({"ok": False, "error": f"Shared file '{alias}' not found."}), file=sys.stderr)
+        return 1
+    if args.dest:
+        dst = Path(args.dest)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        print(json.dumps({"ok": True, "path": str(dst)}))
+    else:
+        print(src.read_text(encoding="utf-8", errors="replace"))
     return 0
 
 
@@ -399,6 +559,42 @@ def main() -> int:
 
     p_peers = sub.add_parser("peers", help="List active, done, and removed peers")
     p_peers.set_defaults(func=cmd_peers)
+
+    p_ledger = sub.add_parser("ledger", help="Read or append to the shared Research Ledger")
+    lsub = p_ledger.add_subparsers(dest="ledger_cmd", required=True)
+    p_ladd = lsub.add_parser("add", help="Add an entry to the Research Ledger")
+    p_ladd.add_argument(
+        "--kind",
+        default="hypothesis",
+        choices=["hypothesis", "lemma", "experiment", "refutation", "dead_end", "subproblem", "result"],
+    )
+    p_ladd.add_argument(
+        "--status",
+        default="proposed",
+        choices=["proposed", "verified", "falsified", "open"],
+    )
+    p_ladd.add_argument("--title", required=True)
+    p_ladd.add_argument("--ref", action="append", default=[])
+    p_ladd.add_argument("--file")
+    p_ladd.add_argument("body", nargs="*")
+    p_ladd.set_defaults(func=cmd_ledger_add)
+
+    p_llist = lsub.add_parser("list", help="List Research Ledger entries")
+    p_llist.add_argument("--json", action="store_true")
+    p_llist.set_defaults(func=cmd_ledger_list)
+
+    p_share = sub.add_parser("share", help="Share a local file read-only with all peers in this room")
+    p_share.add_argument("path")
+    p_share.add_argument("--name", default=None)
+    p_share.set_defaults(func=cmd_share)
+
+    p_shared = sub.add_parser("shared", help="List files shared across this room")
+    p_shared.set_defaults(func=cmd_shared)
+
+    p_fetch = sub.add_parser("fetch", help="Read or copy a shared file from this room")
+    p_fetch.add_argument("name")
+    p_fetch.add_argument("dest", nargs="?", default=None)
+    p_fetch.set_defaults(func=cmd_fetch)
 
     p_status = sub.add_parser("status", help="Show room status")
     p_status.set_defaults(func=cmd_status)
@@ -624,7 +820,11 @@ class CollabBridge:
         self._done_peers: dict[str, str] = {}
         self._removed_peers: dict[str, str] = {}
         self._membership_events: list[MembershipEvent] = []
+        self._ledger: list[LedgerEntry] = []
+        self._shared_files: dict[str, bytes] = {}
+        self._delivered_shared: dict[str, set[str]] = {p.name: set() for p in participants}
         self._delivered_seq: dict[str, int] = {p.name: 0 for p in participants}
+        self._spawned_count: int = 0
         self._last_activity_mono: float = time.monotonic()
         self._stop_reason: str = "running"
         self._relay_task: asyncio.Task[None] | None = None
@@ -691,6 +891,9 @@ class CollabBridge:
             f'- `{cli} reply "<message>"` (send a direct user-facing response)',
             f"- `{cli} read --wait 15` (read unread peer or user messages)",
             f"- `{cli} history` (view full room transcript)",
+            f'- `{cli} ledger add --kind <hypothesis|lemma|experiment|refutation|dead_end|subproblem|result> --title "..." "<details>"` (record structured findings in the shared Research Ledger)',
+            f"- `{cli} ledger list` (read all peers' hypotheses, verified results, refutations, and dead ends)",
+            f"- `{cli} share <path>` / `{cli} shared` / `{cli} fetch <name> [dest]` (share scripts, proofs, or data across isolated peer sandboxes)",
             f'- `{cli} done "<summary>"` when your work in this room is complete.',
         ]
         if self.board.dynamic:
@@ -713,6 +916,17 @@ class CollabBridge:
                 lines.append(
                     f'- `{cli} remove <name> [--reason "<why>"]` (remove a peer from the swarm)'
                 )
+        if participant.leader and (
+            self.board.min_ledger_entries > 0 or self.board.min_peers_spawned > 0
+        ):
+            reqs: list[str] = []
+            if self.board.min_peers_spawned > 0:
+                reqs.append(f"at least {self.board.min_peers_spawned} spawned specialist peer(s)")
+            if self.board.min_ledger_entries > 0:
+                reqs.append(f"at least {self.board.min_ledger_entries} Research Ledger entries")
+            lines.append(
+                f"Room exploration floor before `{cli} done` / `finish_room`: {' and '.join(reqs)}."
+            )
         return "\n".join(lines) + "\n"
 
     async def _init_container_room(self, env: ServiceEnvironment) -> None:
@@ -722,7 +936,10 @@ class CollabBridge:
             f"{shlex.quote(room_dir)}/outbox "
             f"{shlex.quote(room_dir)}/done "
             f"{shlex.quote(room_dir)}/cursors "
-            f"{shlex.quote(room_dir)}/control"
+            f"{shlex.quote(room_dir)}/control "
+            f"{shlex.quote(room_dir)}/ledger_outbox "
+            f"{shlex.quote(room_dir)}/shared_outbox "
+            f"{shlex.quote(room_dir)}/shared"
         )
         if res.return_code != 0:
             raise RuntimeError(
@@ -736,14 +953,156 @@ class CollabBridge:
                 mode="755",
             )
 
+    async def _sync_ledger(self) -> None:
+        payload = json.dumps([e.model_dump(mode="json") for e in self._ledger], indent=2).encode(
+            "utf-8"
+        )
+        ledger_path = f"{self.container_room_dir}/ledger.json"
+        seen_services: set[str] = set()
+        for p in self.active_participants:
+            env = self.service_envs.get(p.name)
+            if env is None or env.service in seen_services:
+                continue
+            seen_services.add(env.service)
+            with contextlib.suppress(Exception):
+                await env.upload_bytes(payload, ledger_path)
+
+    async def _sync_shared_files(self) -> None:
+        if not self._shared_files:
+            return
+        for p in self.active_participants:
+            env = self.service_envs.get(p.name)
+            if env is None:
+                continue
+            delivered = self._delivered_shared.setdefault(p.name, set())
+            for fname, content in list(self._shared_files.items()):
+                if fname in delivered:
+                    continue
+                target = f"{self.container_room_dir}/shared/{fname}"
+                try:
+                    await env.upload_bytes(content, target)
+                    delivered.add(fname)
+                except Exception:  # noqa: BLE001
+                    continue
+
+    async def _drain_ledger_and_shared(self, env: ServiceEnvironment, room_dir: str) -> int:
+        added = 0
+        q_lout = shlex.quote(f"{room_dir}/ledger_outbox")
+        l_res = await env.exec(
+            f"for f in {q_lout}/*.json; do "
+            f'[ -f "$f" ] || continue; cat "$f"; printf "\\n"; rm -f "$f"; done'
+        )
+        ledger_changed = False
+        if l_res.return_code == 0:
+            for line in (l_res.stdout or "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                entry_id = f"L{len(self._ledger) + 1}"
+                kind = str(item.get("kind") or "hypothesis")
+                status = str(item.get("status") or "proposed")
+                if kind == "refutation" and status == "proposed":
+                    status = "verified"
+                elif kind == "dead_end" and status == "proposed":
+                    status = "falsified"
+                elif kind == "subproblem" and status == "proposed":
+                    status = "open"
+                refs = [str(r) for r in (item.get("refs") or []) if r]
+                entry = LedgerEntry(
+                    id=entry_id,
+                    ts=item.get("ts") or datetime.now(UTC).isoformat(),
+                    author=str(item.get("author") or "peer"),
+                    kind=kind,  # type: ignore[arg-type]
+                    status=status,  # type: ignore[arg-type]
+                    title=str(item.get("title") or entry_id),
+                    body=str(item.get("body") or ""),
+                    refs=refs,
+                )
+                self._ledger.append(entry)
+                ledger_changed = True
+                added += 1
+                self._last_activity_mono = time.monotonic()
+
+                # Propagate status updates to referenced claims (refutation -> falsified; verified -> verified)
+                if refs:
+                    ref_set = set(refs)
+                    for prev in self._ledger[:-1]:
+                        if prev.id not in ref_set:
+                            continue
+                        if entry.kind == "refutation":
+                            prev.status = "falsified"
+                        elif entry.status == "verified" and prev.status == "proposed":
+                            prev.status = "verified"
+
+                if self._event_log is not None:
+                    self._event_log.emit(
+                        "ledger_entry",
+                        node=self._node_name,
+                        room_id=self.room_id,
+                        actor=entry.author,
+                        data=entry.model_dump(mode="json"),
+                    )
+
+        q_sout = shlex.quote(f"{room_dir}/shared_outbox")
+        s_res = await env.exec(
+            f"for f in {q_sout}/*.json; do "
+            f'[ -f "$f" ] || continue; cat "$f"; printf "\\n"; rm -f "$f"; done'
+        )
+        shared_changed = False
+        if s_res.return_code == 0:
+            for line in (s_res.stdout or "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                    fname = Path(str(item["name"])).name
+                    raw = base64.b64decode(str(item["content_b64"]))
+                except Exception:  # noqa: BLE001
+                    continue
+                self._shared_files[fname] = raw
+                for delivered in self._delivered_shared.values():
+                    delivered.discard(fname)
+                shared_changed = True
+                added += 1
+                self._last_activity_mono = time.monotonic()
+                if self._event_log is not None:
+                    self._event_log.emit(
+                        "file_shared",
+                        node=self._node_name,
+                        room_id=self.room_id,
+                        actor=str(item.get("author") or "peer"),
+                        data={"name": fname, "bytes": len(raw)},
+                    )
+                self._append_system_message(
+                    f"Peer '{item.get('author', 'peer')}' shared file `{fname}` ({len(raw)} bytes). Use `collab fetch {fname}` to inspect.",
+                    tag="file_shared",
+                )
+
+        if ledger_changed:
+            await self._sync_ledger()
+            await self._sync_peers_roster()
+        if shared_changed:
+            await self._sync_shared_files()
+        return added
+
     async def _sync_peers_roster(self) -> None:
         roster = json.dumps(
             {
                 "room_id": self.room_id,
+                "leader": self.leader_name,
                 "active": [p.name for p in self.active_participants],
                 "done": dict(self._done_peers),
                 "removed": dict(self._removed_peers),
                 "max_peers": self.board.max_peers,
+                "min_ledger_entries": self.board.min_ledger_entries,
+                "min_peers_spawned": self.board.min_peers_spawned,
+                "ledger_count": len(self._ledger),
+                "spawned_count": self._spawned_count,
             },
             indent=2,
         ).encode("utf-8")
@@ -835,6 +1194,7 @@ class CollabBridge:
                     },
                 )
         await self._sync_peers_roster()
+        await self._sync_ledger()
         self._last_activity_mono = time.monotonic()
 
     async def add_peer(
@@ -850,8 +1210,10 @@ class CollabBridge:
         self.participants.append(participant)
         self.service_envs[participant.name] = svc_env
         self._delivered_seq[participant.name] = 0
+        self._delivered_shared[participant.name] = set()
         self._removed_peers.pop(participant.name, None)
         self._done_peers.pop(participant.name, None)
+        self._spawned_count += 1
 
         agent_label, model_name, provider = self._resolve_peer_identity(participant)
         self._membership_events.append(
@@ -887,6 +1249,8 @@ class CollabBridge:
         )
         await self._deliver_pending_messages()
         await self._sync_peers_roster()
+        await self._sync_ledger()
+        await self._sync_shared_files()
 
     async def remove_peer(
         self,
@@ -923,6 +1287,8 @@ class CollabBridge:
         )
         await self._deliver_pending_messages()
         await self._sync_peers_roster()
+        await self._sync_ledger()
+        await self._sync_shared_files()
 
     async def notify_peer_exited(self, peer_name: str, *, error: str | None = None) -> None:
         """Record when a peer's agent process exits without calling `collab done` so peers never deadlock."""
@@ -951,6 +1317,8 @@ class CollabBridge:
         )
         await self._deliver_pending_messages()
         await self._sync_peers_roster()
+        await self._sync_ledger()
+        await self._sync_shared_files()
 
     def should_stop(self) -> tuple[bool, str | None]:
         active = self.active_participants
@@ -1200,6 +1568,7 @@ class CollabBridge:
                     self._last_activity_mono = time.monotonic()
                     for m in new_msgs:
                         self._emit_message_events(m)
+            new_count += await self._drain_ledger_and_shared(first_env, room_dir)
             await self._poll_done_markers(first_env, room_dir)
             if process_control and self.board.dynamic:
                 for req in await self._drain_control_requests(first_env, room_dir):
@@ -1249,6 +1618,7 @@ class CollabBridge:
                     self._last_activity_mono = time.monotonic()
                     self._emit_message_events(msg)
 
+            new_count += await self._drain_ledger_and_shared(env, room_dir)
             await self._poll_done_markers(env, room_dir)
             if process_control and self.board.dynamic:
                 control_queue.extend(await self._drain_control_requests(env, room_dir))
@@ -1279,6 +1649,36 @@ class CollabBridge:
                 continue
             peer_name = str(data.get("peer", "")).strip()
             if peer_name and peer_name not in self._done_peers:
+                if peer_name == self.leader_name:
+                    unmet: list[str] = []
+                    if (
+                        self.board.min_ledger_entries > 0
+                        and len(self._ledger) < self.board.min_ledger_entries
+                    ):
+                        unmet.append(
+                            f"Research Ledger has {len(self._ledger)}/{self.board.min_ledger_entries} entries"
+                        )
+                    if (
+                        self.board.min_peers_spawned > 0
+                        and self._spawned_count < self.board.min_peers_spawned
+                    ):
+                        unmet.append(
+                            f"spawned {self._spawned_count}/{self.board.min_peers_spawned} specialist peers"
+                        )
+                    if unmet:
+                        with contextlib.suppress(Exception):
+                            await env.exec(
+                                f"rm -f {shlex.quote(f'{room_dir}/done/{peer_name}.json')}"
+                            )
+                        self._append_system_message(
+                            "Rejected premature `done`: "
+                            + "; ".join(unmet)
+                            + ". Continue exploring, record concrete hypotheses/experiments/refutations "
+                            "in the Research Ledger, and recruit specialists before concluding.",
+                            to=peer_name,
+                            tag="done_rejected",
+                        )
+                        continue
                 summary = str(data.get("summary", "done"))
                 self._done_peers[peer_name] = summary
                 self._membership_events.append(
@@ -1361,9 +1761,21 @@ class CollabBridge:
             removed_participants=dict(self._removed_peers),
             membership_events=list(self._membership_events),
             messages=list(self._messages),
+            ledger_entries=list(self._ledger),
+            shared_files=sorted(self._shared_files.keys()),
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(transcript.model_dump_json(indent=2), encoding="utf-8")
+        if self._ledger:
+            (output_path.parent / "ledger.json").write_text(
+                json.dumps([e.model_dump(mode="json") for e in self._ledger], indent=2),
+                encoding="utf-8",
+            )
+        if self._shared_files:
+            shared_out = output_path.parent / "shared"
+            shared_out.mkdir(parents=True, exist_ok=True)
+            for fname, content in self._shared_files.items():
+                (shared_out / fname).write_bytes(content)
         jsonl_path = output_path.with_suffix(".jsonl")
         jsonl_path.write_text(
             "\n".join(m.model_dump_json() for m in self._messages)

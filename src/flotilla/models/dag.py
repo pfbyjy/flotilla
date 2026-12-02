@@ -255,6 +255,22 @@ class BoardConfig(BaseModel):
         default=None,
         description="Optional named `[pools.<name>]` from which dynamically spawned peers are leased.",
     )
+    min_ledger_entries: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Optional exploration floor: reject premature leader `collab done` until at least "
+            "this many structured entries exist in the room's Research Ledger."
+        ),
+    )
+    min_peers_spawned: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Optional exploration floor: reject premature leader `collab done` until at least "
+            "this many dynamic peers have been spawned to contribute."
+        ),
+    )
 
 
 class PoolConfig(BaseModel):

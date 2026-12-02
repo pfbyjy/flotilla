@@ -40,6 +40,154 @@ def _load_all_events(run_dir: Path) -> list[SwarmEvent]:
     return events
 
 
+_TEXT_ARTIFACT_EXTS = {
+    ".md",
+    ".txt",
+    ".py",
+    ".json",
+    ".yml",
+    ".yaml",
+    ".toml",
+    ".lean",
+    ".sh",
+    ".sql",
+    ".csv",
+    ".ts",
+    ".js",
+    ".rs",
+    ".go",
+    ".c",
+    ".cpp",
+    ".h",
+    ".tex",
+}
+_SKIP_ARTIFACT_NAMES = {
+    "room-transcript.json",
+    "room-transcript.jsonl",
+    "ledger.json",
+    "run-manifest.json",
+    "session.json",
+    "events.jsonl",
+    "shell_agent_trace.json",
+}
+_MAX_ARTIFACT_BYTES = 131072
+
+
+def _build_ledger_from_events(
+    events: list[SwarmEvent], fallback_dir: Path | None = None
+) -> list[dict[str, Any]]:
+    """Reconstruct ordered Research Ledger entries with refutation/verification propagation."""
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for ev in events:
+        if ev.kind != "ledger_entry":
+            continue
+        data = ev.data or {}
+        eid = str(data.get("id") or f"L{len(entries) + 1}")
+        if eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        kind = str(data.get("kind") or "hypothesis")
+        status = str(data.get("status") or "proposed")
+        refs = [str(r) for r in (data.get("refs") or []) if r]
+        item = {
+            "id": eid,
+            "ts": data.get("ts") or ev.ts,
+            "author": str(data.get("author") or ev.actor or "peer"),
+            "kind": kind,
+            "status": status,
+            "title": str(data.get("title") or eid),
+            "body": str(data.get("body") or ""),
+            "refs": refs,
+            "room_id": ev.room_id,
+        }
+        entries.append(item)
+        if refs:
+            ref_set = set(refs)
+            for prev in entries[:-1]:
+                if prev["id"] not in ref_set:
+                    continue
+                if kind == "refutation":
+                    prev["status"] = "falsified"
+                elif status == "verified" and prev["status"] == "proposed":
+                    prev["status"] = "verified"
+
+    if not entries and fallback_dir is not None and fallback_dir.is_dir():
+        for lpath in sorted(fallback_dir.rglob("ledger.json")):
+            if not lpath.is_file():
+                continue
+            try:
+                raw = json.loads(lpath.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(raw, list):
+                for row in raw:
+                    if isinstance(row, dict) and row.get("id") not in seen_ids:
+                        seen_ids.add(str(row.get("id")))
+                        entries.append(row)
+    return entries
+
+
+def _artifact_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+    name = str(item.get("name") or "")
+    base = Path(name).name.lower()
+    if base == "answer.md":
+        return (0, 0, name)
+    if base.endswith(".md"):
+        return (1, 0 if item.get("source") != "shared" else 1, name)
+    if item.get("source") == "shared":
+        return (2, 0, name)
+    return (3, 0, name)
+
+
+def _collect_artifacts(
+    search_roots: list[tuple[Path, str]],
+) -> list[dict[str, Any]]:
+    """Scan output, artifact, and shared-file directories for readable text artifacts."""
+    found: dict[str, dict[str, Any]] = {}
+    seen_content: set[tuple[int, str]] = set()
+    for root, source in search_roots:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            if (
+                p.name in _SKIP_ARTIFACT_NAMES
+                or p.name.endswith("_ledger.json")
+                or p.name.startswith(".")
+            ):
+                continue
+            if p.suffix.lower() not in _TEXT_ARTIFACT_EXTS:
+                continue
+            try:
+                rel = p.relative_to(root).as_posix()
+            except ValueError:
+                rel = p.name
+            key = f"shared/{rel}" if source == "shared" else rel
+            if key in found:
+                continue
+            try:
+                raw = p.read_bytes()
+            except OSError:
+                continue
+            sig = (len(raw), raw[:512].decode("utf-8", errors="ignore"))
+            if sig in seen_content:
+                continue
+            seen_content.add(sig)
+            truncated = len(raw) > _MAX_ARTIFACT_BYTES
+            text = raw[:_MAX_ARTIFACT_BYTES].decode("utf-8", errors="replace")
+            found[key] = {
+                "name": key,
+                "source": source,
+                "ext": p.suffix.lower(),
+                "size": len(raw),
+                "truncated": truncated,
+                "content": text,
+            }
+    return sorted(found.values(), key=_artifact_sort_key)
+
+
 def _discover_transcripts(run_dir: Path) -> list[Path]:
     found: list[Path] = []
     seen_real: set[Path] = set()
@@ -534,6 +682,18 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
         else round(sum(float(n.get("cost_usd") or 0.0) for n in nodes_by_name.values()), 8)
     )
 
+    ledger_entries = _build_ledger_from_events(events, fallback_dir=rdir)
+    artifact_roots: list[tuple[Path, str]] = [
+        (rdir / "outputs", "output"),
+    ]
+    trials_dir = rdir / "trials"
+    if trials_dir.is_dir():
+        for shared_dir in sorted(trials_dir.glob("*/step_artifacts/*/shared")):
+            artifact_roots.append((shared_dir, "shared"))
+        for step_dir in sorted(trials_dir.glob("*/step_artifacts/*")):
+            artifact_roots.append((step_dir, "artifact"))
+    artifacts = _collect_artifacts(artifact_roots)
+
     return {
         "run_id": manifest.run_id if manifest is not None else rdir.name,
         "name": manifest.name if manifest is not None else rdir.name,
@@ -546,6 +706,8 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
         "nodes": list(nodes_by_name.values()),
         "planned_edges": planned_edges,
         "handoffs": handoffs,
+        "ledger": ledger_entries,
+        "artifacts": artifacts,
         "rooms": [
             {
                 **r,
@@ -581,6 +743,8 @@ def render_viz_html(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{title}</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous" onload="if(typeof typesetAllMath==='function') typesetAllMath();"></script>
 <style>
   :root {{
     --bg: #0b0f17;
@@ -655,8 +819,15 @@ def render_viz_html(
     color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
   }}
   .main {{
-    flex: 1; display: grid; grid-template-columns: 1fr 390px; min-height: 0;
+    flex: 1; display: grid; grid-template-columns: 1fr 420px; min-height: 0;
   }}
+  .tab-badge {{
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 16px; padding: 0 5px; margin-left: 5px;
+    border-radius: 999px; font-size: 10px; font-weight: 700;
+    background: rgba(56,189,248,.18); color: #7dd3fc;
+  }}
+  .tab-badge.empty {{ display: none; }}
   .canvas-wrap {{
     position: relative; overflow: hidden;
     background-image: radial-gradient(#1f2b42 1px, transparent 1px);
@@ -681,15 +852,15 @@ def render_viz_html(
     padding: 12px 14px; border-bottom: 1px solid var(--border); max-height: 36%; overflow-y: auto;
   }}
   .inspector h3 {{ margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }}
-  .kv {{ display: grid; grid-template-columns: 92px 1fr; gap: 4px 8px; font-size: 12px; }}
-  .kv .k {{ color: var(--muted); }}
+  .kv {{ display: grid; grid-template-columns: minmax(92px, 150px) 1fr; gap: 4px 10px; font-size: 12px; }}
+  .kv .k {{ color: var(--muted); word-break: break-word; }}
   .kv .v {{ color: var(--text); word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
   .feed-head {{
-    padding: 8px 14px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
   }}
-  .feed-filters {{ display: flex; gap: 4px; }}
-  .feed-filters button {{ padding: 3px 7px; font-size: 11px; }}
+  .feed-filters {{ display: flex; gap: 3px; flex-wrap: wrap; }}
+  .feed-filters button {{ padding: 3px 6px; font-size: 10.5px; }}
   .feed {{ flex: 1; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }}
   .ev-card {{
     padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
@@ -698,6 +869,7 @@ def render_viz_html(
   .ev-card:hover {{ border-color: var(--accent); }}
   .ev-card.current {{ border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,.35); }}
   .ev-card.future {{ opacity: .35; }}
+  .ev-card.compact {{ padding: 5px 9px; background: #0f1625; }}
   .ev-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }}
   .ev-kind {{ font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 4px; }}
   .k-message {{ background: rgba(56,189,248,.16); color: #7dd3fc; }}
@@ -709,20 +881,47 @@ def render_viz_html(
   .k-user_reply {{ background: rgba(34,197,94,.22); color: #86efac; }}
   .k-session_status {{ background: rgba(56,189,248,.14); color: #bae6fd; }}
   .k-node_started, .k-node_finished {{ background: rgba(148,163,184,.16); color: #cbd5e1; }}
+  .k-ledger_entry {{ background: rgba(167,139,250,.22); color: #c4b5fd; }}
+  .k-file_shared {{ background: rgba(245,158,11,.20); color: #fde68a; }}
+  .k-tool_activity {{ background: rgba(100,116,139,.20); color: #94a3b8; }}
   .ev-time {{ font-size: 10px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  .ev-body {{ font-size: 12px; color: var(--text); white-space: pre-wrap; word-break: break-word; line-height: 1.4; }}
+  .ev-body {{ font-size: 12px; color: var(--text); word-break: break-word; line-height: 1.48; }}
+  .ev-md-clamp {{
+    position: relative; max-height: 175px; overflow: hidden; margin-top: 4px;
+  }}
+  .ev-md-clamp.clamped::after {{
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 34px;
+    background: linear-gradient(transparent, var(--panel2)); pointer-events: none;
+  }}
+  .ev-actions {{
+    margin-top: 6px; display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+  }}
+  .btn-read {{
+    padding: 2px 8px; font-size: 11px; border-radius: 5px;
+    background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.35); color: #7dd3fc;
+  }}
+  .btn-read:hover {{ background: rgba(56,189,248,.22); }}
+  .tool-line {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    color: #94a3b8; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  .tool-ok {{ color: #4ade80; font-weight: 700; flex-shrink: 0; }}
+  .tool-err {{ color: #f87171; font-weight: 700; flex-shrink: 0; }}
   .empty {{ padding: 24px; text-align: center; color: var(--muted); }}
-  .yaml-panel {{
-    display: none; position: absolute; inset: 0; background: #0c1220;
+  .overlay-panel {{
+    display: none; position: absolute; inset: 0; background: #0b101b;
     flex-direction: column; z-index: 6;
   }}
-  .yaml-panel.open {{ display: flex; }}
-  .yaml-toolbar {{
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  .overlay-panel.open {{ display: flex; }}
+  .panel-toolbar {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
   }}
-  .yaml-toolbar .yaml-tabs {{ display: flex; align-items: center; gap: 6px; }}
-  .yaml-meta {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+  .panel-tabs {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+  .panel-meta {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+  .panel-scroll {{
+    flex: 1; overflow: auto; padding: 20px 24px;
+  }}
   .yaml-body {{
     flex: 1; overflow: auto; margin: 0; padding: 14px 16px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55;
@@ -730,12 +929,139 @@ def render_viz_html(
   }}
   .yaml-line {{ display: flex; gap: 14px; white-space: pre; }}
   .yaml-line:hover {{ background: rgba(56,189,248,.06); }}
-  .yln {{ color: #475569; min-width: 30px; text-align: right; user-select: none; }}
+  .yln {{ color: #475569; min-width: 34px; text-align: right; user-select: none; }}
   .yc {{ color: #64748b; font-style: italic; }}
   .yk {{ color: #7dd3fc; }}
   .yv {{ color: #e2e8f0; }}
   .ys {{ color: #86efac; }}
   .yb {{ color: #fbbf24; }}
+
+  /* Rich Markdown typography */
+  .md-body {{
+    color: #d7e2f2; font-size: 13.5px; line-height: 1.65; word-break: break-word;
+  }}
+  .ev-body .md-body {{ font-size: 12px; line-height: 1.5; }}
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {{
+    color: #f8fafc; margin: 1.15em 0 .45em; line-height: 1.3; font-weight: 700;
+  }}
+  .md-body h1 {{ font-size: 1.45em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
+  .md-body h2 {{ font-size: 1.22em; border-bottom: 1px solid rgba(36,48,71,.7); padding-bottom: 4px; }}
+  .md-body h3 {{ font-size: 1.07em; color: #bae6fd; }}
+  .md-body h4 {{ font-size: .98em; color: #cbd5e1; }}
+  .md-body > :first-child {{ margin-top: 0; }}
+  .md-body > :last-child {{ margin-bottom: 0; }}
+  .md-body p {{ margin: .55em 0; }}
+  .md-body ul, .md-body ol {{ margin: .45em 0 .6em; padding-left: 1.45em; }}
+  .md-body li {{ margin: .25em 0; }}
+  .md-body blockquote {{
+    margin: .65em 0; padding: 6px 12px; border-left: 3px solid var(--accent);
+    background: rgba(56,189,248,.07); color: #cbd5e1; border-radius: 0 6px 6px 0;
+  }}
+  .md-body hr {{ border: 0; border-top: 1px solid var(--border); margin: 1em 0; }}
+  .md-body code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em;
+    background: rgba(15,23,42,.9); border: 1px solid rgba(51,65,85,.7);
+    padding: 1px 5px; border-radius: 4px; color: #7dd3fc;
+  }}
+  .md-body pre {{
+    margin: .75em 0; padding: 11px 13px; border-radius: 8px; overflow-x: auto;
+    background: #090d16; border: 1px solid var(--border);
+  }}
+  .md-body pre code {{
+    background: transparent; border: 0; padding: 0; color: #e2e8f0; font-size: 12px; line-height: 1.5;
+  }}
+  .md-code-lang {{
+    display: block; font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+    color: #64748b; margin-bottom: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }}
+  .md-table-wrap {{ overflow-x: auto; margin: .75em 0; border: 1px solid var(--border); border-radius: 8px; }}
+  .md-body table {{ border-collapse: collapse; width: 100%; font-size: 12.5px; }}
+  .md-body th, .md-body td {{
+    padding: 7px 10px; border-bottom: 1px solid rgba(36,48,71,.7); text-align: left; vertical-align: top;
+  }}
+  .md-body th {{ background: #131c2e; color: #f1f5f9; font-weight: 600; white-space: nowrap; }}
+  .md-body tr:last-child td {{ border-bottom: 0; }}
+  .md-body a {{ color: #38bdf8; text-decoration: none; }}
+  .md-body a:hover {{ text-decoration: underline; }}
+  .md-math-block {{
+    margin: .85em 0; padding: 11px 14px; border-radius: 8px; overflow-x: auto;
+    background: #0d1424; border: 1px solid rgba(56,189,248,.22);
+    text-align: center; color: #e2e8f0; font-size: 13.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }}
+  .md-math-block.katex-done {{ font-family: inherit; }}
+  .md-math-inline {{
+    color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em;
+  }}
+  .md-math-inline.katex-done {{ font-family: inherit; }}
+
+  /* Research Ledger cards */
+  .ledger-list {{ max-width: 940px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }}
+  .ledger-card {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  }}
+  .ledger-card.st-verified {{ border-left: 4px solid #22c55e; }}
+  .ledger-card.st-falsified {{ border-left: 4px solid #ef4444; opacity: .88; }}
+  .ledger-card.st-proposed {{ border-left: 4px solid #38bdf8; }}
+  .ledger-card.st-open {{ border-left: 4px solid #f59e0b; }}
+  .ledger-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }}
+  .ledger-badges {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+  .lid {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 800; font-size: 11px;
+    padding: 2px 7px; border-radius: 5px; background: #1e293b; color: #f8fafc;
+  }}
+  .lkind {{
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
+    padding: 2px 7px; border-radius: 5px; background: rgba(167,139,250,.18); color: #ddd6fe;
+  }}
+  .lkind.lk-refutation {{ background: rgba(239,68,68,.2); color: #fca5a5; }}
+  .lkind.lk-experiment {{ background: rgba(56,189,248,.2); color: #7dd3fc; }}
+  .lkind.lk-result, .lkind.lk-lemma {{ background: rgba(34,197,94,.2); color: #86efac; }}
+  .lkind.lk-dead_end {{ background: rgba(148,163,184,.2); color: #cbd5e1; }}
+  .lkind.lk-subproblem {{ background: rgba(245,158,11,.2); color: #fcd34d; }}
+  .lstatus {{
+    font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em;
+    padding: 2px 7px; border-radius: 999px;
+  }}
+  .lstatus.ls-verified {{ background: rgba(34,197,94,.16); color: #86efac; border: 1px solid rgba(34,197,94,.4); }}
+  .lstatus.ls-falsified {{ background: rgba(239,68,68,.16); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); }}
+  .lstatus.ls-proposed {{ background: rgba(56,189,248,.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,.4); }}
+  .lstatus.ls-open {{ background: rgba(245,158,11,.16); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }}
+  .lref {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px;
+    padding: 1px 6px; border-radius: 4px; background: rgba(245,158,11,.14); color: #fcd34d;
+  }}
+  .ledger-title {{ font-size: 15px; font-weight: 700; color: #f8fafc; margin: 0 0 8px; }}
+
+  /* Outputs document canvas */
+  .doc-shell {{
+    max-width: 920px; margin: 0 auto; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px;
+  }}
+  .raw-pre {{
+    margin: 0; white-space: pre-wrap; word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55; color: #cbd5e1;
+  }}
+
+  /* Full-width Reader Modal */
+  .modal-backdrop {{
+    display: none; position: fixed; inset: 0; z-index: 50;
+    background: rgba(5,8,15,.78); backdrop-filter: blur(4px);
+    align-items: center; justify-content: center; padding: 24px;
+  }}
+  .modal-backdrop.open {{ display: flex; }}
+  .modal-card {{
+    width: min(900px, 94vw); max-height: 88vh; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px;
+    display: flex; flex-direction: column; box-shadow: 0 24px 64px rgba(0,0,0,.6);
+  }}
+  .modal-head {{
+    padding: 12px 18px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }}
+  .modal-title {{ font-size: 14px; font-weight: 700; color: #f8fafc; }}
+  .modal-sub {{ font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; }}
+  .modal-body {{ flex: 1; overflow-y: auto; padding: 20px 24px; }}
 </style>
 </head>
 <body>
@@ -749,6 +1075,8 @@ def render_viz_html(
   <div class="metrics" id="metrics"></div>
   <div class="tabs">
     <button id="tabGraph" class="active" onclick="setView('graph')">Graph</button>
+    <button id="tabLedger" onclick="setView('ledger')">Ledger<span id="badgeLedger" class="tab-badge empty">0</span></button>
+    <button id="tabOutputs" onclick="setView('outputs')">Outputs<span id="badgeOutputs" class="tab-badge empty">0</span></button>
     <button id="tabYaml" onclick="setView('yaml')">Workflow YAML</button>
   </div>
 </header>
@@ -767,11 +1095,32 @@ def render_viz_html(
     <div class="room-bar" id="roomBar"></div>
     <svg id="graph" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="legend" id="legend"></div>
-    <div class="yaml-panel" id="yamlPanel">
-      <div class="yaml-toolbar">
-        <div class="yaml-tabs" id="yamlTabs"></div>
+
+    <div class="overlay-panel" id="ledgerPanel">
+      <div class="panel-toolbar">
+        <div class="panel-tabs" id="ledgerFilters"></div>
+        <span class="panel-meta" id="ledgerMeta"></span>
+      </div>
+      <div class="panel-scroll" id="ledgerBody"></div>
+    </div>
+
+    <div class="overlay-panel" id="outputsPanel">
+      <div class="panel-toolbar">
+        <div class="panel-tabs" id="outputsTabs"></div>
         <div style="display:flex;align-items:center;gap:8px">
-          <span class="yaml-meta" id="yamlMeta"></span>
+          <span class="panel-meta" id="outputsMeta"></span>
+          <button id="btnToggleOutRaw" onclick="toggleOutputRaw()">Raw</button>
+          <button id="btnCopyOut" onclick="copyActiveOutput()">Copy</button>
+        </div>
+      </div>
+      <div class="panel-scroll" id="outputsBody"></div>
+    </div>
+
+    <div class="overlay-panel" id="yamlPanel">
+      <div class="panel-toolbar">
+        <div class="panel-tabs" id="yamlTabs"></div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="panel-meta" id="yamlMeta"></span>
           <button id="btnCopyYaml" onclick="copyYaml()">Copy YAML</button>
         </div>
       </div>
@@ -784,16 +1133,35 @@ def render_viz_html(
       <div style="color:var(--muted)">Click any peer or node to inspect membership, agent, model, outputs, and messages.</div>
     </div>
     <div class="feed-head">
-      <strong style="font-size:12px">Event &amp; Message Stream</strong>
+      <strong style="font-size:12px">Event Stream</strong>
       <div class="feed-filters">
         <button class="active" data-f="all" onclick="setFilter('all', this)">All</button>
         <button data-f="message" onclick="setFilter('message', this)">Chat</button>
-        <button data-f="membership" onclick="setFilter('membership', this)">Spawn/Rm</button>
+        <button data-f="ledger" onclick="setFilter('ledger', this)">Ledger</button>
+        <button data-f="tools" onclick="setFilter('tools', this)">Tools</button>
+        <button data-f="membership" onclick="setFilter('membership', this)">Spawn</button>
         <button data-f="node" onclick="setFilter('node', this)">DAG</button>
       </div>
     </div>
     <div class="feed" id="feed"></div>
   </aside>
+</div>
+
+<div class="modal-backdrop" id="readerModal" onclick="if(event.target===this) closeReader()">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title" id="readerTitle">Reader</div>
+        <div class="modal-sub" id="readerSub"></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button id="btnReaderRaw" onclick="toggleReaderRaw()">Raw</button>
+        <button id="btnReaderCopy" onclick="copyReader()">Copy</button>
+        <button onclick="closeReader()">✕</button>
+      </div>
+    </div>
+    <div class="modal-body" id="readerBody"></div>
+  </div>
 </div>
 
 <script>
@@ -802,6 +1170,11 @@ const STATE_URL = {state_url_json};
 let STATE = {initial_json};
 let CURRENT_VIEW = 'graph';
 let YAML_MODE = 'app';
+let LEDGER_FILTER = 'all';
+let SELECTED_OUTPUT = null;
+let OUTPUT_RAW_MODE = false;
+let READER_STATE = null;
+let READER_STORE = [];
 let DRILL_ROOM = null;
 let SELECTED_ROOM = (STATE.rooms && STATE.rooms.length > 0) ? STATE.rooms[0].room_id : null;
 let SELECTED_ENTITY = null;
@@ -868,11 +1241,365 @@ function shortModel(model) {{
   return s.length > 20 ? s.slice(0, 19) + '…' : s;
 }}
 
+function typesetAllMath(root) {{
+  if (typeof window === 'undefined' || !window.katex) return;
+  const scope = root || document;
+  scope.querySelectorAll('.md-math-block:not(.katex-done), .md-math-inline:not(.katex-done)').forEach(el => {{
+    const tex = el.getAttribute('data-tex');
+    if (!tex) return;
+    const displayMode = el.classList.contains('md-math-block');
+    try {{
+      window.katex.render(tex, el, {{ displayMode, throwOnError: false, strict: 'ignore' }});
+      el.classList.add('katex-done');
+    }} catch (_err) {{}}
+  }});
+}}
+
+function renderInlineMd(raw) {{
+  const tokens = [];
+  let s = String(raw || '').replace(/`([^`]+)`/g, (_, c) => {{
+    const idx = tokens.length;
+    tokens.push(`<code>${{esc(c)}}</code>`);
+    return `\\x00TOK${{idx}}\\x00`;
+  }});
+  s = s.replace(/\\$([^$\\n]+?)\\$/g, (m, tex) => {{
+    if (/^\\d+(\\.\\d+)?$/.test(tex.trim())) return m;
+    const idx = tokens.length;
+    tokens.push(`<span class="md-math-inline" data-tex="${{esc(tex.trim())}}">${{esc(tex.trim())}}</span>`);
+    return `\\x00TOK${{idx}}\\x00`;
+  }});
+  s = esc(s);
+  s = s.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g, (_, lbl, url) =>
+    `<a href="${{url}}" target="_blank" rel="noopener noreferrer">${{lbl}}</a>`
+  );
+  s = s.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^A-Za-z0-9*])\\*([^\\s*](?:[^*\\n]*[^\\s*])?)\\*(?![A-Za-z0-9*])/g, '$1<em>$2</em>');
+  s = s.replace(/\\x00TOK(\\d+)\\x00/g, (_, idx) => tokens[Number(idx)] || '');
+  return s;
+}}
+
+function renderMarkdown(md) {{
+  const text = String(md || '').replace(/\\r\\n/g, '\\n');
+  const blocks = [];
+  let stripped = text.replace(/```([A-Za-z0-9_+.-]*)\\n([\\s\\S]*?)```/g, (_, lang, code) => {{
+    const idx = blocks.length;
+    const langTag = lang ? `<span class="md-code-lang">${{esc(lang)}}</span>` : '';
+    blocks.push(`<pre>${{langTag}}<code>${{esc(code.replace(/\\n$/, ''))}}</code></pre>`);
+    return `\\n\\x00BLK${{idx}}\\x00\\n`;
+  }});
+  stripped = stripped.replace(/\\$\\$([\\s\\S]*?)\\$\\$/g, (_, tex) => {{
+    const idx = blocks.length;
+    const clean = tex.trim();
+    blocks.push(`<div class="md-math-block" data-tex="${{esc(clean)}}">${{esc(clean)}}</div>`);
+    return `\\n\\x00BLK${{idx}}\\x00\\n`;
+  }});
+
+  const lines = stripped.split('\\n');
+  const html = [];
+  let i = 0;
+
+  function isTableSep(ln) {{
+    return /^\\s*\\|?\\s*:?-{{3,}}:?\\s*(\\|\\s*:?-{{3,}}:?\\s*)+\\|?\\s*$/.test(ln);
+  }}
+  function splitRow(ln) {{
+    let t = ln.trim();
+    if (t.startsWith('|')) t = t.slice(1);
+    if (t.endsWith('|')) t = t.slice(0, -1);
+    t = t.replace(/\\|([A-Za-z0-9_\\\\]+(?:\\([^|)]*\\))?)\\|/g, '\\x00BAR$1\\x00BAR');
+    return t.split('|').map(c => c.replace(/\\x00BAR/g, '|').trim());
+  }}
+
+  while (i < lines.length) {{
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {{ i++; continue; }}
+
+    const fm = trimmed.match(/^\\x00BLK(\\d+)\\x00$/);
+    if (fm) {{ html.push(blocks[Number(fm[1])] || ''); i++; continue; }}
+
+    if (/^(-{{3,}}|\\*{{3,}}|_{{3,}})$/.test(trimmed)) {{ html.push('<hr />'); i++; continue; }}
+
+    const hm = trimmed.match(/^(#{{1,4}})\\s+(.*)$/);
+    if (hm) {{
+      const lvl = hm[1].length;
+      html.push(`<h${{lvl}}>${{renderInlineMd(hm[2])}}</h${{lvl}}>`);
+      i++; continue;
+    }}
+
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {{
+      const headers = splitRow(trimmed);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {{
+        rows.push(splitRow(lines[i]));
+        i++;
+      }}
+      const ths = headers.map(h => `<th>${{renderInlineMd(h)}}</th>`).join('');
+      const trs = rows.map(r =>
+        '<tr>' + headers.map((_, ci) => `<td>${{renderInlineMd(r[ci] || '')}}</td>`).join('') + '</tr>'
+      ).join('');
+      html.push(`<div class="md-table-wrap"><table><thead><tr>${{ths}}</tr></thead><tbody>${{trs}}</tbody></table></div>`);
+      continue;
+    }}
+
+    if (trimmed.startsWith('>')) {{
+      const bq = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {{
+        bq.push(lines[i].trim().replace(/^>\\s?/, ''));
+        i++;
+      }}
+      html.push(`<blockquote>${{bq.map(renderInlineMd).join('<br />')}}</blockquote>`);
+      continue;
+    }}
+
+    if (/^[-*+]\\s+/.test(trimmed)) {{
+      const lis = [];
+      while (i < lines.length && /^\\s*[-*+]\\s+/.test(lines[i])) {{
+        lis.push(`<li>${{renderInlineMd(lines[i].replace(/^\\s*[-*+]\\s+/, ''))}}</li>`);
+        i++;
+      }}
+      html.push(`<ul>${{lis.join('')}}</ul>`);
+      continue;
+    }}
+
+    if (/^\\d+\\.\\s+/.test(trimmed)) {{
+      const lis = [];
+      while (i < lines.length && /^\\s*\\d+\\.\\s+/.test(lines[i])) {{
+        lis.push(`<li>${{renderInlineMd(lines[i].replace(/^\\s*\\d+\\.\\s+/, ''))}}</li>`);
+        i++;
+      }}
+      html.push(`<ol>${{lis.join('')}}</ol>`);
+      continue;
+    }}
+
+    const para = [];
+    while (i < lines.length) {{
+      const cur = lines[i].trim();
+      if (!cur || /^\\x00BLK\\d+\\x00$/.test(cur) || /^#{{1,4}}\\s+/.test(cur) ||
+          /^(-{{3,}}|\\*{{3,}}|_{{3,}})$/.test(cur) || cur.startsWith('>') ||
+          /^[-*+]\\s+/.test(cur) || /^\\d+\\.\\s+/.test(cur) ||
+          (cur.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))) {{
+        break;
+      }}
+      para.push(renderInlineMd(cur));
+      i++;
+    }}
+    html.push(`<p>${{para.join('<br />')}}</p>`);
+  }}
+  return `<div class="md-body">${{html.join('')}}</div>`;
+}}
+
+function formatBytes(n) {{
+  const v = Number(n || 0);
+  if (v < 1024) return `${{v}} B`;
+  return `${{(v / 1024).toFixed(1)}} KB`;
+}}
+
+function openReader(item) {{
+  READER_STATE = {{ ...item, rawMode: false }};
+  renderReaderModal();
+  document.getElementById('readerModal').classList.add('open');
+}}
+
+function openReaderById(idx) {{
+  const item = READER_STORE[idx];
+  if (item) openReader(item);
+}}
+
+function closeReader() {{
+  document.getElementById('readerModal').classList.remove('open');
+  READER_STATE = null;
+}}
+
+function toggleReaderRaw() {{
+  if (!READER_STATE) return;
+  READER_STATE.rawMode = !READER_STATE.rawMode;
+  renderReaderModal();
+}}
+
+function renderReaderModal() {{
+  if (!READER_STATE) return;
+  document.getElementById('readerTitle').textContent = READER_STATE.title || 'Reader';
+  document.getElementById('readerSub').textContent = READER_STATE.sub || '';
+  const btnRaw = document.getElementById('btnReaderRaw');
+  btnRaw.style.display = READER_STATE.isMarkdown ? 'inline-block' : 'none';
+  btnRaw.classList.toggle('active', Boolean(READER_STATE.rawMode));
+  btnRaw.textContent = READER_STATE.rawMode ? 'Rendered' : 'Raw';
+  const bodyEl = document.getElementById('readerBody');
+  if (READER_STATE.isMarkdown && !READER_STATE.rawMode) {{
+    bodyEl.innerHTML = renderMarkdown(READER_STATE.raw);
+    typesetAllMath(bodyEl);
+  }} else {{
+    bodyEl.innerHTML = `<pre class="raw-pre">${{esc(READER_STATE.raw)}}</pre>`;
+  }}
+}}
+
+async function copyReader() {{
+  if (!READER_STATE) return;
+  const btn = document.getElementById('btnReaderCopy');
+  try {{
+    await navigator.clipboard.writeText(READER_STATE.raw || '');
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => {{ btn.textContent = 'Copy'; }}, 1300);
+  }} catch (_err) {{
+    btn.textContent = 'Failed';
+    setTimeout(() => {{ btn.textContent = 'Copy'; }}, 1300);
+  }}
+}}
+
 function setView(v) {{
-  CURRENT_VIEW = v === 'yaml' ? 'yaml' : 'graph';
+  CURRENT_VIEW = ['graph', 'ledger', 'outputs', 'yaml'].includes(v) ? v : 'graph';
   document.getElementById('tabGraph').classList.toggle('active', CURRENT_VIEW === 'graph');
+  document.getElementById('tabLedger').classList.toggle('active', CURRENT_VIEW === 'ledger');
+  document.getElementById('tabOutputs').classList.toggle('active', CURRENT_VIEW === 'outputs');
   document.getElementById('tabYaml').classList.toggle('active', CURRENT_VIEW === 'yaml');
   render();
+}}
+
+function setLedgerFilter(st) {{
+  LEDGER_FILTER = st;
+  render();
+}}
+
+function getAvailableOutputs() {{
+  const arts = (STATE.artifacts || []).slice();
+  const hasAnswer = arts.some(a => /(^|\\/)answer\\.md$/i.test(a.name || ''));
+  if (!hasAnswer) {{
+    const replies = (STATE.events || []).filter(e => e.kind === 'user_reply' && e.data?.body);
+    if (replies.length > 0) {{
+      const last = replies[replies.length - 1];
+      arts.unshift({{
+        name: 'final-reply.md',
+        source: 'reply',
+        ext: '.md',
+        size: String(last.data.body).length,
+        truncated: false,
+        content: String(last.data.body),
+      }});
+    }}
+  }}
+  return arts;
+}}
+
+function selectOutput(name) {{
+  SELECTED_OUTPUT = name;
+  OUTPUT_RAW_MODE = false;
+  CURRENT_VIEW = 'outputs';
+  setView('outputs');
+}}
+
+function toggleOutputRaw() {{
+  OUTPUT_RAW_MODE = !OUTPUT_RAW_MODE;
+  renderOutputsView();
+}}
+
+async function copyActiveOutput() {{
+  const arts = getAvailableOutputs();
+  const active = arts.find(a => a.name === SELECTED_OUTPUT) || arts[0];
+  if (!active) return;
+  const btn = document.getElementById('btnCopyOut');
+  try {{
+    await navigator.clipboard.writeText(active.content || '');
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => {{ btn.textContent = 'Copy'; }}, 1300);
+  }} catch (_err) {{
+    btn.textContent = 'Failed';
+    setTimeout(() => {{ btn.textContent = 'Copy'; }}, 1300);
+  }}
+}}
+
+function renderLedgerView(snap) {{
+  const entries = (snap.ledger && snap.ledger.length > 0)
+    ? snap.ledger
+    : (CURSOR >= (STATE.events || []).length ? (STATE.ledger || []) : []);
+  const counts = {{ all: entries.length, verified: 0, proposed: 0, falsified: 0, open: 0 }};
+  for (const e of entries) {{
+    const st = String(e.status || 'proposed').toLowerCase();
+    if (counts[st] !== undefined) counts[st]++;
+  }}
+  const filtersEl = document.getElementById('ledgerFilters');
+  const statuses = [
+    ['all', `All (${{counts.all}})`],
+    ['verified', `Verified (${{counts.verified}})`],
+    ['proposed', `Proposed (${{counts.proposed}})`],
+    ['falsified', `Falsified (${{counts.falsified}})`],
+    ['open', `Open (${{counts.open}})`],
+  ];
+  filtersEl.innerHTML = statuses.map(([k, lbl]) =>
+    `<button class="${{LEDGER_FILTER === k ? 'active' : ''}}" onclick="setLedgerFilter('${{k}}')">${{lbl}}</button>`
+  ).join('');
+  document.getElementById('ledgerMeta').textContent =
+    `${{entries.length}} claim${{entries.length === 1 ? '' : 's'}} · ${{counts.verified}} verified · ${{counts.falsified}} falsified`;
+
+  const filtered = LEDGER_FILTER === 'all'
+    ? entries
+    : entries.filter(e => String(e.status || 'proposed').toLowerCase() === LEDGER_FILTER);
+  const bodyEl = document.getElementById('ledgerBody');
+  if (filtered.length === 0) {{
+    bodyEl.innerHTML = `<div class="empty">${{entries.length === 0 ? 'No Research Ledger entries recorded yet. Peers record claims, lemmas, computational tests, and refutations via <code>record_ledger</code>.' : 'No entries match this status filter.'}}</div>`;
+    return;
+  }}
+  bodyEl.innerHTML = `<div class="ledger-list">` + filtered.map(e => {{
+    const st = String(e.status || 'proposed').toLowerCase();
+    const kind = String(e.kind || 'hypothesis').toLowerCase();
+    const refsHtml = (e.refs || []).map(r => `<span class="lref">refs ${{esc(r)}}</span>`).join('');
+    return `
+      <div class="ledger-card st-${{esc(st)}}">
+        <div class="ledger-head">
+          <div class="ledger-badges">
+            <span class="lid">${{esc(e.id)}}</span>
+            <span class="lkind lk-${{esc(kind)}}">${{esc(kind.replace('_', ' '))}}</span>
+            <span class="lstatus ls-${{esc(st)}}">${{esc(st)}}</span>
+            ${{refsHtml}}
+          </div>
+          <span class="ev-time">by <strong>${{esc(e.author || 'peer')}}</strong> · ${{shortTs(e.ts)}}</span>
+        </div>
+        <div class="ledger-title">${{esc(e.title || e.id)}}</div>
+        ${{renderMarkdown(e.body || '')}}
+      </div>
+    `;
+  }}).join('') + `</div>`;
+}}
+
+function renderOutputsView() {{
+  const arts = getAvailableOutputs();
+  const tabsEl = document.getElementById('outputsTabs');
+  const metaEl = document.getElementById('outputsMeta');
+  const bodyEl = document.getElementById('outputsBody');
+  const btnRaw = document.getElementById('btnToggleOutRaw');
+
+  if (arts.length === 0) {{
+    tabsEl.innerHTML = `<strong style="font-size:12px">Outputs &amp; Shared Artifacts</strong>`;
+    metaEl.textContent = '';
+    btnRaw.style.display = 'none';
+    bodyEl.innerHTML = `<div class="empty">No output or shared files captured yet. Deliverables like <code>answer.md</code> and files shared via <code>share_file</code> appear here cleanly formatted.</div>`;
+    return;
+  }}
+  if (!SELECTED_OUTPUT || !arts.some(a => a.name === SELECTED_OUTPUT)) {{
+    SELECTED_OUTPUT = arts[0].name;
+  }}
+  const active = arts.find(a => a.name === SELECTED_OUTPUT) || arts[0];
+  tabsEl.innerHTML = arts.map(a =>
+    `<button class="${{a.name === active.name ? 'active' : ''}}" onclick="selectOutput('${{esc(a.name)}}')">${{esc(a.name)}}</button>`
+  ).join('');
+  metaEl.textContent = `${{active.source || 'output'}} · ${{formatBytes(active.size)}}${{active.truncated ? ' (truncated)' : ''}}`;
+
+  const isMd = active.ext === '.md' || active.ext === '.markdown' || active.name.endsWith('.md');
+  btnRaw.style.display = isMd ? 'inline-block' : 'none';
+  btnRaw.classList.toggle('active', OUTPUT_RAW_MODE);
+  btnRaw.textContent = OUTPUT_RAW_MODE ? 'Rendered' : 'Raw';
+
+  if (isMd && !OUTPUT_RAW_MODE) {{
+    bodyEl.innerHTML = `<div class="doc-shell">${{renderMarkdown(active.content || '')}}</div>`;
+    typesetAllMath(bodyEl);
+  }} else if (isMd && OUTPUT_RAW_MODE) {{
+    bodyEl.innerHTML = `<div class="doc-shell"><pre class="raw-pre">${{esc(active.content || '')}}</pre></div>`;
+  }} else {{
+    const lines = String(active.content || '').replace(/\\n$/, '').split('\\n');
+    bodyEl.innerHTML = `<div class="doc-shell" style="padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.55">` +
+      lines.map((ln, idx) => `<div class="yaml-line"><span class="yln">${{idx + 1}}</span><span class="yv">${{esc(ln)}}</span></div>`).join('') +
+      `</div>`;
+  }}
 }}
 
 function isMultiNodeDag(snap) {{
@@ -1034,12 +1761,43 @@ function replayAtCursor(events) {{
   const rooms = {{}};
   const nodes = {{}};
   const handoffs = [];
+  const ledger = [];
+  const seenLedger = new Set();
 
   for (const n of (STATE.nodes || [])) {{
     nodes[n.name] = {{ ...n, liveStatus: 'pending', liveCost: 0 }};
   }}
 
   for (const ev of slice) {{
+    if (ev.kind === 'ledger_entry') {{
+      const d = ev.data || {{}};
+      const eid = String(d.id || `L${{ledger.length + 1}}`);
+      if (!seenLedger.has(eid)) {{
+        seenLedger.add(eid);
+        const kind = String(d.kind || 'hypothesis');
+        const status = String(d.status || 'proposed');
+        const refs = Array.isArray(d.refs) ? d.refs.map(String) : [];
+        ledger.push({{
+          id: eid,
+          ts: d.ts || ev.ts,
+          author: String(d.author || ev.actor || 'peer'),
+          kind,
+          status,
+          title: String(d.title || eid),
+          body: String(d.body || ''),
+          refs,
+          room_id: ev.room_id || null,
+        }});
+        if (refs.length > 0) {{
+          const rset = new Set(refs);
+          for (let j = 0; j < ledger.length - 1; j++) {{
+            if (!rset.has(ledger[j].id)) continue;
+            if (kind === 'refutation') ledger[j].status = 'falsified';
+            else if (status === 'verified' && ledger[j].status === 'proposed') ledger[j].status = 'verified';
+          }}
+        }}
+      }}
+    }}
     if (ev.kind === 'node_started' && ev.node) {{
       const prev = nodes[ev.node] || {{ name: ev.node, kind: ev.data?.kind || 'agent' }};
       nodes[ev.node] = {{
@@ -1134,7 +1892,7 @@ function replayAtCursor(events) {{
       }}
     }}
   }}
-  return {{ rooms, nodes, handoffs, latestEvent: slice[slice.length - 1] || null }};
+  return {{ rooms, nodes, handoffs, ledger, latestEvent: slice[slice.length - 1] || null }};
 }}
 
 function renderHeader(snap) {{
@@ -1152,14 +1910,24 @@ function renderHeader(snap) {{
   const nodeModels = nodeListAll.map(n => n.model).filter(Boolean);
   const distinctModels = new Set([...allPeers.map(p => p.model).filter(Boolean), ...nodeModels]).size;
   const msgs = rooms.reduce((acc, r) => acc + r.messages.length, 0);
+  const ledgerCount = Math.max((snap.ledger || []).length, CURSOR >= (STATE.events || []).length ? (STATE.ledger || []).length : 0);
+  const outCount = getAvailableOutputs().length;
   const liveNodeCost = nodeListAll.reduce((acc, n) => acc + Number(n.liveCost || n.cost_usd || 0), 0);
   const displayCost = Math.max(Number(STATE.total_cost_usd || 0), liveNodeCost);
+
+  const bLed = document.getElementById('badgeLedger');
+  bLed.textContent = String(ledgerCount);
+  bLed.classList.toggle('empty', ledgerCount === 0);
+  const bOut = document.getElementById('badgeOutputs');
+  bOut.textContent = String(outCount);
+  bOut.classList.toggle('empty', outCount === 0);
 
   document.getElementById('metrics').innerHTML = `
     <span class="metric">Nodes <strong>${{(STATE.nodes || []).length}}</strong></span>
     <span class="metric">Peers <strong>${{allPeers.length}}</strong>${{spawned ? ` (<span style="color:#38bdf8">+${{spawned}}</span>` + (removed ? ` / <span style="color:#f87171">-${{removed}}</span>)` : ')') : ''}}</span>
     ${{distinctModels ? `<span class="metric">Models <strong>${{distinctModels}}</strong></span>` : ''}}
     <span class="metric">Messages <strong>${{msgs}}</strong></span>
+    ${{ledgerCount ? `<span class="metric">Ledger <strong>${{ledgerCount}}</strong></span>` : ''}}
     <span class="metric">Cost <strong>$${{displayCost.toFixed(4)}}</strong></span>
   `;
 
@@ -1682,15 +2450,57 @@ function renderFeed(scrollIntoView = false) {{
     return;
   }}
 
+  READER_STORE = [];
   const items = [];
   events.forEach((ev, idx) => {{
-    if (FEED_FILTER === 'message' && ev.kind !== 'message') return;
+    if (FEED_FILTER === 'message' && !['message', 'user_message', 'user_reply'].includes(ev.kind)) return;
+    if (FEED_FILTER === 'ledger' && !['ledger_entry', 'file_shared'].includes(ev.kind)) return;
+    if (FEED_FILTER === 'tools' && ev.kind !== 'tool_activity') return;
     if (FEED_FILTER === 'membership' && !['peer_joined', 'peer_removed', 'peer_done'].includes(ev.kind)) return;
     if (FEED_FILTER === 'node' && !['node_started', 'node_finished', 'artifact_handoff'].includes(ev.kind)) return;
 
+    const stepNum = idx + 1;
     let body = '';
+    let compact = false;
+    let actions = '';
+
+    function makeMdPreview(rawText, title, sub) {{
+      const txt = String(rawText || '');
+      const isLong = txt.length > 220 || txt.split('\\n').length > 4;
+      if (isLong) {{
+        const rid = READER_STORE.length;
+        READER_STORE.push({{ title, sub, raw: txt, isMarkdown: true }});
+        actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();openReaderById(${{rid}})">Read full ⤢</button></div>`;
+      }}
+      return `<div class="ev-md-clamp${{isLong ? ' clamped' : ''}}">${{renderMarkdown(txt)}}</div>`;
+    }}
+
     if (ev.kind === 'message') {{
-      body = `<strong>${{esc(ev.actor)}}</strong> → <em>${{esc(ev.target || 'all')}}</em>: ${{esc(ev.data?.body || '')}}`;
+      const tag = ev.data?.tag && ev.data.tag !== 'message' ? ` <span class="lref">${{esc(ev.data.tag)}}</span>` : '';
+      body = `<div><strong>${{esc(ev.actor)}}</strong> → <em>${{esc(ev.target || 'all')}}</em>${{tag}}</div>` +
+        makeMdPreview(ev.data?.body || '', `${{ev.actor || 'peer'}} → ${{ev.target || 'all'}}`, `Event #${{stepNum}} · ${{shortTs(ev.ts)}} · ${{ev.data?.tag || 'message'}}`);
+    }} else if (ev.kind === 'ledger_entry') {{
+      const d = ev.data || {{}};
+      const kind = String(d.kind || 'hypothesis');
+      const st = String(d.status || 'proposed');
+      const refs = (d.refs || []).map(r => `<span class="lref">refs ${{esc(r)}}</span>`).join(' ');
+      body = `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-bottom:4px">` +
+        `<span class="lid">${{esc(d.id || 'L?')}}</span>` +
+        `<span class="lkind lk-${{esc(kind)}}">${{esc(kind.replace('_', ' '))}}</span>` +
+        `<span class="lstatus ls-${{esc(st)}}">${{esc(st)}}</span>${{refs}}</div>` +
+        `<div><strong>${{esc(d.title || '')}}</strong> <span style="color:var(--muted)">by ${{esc(d.author || ev.actor || 'peer')}}</span></div>` +
+        makeMdPreview(d.body || '', `${{d.id || 'Ledger'}} · ${{d.title || ''}}`, `${{kind}} (${{st}}) by ${{d.author || ev.actor || 'peer'}} · ${{shortTs(ev.ts)}}`);
+    }} else if (ev.kind === 'file_shared') {{
+      const fname = String(ev.data?.name || 'file');
+      const sz = formatBytes(ev.data?.bytes || 0);
+      body = `<strong>${{esc(ev.actor)}}</strong> shared <code>${{esc(fname)}}</code> (${{sz}})`;
+      actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();selectOutput('shared/${{esc(fname)}}')">Open in Outputs →</button></div>`;
+    }} else if (ev.kind === 'tool_activity') {{
+      compact = true;
+      const isErr = Boolean(ev.data?.is_error);
+      const rc = ev.data?.exit_code;
+      const badge = isErr ? `<span class="tool-err">exit ${{rc ?? 'err'}}</span>` : `<span class="tool-ok">✓</span>`;
+      body = `<div class="tool-line"><span><strong>${{esc(ev.peer || ev.actor || 'agent')}}</strong> · ${{esc(ev.data?.summary || ev.data?.tool || '')}}</span>${{badge}}</div>`;
     }} else if (ev.kind === 'peer_joined') {{
       const modelTag = ev.data?.model ? ` [<code>${{esc(ev.data.model)}}</code>]` : '';
       body = ev.data?.dynamic
@@ -1707,15 +2517,17 @@ function renderFeed(scrollIntoView = false) {{
     }} else if (ev.kind === 'node_finished') {{
       body = `Finished <strong>${{esc(ev.node)}}</strong> → <strong>${{esc(ev.data?.status || '')}}</strong> ($${{Number(ev.data?.cost_usd || 0).toFixed(4)}})`;
     }} else if (ev.kind === 'user_message') {{
-      body = `<strong>USER</strong>: ${{esc(ev.data?.body || '')}}`;
+      body = `<div><strong>USER</strong></div>` +
+        makeMdPreview(ev.data?.body || '', 'User Prompt', `Event #${{stepNum}} · ${{shortTs(ev.ts)}}`);
     }} else if (ev.kind === 'user_reply') {{
-      body = `<strong>APP REPLY</strong> (${{esc(ev.actor || 'app')}}): ${{esc(ev.data?.body || '')}}`;
+      body = `<div><strong>APP REPLY</strong> (${{esc(ev.actor || 'app')}})</div>` +
+        makeMdPreview(ev.data?.body || '', `App Reply (${{ev.actor || 'app'}})`, `Event #${{stepNum}} · ${{shortTs(ev.ts)}}`);
     }} else if (ev.kind === 'session_status') {{
       body = `Session status → <strong>${{esc(ev.data?.status || '')}}</strong> ${{esc(ev.data?.detail || '')}}`;
     }}
 
-    const stepNum = idx + 1;
-    const cls = stepNum === CURSOR ? 'ev-card current' : (stepNum > CURSOR ? 'ev-card future' : 'ev-card');
+    const baseCls = compact ? 'ev-card compact' : 'ev-card';
+    const cls = stepNum === CURSOR ? `${{baseCls}} current` : (stepNum > CURSOR ? `${{baseCls}} future` : baseCls);
     items.push(`
       <div class="${{cls}}" data-step="${{stepNum}}" onclick="onScrub(${{stepNum}})">
         <div class="ev-top">
@@ -1723,6 +2535,7 @@ function renderFeed(scrollIntoView = false) {{
           <span class="ev-time">#${{stepNum}} · ${{shortTs(ev.ts)}}</span>
         </div>
         <div class="ev-body">${{body}}</div>
+        ${{actions}}
       </div>
     `);
   }});
@@ -1750,19 +2563,29 @@ function render(scrollFeed = false) {{
   const snap = replayAtCursor(STATE.events || []);
   renderHeader(snap);
   const yamlPanel = document.getElementById('yamlPanel');
+  const ledgerPanel = document.getElementById('ledgerPanel');
+  const outputsPanel = document.getElementById('outputsPanel');
+  yamlPanel.classList.toggle('open', CURRENT_VIEW === 'yaml');
+  ledgerPanel.classList.toggle('open', CURRENT_VIEW === 'ledger');
+  outputsPanel.classList.toggle('open', CURRENT_VIEW === 'outputs');
+
   if (CURRENT_VIEW === 'yaml') {{
-    yamlPanel.classList.add('open');
     renderYamlView();
+  }} else if (CURRENT_VIEW === 'ledger') {{
+    renderLedgerView(snap);
+  }} else if (CURRENT_VIEW === 'outputs') {{
+    renderOutputsView();
   }} else {{
-    yamlPanel.classList.remove('open');
     if (shouldShowSwarm(snap)) renderSwarmGraph(snap);
     else renderDagGraph(snap);
   }}
   renderInspector(snap);
   renderFeed(scrollFeed);
+  typesetAllMath();
 }}
 
 document.addEventListener('keydown', (e) => {{
+  if (e.key === 'Escape' && READER_STATE) {{ closeReader(); return; }}
   if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
   if (e.key === 'ArrowRight') {{ e.preventDefault(); stepBy(1); }}
   else if (e.key === 'ArrowLeft') {{ e.preventDefault(); stepBy(-1); }}
@@ -1779,11 +2602,15 @@ if (LIVE_MODE) {{
       const next = await res.json();
       const prevLen = (STATE.events || []).length;
       const nextLen = (next.events || []).length;
+      const prevArtSig = (STATE.artifacts || []).map(a => `${{a.name}}:${{a.size}}`).join(',');
+      const nextArtSig = (next.artifacts || []).map(a => `${{a.name}}:${{a.size}}`).join(',');
       const changed = (
         nextLen !== prevLen ||
         next.status !== STATE.status ||
         next.total_cost_usd !== STATE.total_cost_usd ||
-        next.workflow_yaml !== STATE.workflow_yaml
+        next.workflow_yaml !== STATE.workflow_yaml ||
+        (next.ledger || []).length !== (STATE.ledger || []).length ||
+        nextArtSig !== prevArtSig
       );
       if (!changed) return;
       STATE = next;
@@ -1876,3 +2703,20 @@ def render_viz_terminal(run_dir: Path | str, console: Console) -> None:
                     f"[magenta]{m['to']}[/magenta] [{m['tag']}]: {preview}"
                 )
         console.print(rtree)
+
+    if state.get("ledger"):
+        ltable = Table(title="Research Ledger")
+        ltable.add_column("ID", style="bold")
+        ltable.add_column("Kind", style="magenta")
+        ltable.add_column("Status")
+        ltable.add_column("Author", style="cyan")
+        ltable.add_column("Title")
+        for entry in state["ledger"]:
+            ltable.add_row(
+                str(entry.get("id", "")),
+                str(entry.get("kind", "")),
+                str(entry.get("status", "")),
+                str(entry.get("author", "")),
+                str(entry.get("title", ""))[:80],
+            )
+        console.print(ltable)

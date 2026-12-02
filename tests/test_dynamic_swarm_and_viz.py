@@ -426,3 +426,190 @@ jobs:
     assert dag_state["planned_edges"][0]["from"] == "spec"
     assert dag_state["planned_edges"][0]["to"] == "impl"
     assert dag_state["planned_edges"][0]["artifact"] == "spec.json"
+
+
+async def test_research_ledger_share_files_and_premature_done_gate(tmp_path: Path):
+    """Research Ledger propagation, cross-sandbox share/fetch, and premature `done` rejection."""
+    from flotilla.bridges.collab import CollabBridge
+    from flotilla.runtime.service_env import ServiceEnvironment
+    from tests.test_collab_bridge import LocalIsolatedMultiServiceEnv
+
+    base_env = LocalIsolatedMultiServiceEnv(tmp_path / "containers")
+    lead_env = ServiceEnvironment(base_env, "main")
+    spec_env = ServiceEnvironment(base_env, "standby-0")
+
+    lead_p = CollabParticipant(name="lead", service="main", leader=True)
+    spec_p = CollabParticipant(name="falsifier", service="standby-0", leader=False)
+
+    ev_log = EventLog(tmp_path / "events.jsonl", run_id="research-1")
+    board = BoardConfig(
+        transport="host_relay",
+        room_id="goldbach-room",
+        dynamic=True,
+        max_peers=4,
+        stop_when="leader_done",
+        min_ledger_entries=2,
+        min_peers_spawned=1,
+    )
+    bridge = CollabBridge(
+        room_id="goldbach-room",
+        board=board,
+        participants=[lead_p],
+        service_envs={"lead": lead_env},
+        event_log=ev_log,
+        node_name="swarm",
+    )
+    await bridge.setup()
+
+    lead_cli_env = bridge.env_for_participant("lead")
+    cli = "/usr/local/bin/collab"
+
+    # 1. Premature `collab done` is rejected locally by the CLI before writing a marker.
+    res_early = await lead_env.exec(f'{cli} done "just a textbook summary"', env=lead_cli_env)
+    assert res_early.return_code == 1
+    assert "Rejected premature done" in res_early.stderr
+
+    # 2. Even if someone writes done/lead.json directly, host `_poll_done_markers` rejects it!
+    await lead_env.upload_bytes(
+        b'{"peer":"lead","summary":"bypass attempt"}',
+        "/run/flotilla/board/goldbach-room/done/lead.json",
+    )
+    await bridge.sync_once()
+    assert "lead" not in bridge.done_peers
+    assert any(m.tag == "done_rejected" and m.to == "lead" for m in bridge.messages)
+
+    # 3. Lead adds a hypothesis to the Research Ledger and shares a Python script.
+    res_l1 = await lead_env.exec(
+        f'{cli} ledger add --kind hypothesis --title "Weighted sieve" "Try weight w(n)."',
+        env=lead_cli_env,
+    )
+    assert res_l1.return_code == 0
+    await lead_env.upload_bytes(b"print('sieve ok')\n", "/workspace/sieve.py")
+    res_share = await lead_env.exec(f"{cli} share /workspace/sieve.py", env=lead_cli_env)
+    assert res_share.return_code == 0
+    await bridge.sync_once()
+
+    # 4. Spawned specialist peer automatically receives both ledger.json and shared/sieve.py.
+    await bridge.add_peer(spec_p, spec_env, spawned_by="lead")
+    spec_cli_env = bridge.env_for_participant("falsifier")
+
+    res_shared = await spec_env.exec(f"{cli} shared", env=spec_cli_env)
+    assert res_shared.return_code == 0
+    assert "sieve.py" in res_shared.stdout
+
+    res_fetch = await spec_env.exec(f"{cli} fetch sieve.py", env=spec_cli_env)
+    assert res_fetch.return_code == 0
+    assert "sieve ok" in res_fetch.stdout
+
+    # 5. Specialist posts a refutation referencing L1 -> L1 automatically becomes `falsified`.
+    res_l2 = await spec_env.exec(
+        f'{cli} ledger add --kind refutation --ref L1 --title "Parity obstruction" "Fails at k=3."',
+        env=spec_cli_env,
+    )
+    assert res_l2.return_code == 0
+    await bridge.sync_once()
+
+    res_list = await lead_env.exec(f"{cli} ledger list --json", env=lead_cli_env)
+    assert res_list.return_code == 0
+    ledger_rows = json.loads(res_list.stdout)
+    assert len(ledger_rows) == 2
+    assert ledger_rows[0]["id"] == "L1"
+    assert ledger_rows[0]["status"] == "falsified"
+    assert ledger_rows[1]["id"] == "L2"
+    assert ledger_rows[1]["kind"] == "refutation"
+    assert ledger_rows[1]["status"] == "verified"
+
+    # 6. Now floor (2 ledger entries + 1 spawned peer) is met -> `collab done` succeeds!
+    res_ok = await lead_env.exec(f'{cli} done "complete synthesis"', env=lead_cli_env)
+    assert res_ok.return_code == 0
+    await bridge.sync_once()
+    assert "lead" in bridge.done_peers
+    stop, reason = bridge.should_stop()
+    assert stop is True
+    assert reason == "leader_done"
+
+    # 7. Export writes ledger.json + shared/sieve.py, and viz loads them cleanly.
+    out_dir = tmp_path / "run_out"
+    tr_path = out_dir / "trials" / "t1" / "step_artifacts" / "swarm" / "room-transcript.json"
+    tr = bridge.export_transcript(tr_path)
+    assert len(tr.ledger_entries) == 2
+    assert tr.shared_files == ["sieve.py"]
+    assert (tr_path.parent / "ledger.json").is_file()
+    assert (tr_path.parent / "shared" / "sieve.py").read_text(
+        encoding="utf-8"
+    ) == "print('sieve ok')\n"
+
+    (out_dir / "outputs").mkdir(parents=True, exist_ok=True)
+    (out_dir / "outputs" / "answer.md").write_text(
+        "# Goldbach Report\n\nResult.\n", encoding="utf-8"
+    )
+    (out_dir / "events.jsonl").write_text(
+        (tmp_path / "events.jsonl").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    state = load_viz_state(out_dir)
+    assert len(state["ledger"]) == 2
+    assert state["ledger"][0]["status"] == "falsified"
+    assert state["artifacts"][0]["name"] == "answer.md"
+    assert any(a["name"] == "shared/sieve.py" for a in state["artifacts"])
+
+    html = render_viz_html(out_dir)
+    assert "tabLedger" in html
+    assert "tabOutputs" in html
+    assert "readerModal" in html
+    assert "renderMarkdown" in html
+
+
+def test_shell_agent_native_swarm_tool_schemas():
+    """ShellToolAgent exposes native swarm/ledger/file-sharing tools across all 3 provider schemas."""
+    from flotilla.agents.shell_agent import (
+        AgentRuntimeContext,
+        _canonical_tools,
+        _to_anthropic_tools,
+        _to_gemini_tools,
+        _to_openai_tools,
+    )
+
+    # Standalone node gets bash only.
+    solo_tools = _canonical_tools(None)
+    assert [t["name"] for t in solo_tools] == ["bash"]
+
+    # Dynamic swarm room gets first-class swarm, ledger, and file-sharing tools.
+    ctx = AgentRuntimeContext(
+        room_id="research-room",
+        peer_name="lead",
+        dynamic=True,
+        can_spawn=True,
+        can_remove=True,
+        max_peers=5,
+        agent_models={
+            "opus": "anthropic/claude-opus-4-6",
+            "gemini": "google/gemini-3.1-flash-lite",
+        },
+    )
+    canon = _canonical_tools(ctx)
+    names = {t["name"] for t in canon}
+    assert {
+        "bash",
+        "spawn_peer",
+        "remove_peer",
+        "post_message",
+        "read_messages",
+        "record_ledger",
+        "read_ledger",
+        "share_file",
+        "fetch_file",
+        "reply_user",
+        "finish_room",
+    }.issubset(names)
+
+    anth = _to_anthropic_tools(canon)
+    assert all("input_schema" in t for t in anth)
+    gem = _to_gemini_tools(canon)
+    decls = gem[0]["functionDeclarations"]
+    assert len(decls) == len(canon)
+    rec = next(d for d in decls if d["name"] == "record_ledger")
+    assert rec["parameters"]["properties"]["refs"]["type"] == "ARRAY"
+    assert rec["parameters"]["properties"]["refs"]["items"]["type"] == "STRING"
+    oai = _to_openai_tools(canon)
+    assert all(t["type"] == "function" and "parameters" in t["function"] for t in oai)

@@ -1,28 +1,29 @@
-# Unscripted Autonomous Single-Seed Swarm App on Modal:
+# Open-Ended Autonomous Research Swarm on Modal:
 #   flotilla deploy examples/modal_autonomous_swarm.yml --env testing
 #   flotilla call https://<org>-testing--flotilla-swarm-web.modal.run "..."
 name: flotilla-swarm
 description: >
-  Unscripted single-seed autonomous multi-provider swarm on Modal Sandboxes.
-  One seed agent receives the goal, a 5-sandbox concurrency budget, and 4 models
-  across Anthropic & Google — with full autonomy over what topology it invents.
-version: 0.1.0
+  Unscripted single-seed open-ended research & engineering swarm on Modal Sandboxes.
+  One seed agent starts with a 5-sandbox concurrency budget, 4 models across Anthropic &
+  Google (including extended thinking), a shared Research Ledger with refutation tracking,
+  and cross-sandbox file sharing — with full autonomy over what topology it invents.
+version: 0.2.0
 mode: session
 welcome_message: >
-  Give me an open-ended engineering task. A single seed agent has a 5-sandbox
-  budget across Claude Sonnet 4.6, Gemini 3.1 Flash-Lite, Claude Haiku 4.5, and
-  Claude Opus 4.6 — with zero scripted workflow — and decides on its own how to
-  organize, parallelize, and verify the work.
+  Give me an open-ended research, mathematics, or hard engineering problem. A single seed
+  agent starts with a 5-sandbox budget across Claude Opus 4.6, Claude Sonnet 4.6,
+  Gemini 3.1 Flash-Lite, and Claude Haiku 4.5, a shared Research Ledger, and cross-sandbox
+  file sharing — deciding its own topology to explore, test, falsify, and synthesize.
 
 modal_app_name: flotilla-swarm
 modal_secret_names:
   - flotilla-demo-anthropic
   - flotilla-demo-gemini
 modal_volume_name: flotilla-swarm-runs
-modal_timeout_sec: 1200
+modal_timeout_sec: 1500
 
 workflow:
-  name: autonomous-swarm
+  name: research-swarm
   environment:
     docker_image: python:3.12-slim
     provider: modal
@@ -30,15 +31,18 @@ workflow:
     sonnet:
       import_path: flotilla.agents.shell_agent:ShellToolAgent
       model: anthropic/claude-sonnet-4-6
-    gemini:
-      import_path: flotilla.agents.shell_agent:ShellToolAgent
-      model: google/gemini-3.1-flash-lite
-    haiku:
-      import_path: flotilla.agents.shell_agent:ShellToolAgent
-      model: anthropic/claude-haiku-4-5-20251001
+      reasoning_effort: medium
     opus:
       import_path: flotilla.agents.shell_agent:ShellToolAgent
       model: anthropic/claude-opus-4-6
+      reasoning_effort: high
+    gemini:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: google/gemini-3.1-flash-lite
+      reasoning_effort: medium
+    haiku:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-haiku-4-5-20251001
   jobs:
     swarm:
       outputs:
@@ -50,16 +54,28 @@ workflow:
         allow_remove: any
         board:
           transport: host_relay
-          room_id: main-room
+          room_id: research-room
           stop_when: leader_done
-          max_rounds: 25
+          max_rounds: 35
+          min_ledger_entries: 4
+          min_peers_spawned: 2
           poll_interval_sec: 0.5
         prompt: >
-          Solve the user's request thoroughly. You have full autonomy over how to
-          organize the work — stay solo or spin up, coordinate, and tear down any
-          peer agents across the available models and sandbox budget as you see fit.
-          Write your final deliverable (<140 lines) to `/outputs/answer.md`, send it
-          via `collab reply --file /outputs/answer.md`, and finish with `collab done`.
+          Treat the user's request as genuine open-ended research — never settle for a
+          textbook survey or conclude "this is open / requires new mathematics" as a stopping
+          point. Known barriers are the starting line, not the answer. Push forward by
+          formulating concrete, falsifiable intermediate lemmas, novel constructions, modified
+          mechanisms, or sharp obstructions; test every conjecture computationally in Python
+          via `bash` and adversarially try to break your own proposals. You have full autonomy
+          over your 5-sandbox cluster across `opus`, `sonnet`, `gemini`, and `haiku`: use
+          `spawn_peer` to recruit independent explorers, computational experimenters, or
+          adversarial falsifiers in parallel sandboxes, `share_file`/`fetch_file` to exchange
+          executable scripts and data, and `record_ledger`/`read_ledger` to log every
+          hypothesis, lemma, experiment, refutation, dead end, and surviving result. When
+          ready, write a thorough, clearly structured Markdown research report (including what
+          survived, what broke and why, reproducible scripts/numbers, and the sharpest open
+          gap isolated) to `/outputs/answer.md`, send it with `reply_user(file="/outputs/answer.md")`,
+          and finish with `finish_room`.
         peers:
           - name: lead
             agent: sonnet

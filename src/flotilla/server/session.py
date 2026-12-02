@@ -345,6 +345,28 @@ class SessionManager:
         all_events = self.load_all_events(session_id)
         if len(all_events) >= len(state.get("events", [])):
             state["events"] = [ev.model_dump(mode="json") for ev in all_events]
+        from flotilla.viz.renderer import (
+            _build_ledger_from_events,
+            _collect_artifacts,
+            _extract_planned_dag,
+        )
+
+        state["ledger"] = _build_ledger_from_events(
+            all_events, fallback_dir=target_dir if target_dir.is_dir() else sdir
+        )
+        art_roots: list[tuple[Path, str]] = [(sdir / "artifacts", "artifact")]
+        if target_dir.is_dir() and target_dir != sdir:
+            art_roots.append((target_dir / "outputs", "output"))
+            for shared_dir in sorted(target_dir.glob("trials/*/step_artifacts/*/shared")):
+                art_roots.append((shared_dir, "shared"))
+        turns_dir = sdir / "turns"
+        if turns_dir.is_dir():
+            for tdir in sorted(turns_dir.iterdir(), reverse=True):
+                if tdir.is_dir():
+                    art_roots.append((tdir / "outputs", "output"))
+                    for shared_dir in sorted(tdir.glob("trials/*/step_artifacts/*/shared")):
+                        art_roots.append((shared_dir, "shared"))
+        state["artifacts"] = _collect_artifacts(art_roots)
         state["run_id"] = rec.session_id
         state["name"] = f"{self.swarm_app.name} · {rec.session_id}"
         state["status"] = rec.status
@@ -355,8 +377,6 @@ class SessionManager:
             state["workflow_yaml"] = app_yaml
             state["workflow_source"] = "app.yml"
         if not state.get("planned_edges") or not state.get("nodes"):
-            from flotilla.viz.renderer import _extract_planned_dag
-
             planned_nodes, planned_edges = _extract_planned_dag(app_yaml)
             if planned_edges and not state.get("planned_edges"):
                 state["planned_edges"] = planned_edges

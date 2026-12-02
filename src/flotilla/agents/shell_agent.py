@@ -1,16 +1,24 @@
-"""Lightweight zero-install multi-provider Harbor `BaseAgent` with a `bash` tool.
+"""Lightweight zero-install multi-provider Harbor `BaseAgent` with native bash + swarm tools.
 
 Supports Anthropic (`anthropic/...`), Google Gemini (`google/...` or `gemini/...`),
 and OpenAI-compatible APIs (`openai/...`, `xai/...`, `openrouter/...`) over `httpx`
-with zero extra dependencies — ideal for fast multi-provider cloud swarms on Modal/Docker.
+with zero extra dependencies, extended thinking (`reasoning_effort`), live tool-activity
+telemetry into `EventLog`, and first-class swarm/Research Ledger/file-sharing tools
+(`spawn_peer`, `post_message`, `read_messages`, `record_ledger`, `share_file`, etc.).
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import json
 import os
 import re
+import shlex
+import uuid
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +27,12 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext, ModelUsage
 
+from flotilla.events import EventLog
+
 _DEFAULT_MODEL = "anthropic/claude-haiku-4-5-20251001"
-_MAX_STEPS = 30
+_MAX_STEPS = 50
 _MAX_TOKENS_ANTHROPIC = 16384
+_MAX_TOKENS_ANTHROPIC_THINKING = 24000
 _MAX_TOKENS_GEMINI = 16384
 _MAX_TOKENS_OPENAI = 16384
 
@@ -47,21 +58,35 @@ _MODEL_PRICING: list[tuple[str, tuple[float, float]]] = [
     ("grok-4", (3.0, 15.0)),
 ]
 
-_SYSTEM_PROMPT = (
-    "You are an autonomous agent executing inside a sandboxed Linux container. "
-    "Use the `bash` tool to inspect files, run commands, collaborate with swarm peers via "
-    '`collab`, reply to the end user via `collab reply "..."`, write requested artifacts '
-    'under `/outputs/`, and finish with `collab done "..."` when in a collab room. '
-    "Be concise and decisive."
-)
-
-_BASH_DESCRIPTION = (
-    "Execute a shell command inside your isolated sandbox container. "
-    "Use `/usr/local/bin/collab` to communicate with peers or reply to the user, "
-    "and write final deliverables to `/outputs/`."
-)
-
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504, 529}
+
+
+@dataclass
+class AgentRuntimeContext:
+    """Ambient per-step/per-peer metadata injected by `FlotillaDagRunner`."""
+
+    event_log: EventLog | None = None
+    node_name: str | None = None
+    room_id: str | None = None
+    peer_name: str | None = None
+    dynamic: bool = False
+    can_spawn: bool = False
+    can_remove: bool = False
+    max_peers: int = 6
+    agent_models: dict[str, str] = field(default_factory=dict)
+
+
+_ACTIVE_RT_CTX: ContextVar[AgentRuntimeContext | None] = ContextVar(
+    "flotilla_agent_rt_ctx", default=None
+)
+
+
+def set_active_agent_context(ctx: AgentRuntimeContext | None) -> Token[AgentRuntimeContext | None]:
+    return _ACTIVE_RT_CTX.set(ctx)
+
+
+def reset_active_agent_context(token: Token[AgentRuntimeContext | None]) -> None:
+    _ACTIVE_RT_CTX.reset(token)
 
 
 def resolve_provider_and_model(model: str | None) -> tuple[str, str]:
@@ -139,11 +164,310 @@ async def _post_with_retry(
     raise RuntimeError(last_err or f"{provider_label} request failed.")
 
 
+def _system_prompt_for(rt_ctx: AgentRuntimeContext | None) -> str:
+    if rt_ctx and rt_ctx.room_id:
+        lines = [
+            "You are an autonomous researcher and engineer executing inside an isolated Linux "
+            "sandbox connected to a multi-agent Flotilla swarm room.",
+            "Think deeply, test ideas rigorously in code via `bash`, and never settle for "
+            "superficial summaries when genuine exploration or verification is possible.",
+            "Use the native swarm tools (`post_message`, `read_messages`, `record_ledger`, "
+            "`read_ledger`, `share_file`, `fetch_file`, `list_peers`, `reply_user`, `finish_room`) "
+            "directly instead of hand-quoting `collab` shell commands.",
+            "Record concrete hypotheses, lemmas, computational experiments, refutations, and "
+            "dead ends in the shared Research Ledger via `record_ledger` so all peers can build "
+            "on verified results and avoid dead ends.",
+            "Write requested deliverables under `/outputs/`.",
+        ]
+        if rt_ctx.dynamic and rt_ctx.can_spawn:
+            models_desc = ", ".join(f"`{k}` ({m})" for k, m in sorted(rt_ctx.agent_models.items()))
+            lines.append(
+                f"You have a live sandbox cluster budget of up to {rt_ctx.max_peers} active peers "
+                f"(available `--agent` keys: {models_desc or 'default'}). "
+                "When a problem benefits from parallel exploration, independent perspectives "
+                "across model families, computational verification, or adversarial falsification, "
+                "use `spawn_peer` to recruit focused specialists into parallel sandboxes."
+            )
+        return " ".join(lines)
+
+    return (
+        "You are an autonomous engineer executing inside a sandboxed Linux container. "
+        "Use `bash` to inspect files, write and verify code, run tests or experiments, and "
+        "write requested deliverables under `/outputs/`. Be thorough and verify your outputs."
+    )
+
+
+def _canonical_tools(rt_ctx: AgentRuntimeContext | None) -> list[dict[str, Any]]:
+    """Build canonical JSON-schema tool definitions adapted to the current room capabilities."""
+    tools: list[dict[str, Any]] = [
+        {
+            "name": "bash",
+            "description": (
+                "Execute a shell command inside your isolated Linux sandbox container "
+                "(e.g. write/run Python scripts, tests, benchmarks, or inspect files)."
+            ),
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to execute."},
+            },
+            "required": ["command"],
+        }
+    ]
+    if not rt_ctx or not rt_ctx.room_id:
+        return tools
+
+    if rt_ctx.dynamic and rt_ctx.can_spawn:
+        avail = ", ".join(f"{k} ({m})" for k, m in sorted(rt_ctx.agent_models.items()))
+        tools.append(
+            {
+                "name": "spawn_peer",
+                "description": (
+                    "Dynamically boot a new specialist peer into its own parallel sandbox "
+                    f"container (max active peers: {rt_ctx.max_peers}). "
+                    f"Available agent keys: {avail or 'default'}."
+                ),
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Short unique peer slug (letters, digits, hyphens, e.g. 'falsifier', 'sieve-exp').",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Focused assignment and context for the new peer.",
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": f"Optional agent key from: {avail or 'default'}.",
+                    },
+                },
+                "required": ["name", "prompt"],
+            }
+        )
+    if rt_ctx.dynamic and rt_ctx.can_remove:
+        tools.append(
+            {
+                "name": "remove_peer",
+                "description": "Dismiss an active peer from the swarm room and free its sandbox slot.",
+                "properties": {
+                    "name": {"type": "string", "description": "Peer name to remove."},
+                    "reason": {"type": "string", "description": "Brief reason for removal."},
+                },
+                "required": ["name"],
+            }
+        )
+
+    tools.extend(
+        [
+            {
+                "name": "post_message",
+                "description": "Post a message to all peers (or a specific peer) in the swarm room.",
+                "properties": {
+                    "body": {
+                        "type": "string",
+                        "description": "Message content (Markdown allowed).",
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Recipient peer name or 'all' (default).",
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Short tag (e.g. 'proposal', 'critique', 'question').",
+                    },
+                },
+                "required": ["body"],
+            },
+            {
+                "name": "read_messages",
+                "description": "Read unread messages from peers or the system (optionally waiting for replies).",
+                "properties": {
+                    "wait_sec": {
+                        "type": "integer",
+                        "description": "Seconds to wait for new messages (e.g. 20-45).",
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "If true, read full history instead of unread only.",
+                    },
+                },
+                "required": [],
+            },
+            {
+                "name": "list_peers",
+                "description": "List currently active, done, and removed peers in the swarm room.",
+                "properties": {},
+                "required": [],
+            },
+            {
+                "name": "record_ledger",
+                "description": (
+                    "Record a structured entry in the shared Research Ledger visible to all peers "
+                    "and observers. Recording a `refutation` referencing an earlier ID (e.g. 'L1') "
+                    "automatically marks that entry as falsified."
+                ),
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "description": "One of: hypothesis, lemma, experiment, refutation, dead_end, subproblem, result.",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Concise title of the claim, lemma, test, or refutation.",
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Rigorous details, formulas, code results, or exact counterexample/gap.",
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "One of: proposed, verified, falsified, open.",
+                    },
+                    "refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of referenced ledger IDs (e.g. ['L1']).",
+                    },
+                },
+                "required": ["kind", "title", "body"],
+            },
+            {
+                "name": "read_ledger",
+                "description": "Read all entries in the shared Research Ledger (claims, verified results, refutations, dead ends).",
+                "properties": {},
+                "required": [],
+            },
+            {
+                "name": "share_file",
+                "description": "Share a local script, proof, or data file read-only with every peer in the room.",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path inside your container to share.",
+                    },
+                    "name": {"type": "string", "description": "Optional alias filename for peers."},
+                },
+                "required": ["path"],
+            },
+            {
+                "name": "fetch_file",
+                "description": "List shared files (omit name) or read/copy a file shared by another peer.",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Shared filename to fetch (omit to list all shared files).",
+                    },
+                    "dest": {
+                        "type": "string",
+                        "description": "Optional local destination path to copy the shared file to.",
+                    },
+                },
+                "required": [],
+            },
+            {
+                "name": "reply_user",
+                "description": "Send a clean final user-facing response (pass `file` such as '/outputs/answer.md' or inline `body`).",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Path to markdown file to send as the reply (preferred for long replies).",
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Inline reply text if not using `file`.",
+                    },
+                },
+                "required": [],
+            },
+            {
+                "name": "finish_room",
+                "description": "Signal that your work in this room is complete (`collab done`).",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Short summary of what you completed.",
+                    },
+                },
+                "required": ["summary"],
+            },
+        ]
+    )
+    return tools
+
+
+def _to_anthropic_tools(canon: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": t["name"],
+            "description": t["description"],
+            "input_schema": {
+                "type": "object",
+                "properties": t["properties"],
+                "required": t["required"],
+            },
+        }
+        for t in canon
+    ]
+
+
+def _to_gemini_schema_prop(prop: dict[str, Any]) -> dict[str, Any]:
+    tmap = {
+        "string": "STRING",
+        "integer": "INTEGER",
+        "number": "NUMBER",
+        "boolean": "BOOLEAN",
+        "array": "ARRAY",
+        "object": "OBJECT",
+    }
+    out: dict[str, Any] = {
+        "type": tmap.get(str(prop.get("type", "string")).lower(), "STRING"),
+    }
+    if "description" in prop:
+        out["description"] = prop["description"]
+    if "items" in prop:
+        out["items"] = _to_gemini_schema_prop(prop["items"])
+    return out
+
+
+def _to_gemini_tools(canon: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    decls = []
+    for t in canon:
+        props = {k: _to_gemini_schema_prop(v) for k, v in t["properties"].items()}
+        param_schema: dict[str, Any] = {"type": "OBJECT", "properties": props}
+        if t["required"]:
+            param_schema["required"] = t["required"]
+        decls.append(
+            {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": param_schema,
+            }
+        )
+    return [{"functionDeclarations": decls}]
+
+
+def _to_openai_tools(canon: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": {
+                    "type": "object",
+                    "properties": t["properties"],
+                    "required": t["required"],
+                },
+            },
+        }
+        for t in canon
+    ]
+
+
 async def _run_bash_command(
     environment: BaseEnvironment,
     command: str,
     *,
     truncated: bool = False,
+    timeout_sec: int = 90,
 ) -> tuple[str, bool, int]:
     """Execute `command` in the container and return `(formatted_output, is_error, exit_code)`."""
     if not command.strip():
@@ -157,40 +481,209 @@ async def _run_bash_command(
             )
         )
         return msg, True, 2
-    res = await environment.exec(command, timeout_sec=60)
+    res = await environment.exec(command, timeout_sec=timeout_sec)
     out_parts = []
     if res.stdout:
         out_parts.append(res.stdout)
     if res.stderr:
         out_parts.append(f"[stderr]\n{res.stderr}")
     combined = "\n".join(out_parts).strip() or "(no output)"
-    if len(combined) > 8000:
-        combined = combined[:8000] + "\n...[truncated]"
+    if len(combined) > 10000:
+        combined = combined[:10000] + "\n...[truncated]"
     return f"exit_code={res.return_code}\n{combined}", res.return_code != 0, res.return_code
 
 
+def _b64_tmp_cmd(text: str, cmd_template: str) -> str:
+    """Safely pass arbitrary multi-line UTF-8 text into a container command via base64 temp file."""
+    tmp = f"/tmp/.fl_{uuid.uuid4().hex[:10]}.txt"
+    b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return (
+        f"python3 -c 'import base64,pathlib; pathlib.Path({tmp!r}).write_bytes(base64.b64decode({b64!r}))' "
+        f"&& {cmd_template.format(tmp=shlex.quote(tmp))}; rc=$?; rm -f {shlex.quote(tmp)}; exit $rc"
+    )
+
+
+def _summarize_tool_call(name: str, args: dict[str, Any]) -> str:
+    if name == "bash":
+        first = next(
+            (ln.strip() for ln in str(args.get("command") or "").splitlines() if ln.strip()), ""
+        )
+        return f"bash: {first[:120]}"
+    if name == "spawn_peer":
+        ag = f" [{args['agent']}]" if args.get("agent") else ""
+        return f"spawn_peer: {args.get('name', '?')}{ag}"
+    if name == "remove_peer":
+        return f"remove_peer: {args.get('name', '?')}"
+    if name == "record_ledger":
+        return (
+            f"record_ledger [{args.get('kind', 'hypothesis')}]: {str(args.get('title', ''))[:90]}"
+        )
+    if name == "share_file":
+        return f"share_file: {args.get('name') or args.get('path', '')}"
+    if name == "fetch_file":
+        return f"fetch_file: {args.get('name') or '(list)'}"
+    if name == "post_message":
+        return f"post_message → {args.get('to', 'all')}: {str(args.get('body', ''))[:80]}"
+    if name == "read_messages":
+        return f"read_messages (wait={args.get('wait_sec', 0)}s)"
+    if name == "reply_user":
+        return f"reply_user: {args.get('file') or str(args.get('body', ''))[:60]}"
+    if name == "finish_room":
+        return f"finish_room: {str(args.get('summary', 'done'))[:80]}"
+    return f"{name}"
+
+
+async def _dispatch_tool(
+    name: str,
+    args: dict[str, Any],
+    environment: BaseEnvironment,
+    rt_ctx: AgentRuntimeContext | None,
+    *,
+    truncated: bool = False,
+) -> tuple[str, bool, int]:
+    """Execute `bash` or a first-class swarm/ledger/share tool and emit live telemetry."""
+    summary = _summarize_tool_call(name, args)
+
+    if name == "bash":
+        cmd = str(args.get("command") or "")
+        timeout = 90
+    elif name == "spawn_peer":
+        peer = str(args.get("name") or "").strip()
+        prompt = str(args.get("prompt") or "")
+        agent = args.get("agent")
+        if not peer:
+            return "Error: spawn_peer requires non-empty `name`.", True, 2
+        agent_flag = f" --agent {shlex.quote(str(agent))}" if agent else ""
+        cmd = _b64_tmp_cmd(
+            prompt,
+            f"collab spawn {shlex.quote(peer)} --prompt-file {{tmp}}{agent_flag}",
+        )
+        timeout = 30
+    elif name == "remove_peer":
+        peer = str(args.get("name") or "").strip()
+        reason = str(args.get("reason") or "removed")
+        cmd = f"collab remove {shlex.quote(peer)} --reason {shlex.quote(reason)}"
+        timeout = 30
+    elif name == "post_message":
+        body = str(args.get("body") or "")
+        to = str(args.get("to") or "all")
+        tag = str(args.get("tag") or "message")
+        cmd = _b64_tmp_cmd(
+            body,
+            f"collab post --to {shlex.quote(to)} --tag {shlex.quote(tag)} --file {{tmp}}",
+        )
+        timeout = 30
+    elif name == "read_messages":
+        wait_s = int(args.get("wait_sec") or 0)
+        all_flag = " --all" if args.get("all") else ""
+        cmd = f"collab read --wait {max(0, min(90, wait_s))}{all_flag}"
+        timeout = max(30, wait_s + 20)
+    elif name == "list_peers":
+        cmd = "collab peers"
+        timeout = 20
+    elif name == "record_ledger":
+        kind = str(args.get("kind") or "hypothesis")
+        status = str(args.get("status") or "proposed")
+        title = str(args.get("title") or "Untitled")
+        body = str(args.get("body") or "")
+        refs = args.get("refs") or []
+        ref_flags = "".join(f" --ref {shlex.quote(str(r))}" for r in refs if r)
+        cmd = _b64_tmp_cmd(
+            body,
+            f"collab ledger add --kind {shlex.quote(kind)} --status {shlex.quote(status)} "
+            f"--title {shlex.quote(title)}{ref_flags} --file {{tmp}}",
+        )
+        timeout = 30
+    elif name == "read_ledger":
+        cmd = "collab ledger list"
+        timeout = 20
+    elif name == "share_file":
+        path = str(args.get("path") or "").strip()
+        alias = args.get("name")
+        name_flag = f" --name {shlex.quote(str(alias))}" if alias else ""
+        cmd = f"collab share {shlex.quote(path)}{name_flag}"
+        timeout = 30
+    elif name == "fetch_file":
+        fname = args.get("name")
+        dest = args.get("dest")
+        if not fname:
+            cmd = "collab shared"
+        elif dest:
+            cmd = f"collab fetch {shlex.quote(str(fname))} {shlex.quote(str(dest))}"
+        else:
+            cmd = f"collab fetch {shlex.quote(str(fname))}"
+        timeout = 30
+    elif name == "reply_user":
+        fpath = args.get("file")
+        body = str(args.get("body") or "")
+        if fpath:
+            cmd = f"collab reply --file {shlex.quote(str(fpath))}"
+        else:
+            cmd = _b64_tmp_cmd(body, "collab reply --file {tmp}")
+        timeout = 30
+    elif name == "finish_room":
+        done_summary = str(args.get("summary") or "complete")
+        cmd = (
+            f"collab done {shlex.quote(done_summary)} && sleep 1.0 && "
+            f'if [ ! -f "${{FLOTILLA_BOARD_PATH:-/run/flotilla/board}}/${{FLOTILLA_ROOM_ID:-default}}/done/${{FLOTILLA_PEER_NAME:-peer}}.json" ]; then '
+            f'echo "DONE REJECTED BY ROOM POLICY:" >&2; collab read >&2; exit 1; fi'
+        )
+        timeout = 25
+    else:
+        return f"Error: unknown tool '{name}'.", True, 2
+
+    output, is_error, rc = await _run_bash_command(
+        environment, cmd, truncated=truncated, timeout_sec=timeout
+    )
+    if rt_ctx and rt_ctx.event_log is not None:
+        with contextlib.suppress(Exception):
+            rt_ctx.event_log.emit(
+                "tool_activity",
+                node=rt_ctx.node_name,
+                room_id=rt_ctx.room_id,
+                peer=rt_ctx.peer_name,
+                actor=rt_ctx.peer_name or rt_ctx.node_name,
+                data={
+                    "tool": name,
+                    "summary": summary,
+                    "exit_code": rc,
+                    "is_error": is_error,
+                },
+            )
+    return output, is_error, rc
+
+
 class ShellToolAgent(BaseAgent):
-    """Minimal multi-provider tool-use `BaseAgent` running bash commands inside any Harbor container."""
+    """Multi-provider tool-use `BaseAgent` with native bash + swarm/ledger/file-sharing tools."""
 
     def __init__(
         self,
         logs_dir: Path,
         model_name: str | None = None,
         max_steps: int = _MAX_STEPS,
+        reasoning_effort: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         self._max_steps = int(max_steps)
+        self._reasoning_effort = reasoning_effort.lower() if reasoning_effort else None
 
     @staticmethod
     def name() -> str:
         return "flotilla-shell-agent"
 
     def version(self) -> str | None:
-        return "0.3.0"
+        return "0.4.0"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         await environment.exec("mkdir -p /outputs")
+
+    def _flush_trace(self, trace: list[dict[str, Any]]) -> None:
+        with contextlib.suppress(OSError):
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            (self.logs_dir / "shell_agent_trace.json").write_text(
+                json.dumps(trace, indent=2), encoding="utf-8"
+            )
 
     async def _run_anthropic(
         self,
@@ -201,28 +694,38 @@ class ShellToolAgent(BaseAgent):
         environment: BaseEnvironment,
         trace: list[dict[str, Any]],
         totals: dict[str, int],
+        rt_ctx: AgentRuntimeContext | None,
     ) -> None:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             raise RuntimeError(
                 "ShellToolAgent requires ANTHROPIC_API_KEY in the worker environment."
             )
-        tools = [
-            {
-                "name": "bash",
-                "description": _BASH_DESCRIPTION,
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string", "description": "Shell command to execute."}
-                    },
-                    "required": ["command"],
-                },
-            }
-        ]
+        canon = _canonical_tools(rt_ctx)
+        tools = _to_anthropic_tools(canon)
+        system_prompt = _system_prompt_for(rt_ctx)
         messages: list[dict[str, Any]] = [{"role": "user", "content": instruction}]
 
-        for _ in range(self._max_steps):
+        thinking_cfg: dict[str, Any] | None = None
+        max_toks = _MAX_TOKENS_ANTHROPIC
+        if self._reasoning_effort in {"medium", "high"} and (
+            "sonnet-4" in model_id or "opus-4" in model_id
+        ):
+            budget = 8192 if self._reasoning_effort == "high" else 4096
+            thinking_cfg = {"type": "enabled", "budget_tokens": budget}
+            max_toks = _MAX_TOKENS_ANTHROPIC_THINKING
+
+        for step_idx in range(self._max_steps):
+            payload: dict[str, Any] = {
+                "model": model_id,
+                "max_tokens": max_toks,
+                "system": system_prompt,
+                "tools": tools,
+                "messages": messages,
+            }
+            if thinking_cfg is not None:
+                payload["thinking"] = thinking_cfg
+
             data = await _post_with_retry(
                 client,
                 "https://api.anthropic.com/v1/messages",
@@ -231,13 +734,7 @@ class ShellToolAgent(BaseAgent):
                     "anthropic-version": "2023-06-01",
                     "content-type": "application/json",
                 },
-                payload={
-                    "model": model_id,
-                    "max_tokens": _MAX_TOKENS_ANTHROPIC,
-                    "system": _SYSTEM_PROMPT,
-                    "tools": tools,
-                    "messages": messages,
-                },
+                payload=payload,
                 provider_label="Anthropic",
             )
             usage = data.get("usage") or {}
@@ -246,7 +743,15 @@ class ShellToolAgent(BaseAgent):
 
             content_blocks = data.get("content") or []
             messages.append({"role": "assistant", "content": content_blocks})
-            trace.append({"role": "assistant", "content": content_blocks})
+            trace.append(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {k: v for k, v in b.items() if k != "signature"} for b in content_blocks
+                    ],
+                }
+            )
+            self._flush_trace(trace)
 
             tool_uses = [b for b in content_blocks if b.get("type") == "tool_use"]
             if not tool_uses:
@@ -255,9 +760,14 @@ class ShellToolAgent(BaseAgent):
             stop_reason = data.get("stop_reason")
             tool_results: list[dict[str, Any]] = []
             for tu in tool_uses:
-                cmd = str((tu.get("input") or {}).get("command") or "")
-                output, is_error, rc = await _run_bash_command(
-                    environment, cmd, truncated=(stop_reason == "max_tokens")
+                tname = str(tu.get("name") or "bash")
+                targs = dict(tu.get("input") or {})
+                output, is_error, rc = await _dispatch_tool(
+                    tname,
+                    targs,
+                    environment,
+                    rt_ctx,
+                    truncated=(stop_reason == "max_tokens"),
                 )
                 tool_results.append(
                     {
@@ -268,9 +778,28 @@ class ShellToolAgent(BaseAgent):
                     }
                 )
                 trace.append(
-                    {"role": "tool", "command": cmd, "exit_code": rc, "output": output[:1000]}
+                    {
+                        "role": "tool",
+                        "tool": tname,
+                        "args": str(targs)[:400],
+                        "exit_code": rc,
+                        "output": output[:1000],
+                    }
+                )
+            remaining = self._max_steps - 1 - step_idx
+            if remaining == 3 and tool_results:
+                tool_results.append(
+                    {
+                        "type": "text",
+                        "text": (
+                            "[Step budget: 3 steps remaining. Synthesize your findings cleanly into "
+                            "/outputs/answer.md, call reply_user(file='/outputs/answer.md') if you "
+                            "are the leader, and call finish_room.]"
+                        ),
+                    }
                 )
             messages.append({"role": "user", "content": tool_results})
+            self._flush_trace(trace)
 
     async def _run_google(
         self,
@@ -281,38 +810,24 @@ class ShellToolAgent(BaseAgent):
         environment: BaseEnvironment,
         trace: list[dict[str, Any]],
         totals: dict[str, int],
+        rt_ctx: AgentRuntimeContext | None,
     ) -> None:
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
             raise RuntimeError(
                 "ShellToolAgent requires GEMINI_API_KEY (or GOOGLE_API_KEY) for Google Gemini models."
             )
-        tools = [
-            {
-                "functionDeclarations": [
-                    {
-                        "name": "bash",
-                        "description": _BASH_DESCRIPTION,
-                        "parameters": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "command": {
-                                    "type": "STRING",
-                                    "description": "Shell command to execute.",
-                                }
-                            },
-                            "required": ["command"],
-                        },
-                    }
-                ]
-            }
-        ]
+        canon = _canonical_tools(rt_ctx)
+        tools = _to_gemini_tools(canon)
+        system_prompt = _system_prompt_for(rt_ctx)
         contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": instruction}]}]
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
 
         gen_cfg: dict[str, Any] = {"maxOutputTokens": _MAX_TOKENS_GEMINI}
         if "gemini-3" in model_id.lower():
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            level_map = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
+            level = level_map.get(self._reasoning_effort or "", "LOW")
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
 
         for _ in range(self._max_steps):
             data = await _post_with_retry(
@@ -320,7 +835,7 @@ class ShellToolAgent(BaseAgent):
                 url,
                 headers={"x-goog-api-key": api_key, "content-type": "application/json"},
                 payload={
-                    "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "tools": tools,
                     "contents": contents,
                     "generationConfig": gen_cfg,
@@ -349,6 +864,7 @@ class ShellToolAgent(BaseAgent):
                     ],
                 }
             )
+            self._flush_trace(trace)
 
             function_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             truncated = cand.get("finishReason") == "MAX_TOKENS"
@@ -360,9 +876,8 @@ class ShellToolAgent(BaseAgent):
                             "parts": [
                                 {
                                     "text": (
-                                        "Your previous response hit MAX_TOKENS before invoking "
-                                        "`bash`. Keep reasoning brief and invoke `bash` now to "
-                                        "complete your requested work and outputs."
+                                        "Your previous response hit MAX_TOKENS before calling a tool. "
+                                        "Invoke the appropriate tool now to continue your work."
                                     )
                                 }
                             ],
@@ -370,25 +885,33 @@ class ShellToolAgent(BaseAgent):
                     )
                     continue
                 break
+
             response_parts: list[dict[str, Any]] = []
             for fc in function_calls:
-                args = fc.get("args") or {}
-                cmd = str(args.get("command") or "")
-                output, is_error, rc = await _run_bash_command(
-                    environment, cmd, truncated=truncated
+                tname = str(fc.get("name") or "bash")
+                targs = dict(fc.get("args") or {})
+                output, is_error, rc = await _dispatch_tool(
+                    tname, targs, environment, rt_ctx, truncated=truncated
                 )
                 response_parts.append(
                     {
                         "functionResponse": {
-                            "name": fc.get("name", "bash"),
+                            "name": tname,
                             "response": {"output": output, "is_error": is_error},
                         }
                     }
                 )
                 trace.append(
-                    {"role": "tool", "command": cmd, "exit_code": rc, "output": output[:1000]}
+                    {
+                        "role": "tool",
+                        "tool": tname,
+                        "args": str(targs)[:400],
+                        "exit_code": rc,
+                        "output": output[:1000],
+                    }
                 )
             contents.append({"role": "user", "parts": response_parts})
+            self._flush_trace(trace)
 
     async def _run_openai_compat(
         self,
@@ -400,6 +923,7 @@ class ShellToolAgent(BaseAgent):
         environment: BaseEnvironment,
         trace: list[dict[str, Any]],
         totals: dict[str, int],
+        rt_ctx: AgentRuntimeContext | None,
     ) -> None:
         if provider == "xai":
             api_key = os.environ.get("XAI_API_KEY")
@@ -418,27 +942,11 @@ class ShellToolAgent(BaseAgent):
                 f"ShellToolAgent requires {env_hint} in the worker environment for '{provider}/{model_id}'."
             )
 
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "bash",
-                    "description": _BASH_DESCRIPTION,
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "command": {
-                                "type": "string",
-                                "description": "Shell command to execute.",
-                            }
-                        },
-                        "required": ["command"],
-                    },
-                },
-            }
-        ]
+        canon = _canonical_tools(rt_ctx)
+        tools = _to_openai_tools(canon)
+        system_prompt = _system_prompt_for(rt_ctx)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": instruction},
         ]
 
@@ -475,6 +983,7 @@ class ShellToolAgent(BaseAgent):
                     "tool_calls": msg.get("tool_calls"),
                 }
             )
+            self._flush_trace(trace)
 
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
@@ -482,14 +991,15 @@ class ShellToolAgent(BaseAgent):
 
             truncated = choice.get("finish_reason") == "length"
             for tc in tool_calls:
-                raw_args = (tc.get("function") or {}).get("arguments") or "{}"
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "bash")
+                raw_args = fn.get("arguments") or "{}"
                 try:
-                    parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    targs = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                 except json.JSONDecodeError:
-                    parsed = {}
-                cmd = str(parsed.get("command") or "")
-                output, _is_error, rc = await _run_bash_command(
-                    environment, cmd, truncated=truncated
+                    targs = {}
+                output, _is_error, rc = await _dispatch_tool(
+                    tname, targs, environment, rt_ctx, truncated=truncated
                 )
                 messages.append(
                     {
@@ -499,8 +1009,15 @@ class ShellToolAgent(BaseAgent):
                     }
                 )
                 trace.append(
-                    {"role": "tool", "command": cmd, "exit_code": rc, "output": output[:1000]}
+                    {
+                        "role": "tool",
+                        "tool": tname,
+                        "args": str(targs)[:400],
+                        "exit_code": rc,
+                        "output": output[:1000],
+                    }
                 )
+            self._flush_trace(trace)
 
     async def run(
         self,
@@ -511,9 +1028,10 @@ class ShellToolAgent(BaseAgent):
         provider, model_id = resolve_provider_and_model(self.model_name)
         trace: list[dict[str, Any]] = []
         totals = {"in": 0, "out": 0}
+        rt_ctx = _ACTIVE_RT_CTX.get()
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(timeout=180.0) as client:
                 if provider == "google":
                     await self._run_google(
                         client=client,
@@ -522,6 +1040,7 @@ class ShellToolAgent(BaseAgent):
                         environment=environment,
                         trace=trace,
                         totals=totals,
+                        rt_ctx=rt_ctx,
                     )
                 elif provider in {"openai", "xai", "openrouter"}:
                     await self._run_openai_compat(
@@ -532,6 +1051,7 @@ class ShellToolAgent(BaseAgent):
                         environment=environment,
                         trace=trace,
                         totals=totals,
+                        rt_ctx=rt_ctx,
                     )
                 else:
                     await self._run_anthropic(
@@ -541,12 +1061,10 @@ class ShellToolAgent(BaseAgent):
                         environment=environment,
                         trace=trace,
                         totals=totals,
+                        rt_ctx=rt_ctx,
                     )
         finally:
-            self.logs_dir.mkdir(parents=True, exist_ok=True)
-            (self.logs_dir / "shell_agent_trace.json").write_text(
-                json.dumps(trace, indent=2), encoding="utf-8"
-            )
+            self._flush_trace(trace)
             if totals["in"] or totals["out"]:
                 cost = _estimate_cost(model_id, totals["in"], totals["out"])
                 label = self.model_name or f"{provider}/{model_id}"
