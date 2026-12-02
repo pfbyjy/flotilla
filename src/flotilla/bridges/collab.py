@@ -824,6 +824,7 @@ class CollabBridge:
         self._shared_files: dict[str, bytes] = {}
         self._delivered_shared: dict[str, set[str]] = {p.name: set() for p in participants}
         self._delivered_seq: dict[str, int] = {p.name: 0 for p in participants}
+        self._push_seq: dict[str, int] = {p.name: 0 for p in participants}
         self._spawned_count: int = 0
         self._last_activity_mono: float = time.monotonic()
         self._stop_reason: str = "running"
@@ -857,6 +858,21 @@ class CollabBridge:
     @property
     def stop_reason(self) -> str:
         return self._stop_reason
+
+    def consume_unread_for_peer(self, peer_name: str, *, max_items: int = 5) -> list[CollabMessage]:
+        """Return new direct, broadcast, or human-steering messages since `peer_name`'s last check."""
+        last_seq = self._push_seq.get(peer_name, 0)
+        unseen = [
+            m
+            for m in self._messages
+            if m.seq > last_seq
+            and m.sender != peer_name
+            and m.to in ("all", peer_name)
+            and m.tag not in ("membership", "file_shared")
+        ]
+        if self._messages:
+            self._push_seq[peer_name] = self._messages[-1].seq
+        return unseen[-max_items:]
 
     @property
     def leader_name(self) -> str | None:

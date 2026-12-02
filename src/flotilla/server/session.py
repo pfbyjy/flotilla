@@ -346,14 +346,21 @@ class SessionManager:
         if len(all_events) >= len(state.get("events", [])):
             state["events"] = [ev.model_dump(mode="json") for ev in all_events]
         from flotilla.viz.renderer import (
+            _build_forum_from_events,
             _build_ledger_from_events,
             _collect_artifacts,
+            _extract_available_agents,
             _extract_planned_dag,
         )
 
         state["ledger"] = _build_ledger_from_events(
             all_events, fallback_dir=target_dir if target_dir.is_dir() else sdir
         )
+        state["forum"] = _build_forum_from_events(
+            all_events, fallback_dir=target_dir if target_dir.is_dir() else sdir
+        )
+        app_yaml = self.swarm_app.model_dump_yaml()
+        state["available_agents"] = _extract_available_agents(app_yaml)
         art_roots: list[tuple[Path, str]] = [(sdir / "artifacts", "artifact")]
         if target_dir.is_dir() and target_dir != sdir:
             art_roots.append((target_dir / "outputs", "output"))
@@ -371,7 +378,6 @@ class SessionManager:
         state["name"] = f"{self.swarm_app.name} · {rec.session_id}"
         state["status"] = rec.status
         state["total_cost_usd"] = rec.total_cost_usd
-        app_yaml = self.swarm_app.model_dump_yaml()
         state["app_yaml"] = app_yaml
         if not state.get("workflow_yaml"):
             state["workflow_yaml"] = app_yaml

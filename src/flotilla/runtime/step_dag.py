@@ -61,6 +61,7 @@ from flotilla.runtime.modal_sandbox import (
 )
 from flotilla.runtime.service_env import ServiceEnvironment
 from flotilla.runtime.usage import aggregate_step_usage
+from flotilla.services.forum import ForumStore
 from flotilla.settings import FlotillaSettings
 
 logger = logging.getLogger(__name__)
@@ -723,6 +724,16 @@ class FlotillaDagRunner:
                         await el.download_dir("/outputs", dest)
                 await el.terminate()
 
+            forum_store = ForumStore(
+                self._artifacts_root / step.name / "system" / "forum",
+                event_log=self._event_log,
+                node_name=step.name,
+                room_id=step.board.room_id or step.name,
+            )
+            peer_lineage: dict[str, tuple[str | None, int]] = {
+                p.name: (None, 0) for p in step.participants
+            }
+
             async def _run_participant(p: CollabParticipant) -> None:
                 svc_env = participant_envs[p.name]
                 base_prompt = self._resolve_prompt(step=step, participant=p)
@@ -733,12 +744,27 @@ class FlotillaDagRunner:
                 p_ctx = AgentContext()
                 participant_contexts[p.name] = p_ctx
                 participant_models[p.name] = p_cfg.model_name or p_cfg.name or "default"
+                parent_peer, peer_depth = peer_lineage.get(p.name, (None, 0))
+                focus_summary = next(
+                    (ln.strip() for ln in (p.prompt or "").splitlines() if ln.strip()),
+                    "room leader / open-ended explorer" if p.leader else "specialist explorer",
+                )[:180]
+                forum_store.register_agent(
+                    p.name,
+                    model=p_cfg.model_name or p_cfg.name,
+                    focus=focus_summary,
+                    status="active",
+                    spawned_by=parent_peer,
+                    depth=peer_depth,
+                )
                 p_rt = AgentRuntimeContext(
                     event_log=self._event_log,
                     node_name=step.name,
                     room_id=bridge.room_id,
                     peer_name=p.name,
                     is_leader=p.leader,
+                    spawned_by=parent_peer,
+                    depth=peer_depth,
                     dynamic=step.board.dynamic,
                     can_spawn=(
                         step.board.allow_spawn == "any"
@@ -750,6 +776,8 @@ class FlotillaDagRunner:
                     ),
                     max_peers=step.board.max_peers,
                     agent_models=dict(bridge._agent_models),
+                    forum=forum_store,
+                    bridge=bridge,
                 )
                 try:
                     ctx, model_label = await self._run_agent_once(
@@ -766,11 +794,14 @@ class FlotillaDagRunner:
                     )
                     participant_contexts[p.name] = ctx
                     participant_models[p.name] = model_label
+                    forum_store.register_agent(p.name, status="done")
                     await bridge.notify_peer_exited(p.name)
                 except asyncio.CancelledError:
+                    forum_store.register_agent(p.name, status="removed")
                     raise
                 except Exception as exc:  # noqa: BLE001
                     participant_errors[p.name] = exc
+                    forum_store.register_agent(p.name, status="failed")
                     with contextlib.suppress(Exception):
                         await bridge.notify_peer_exited(p.name, error=str(exc))
                 finally:
@@ -864,6 +895,8 @@ class FlotillaDagRunner:
                     new_peer = candidate_peer.model_copy(update={"service": svc})
                     async with membership_lock:
                         pending_spawns.discard(candidate_peer.name)
+                        parent_depth = peer_lineage.get(req.requested_by, (None, 0))[1]
+                        peer_lineage[new_peer.name] = (req.requested_by, parent_depth + 1)
                         all_participants[new_peer.name] = new_peer
                         participant_envs[new_peer.name] = svc_env
                         peer_services[new_peer.name] = svc

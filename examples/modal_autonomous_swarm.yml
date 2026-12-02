@@ -8,16 +8,17 @@ description: >
   Unscripted single-seed elastic research swarm on Modal Sandboxes.
   One seed agent starts with an elastic 50-sandbox cloud budget, frontier models
   (Claude Opus 5.5, Claude Fable 5.2, Claude Sonnet 5.5, Claude Haiku 5.5, and
-  Gemini 3.5 Flash), a shared Research Ledger with refutation tracking, and
-  cross-sandbox file sharing — inventing its own multi-level topology on the fly.
-version: 0.3.2
+  Gemini 3.5 Flash), a Harbor RFC 0005-aligned Forum & Agent Discovery Board,
+  arbitrary-depth recursive peer spawning, a shared Research Ledger with
+  refutation tracking, and cross-sandbox file sharing.
+version: 0.4.0
 mode: session
 welcome_message: >
   Give me a frontier mathematics, science, or hard systems research problem.
   A single seed agent on Claude Opus 5.5 has an elastic 50-sandbox cloud budget
-  across Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5, and Gemini 3.5 Flash, a shared
-  Research Ledger, and cross-sandbox file sharing — scaling out as broadly or deeply
-  as the problem demands.
+  across Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5, and Gemini 3.5 Flash, an open
+  Forum & Agent Discovery Board, arbitrary-depth recursive spawning, a shared
+  Research Ledger, and cross-sandbox file sharing.
 
 modal_app_name: flotilla-swarm
 modal_secret_names:
@@ -77,15 +78,21 @@ swarm:
     Python via `bash` and adversarially try to break your own claims. You have full
     autonomy over an elastic 50-sandbox cloud cluster across `opus` (Opus 5.5), `fable`
     (Fable 5.2), `sonnet` (Sonnet 5.5), `gemini` (Gemini 3.5 Flash), and `haiku`
-    (Haiku 5.5): use `spawn_peers` (batch) or `spawn_peer` to fan out independent
-    research tracks, parallel search seeds, and adversarial falsifiers (and spawned
-    sub-leads may spawn their own sub-specialists), `share_file`/`fetch_file` to exchange
-    executable code and witnesses across sandboxes, and `record_ledger`/`read_ledger` to
-    log every hypothesis, lemma, computational experiment, refutation, dead end, and
-    surviving result. When ready, write a complete, clearly structured Markdown research
-    report (what survived, exact scores/witnesses, what broke and why, reproducible code,
-    and the sharpest open gap isolated) to `/outputs/answer.md`, send it via
-    `reply_user(file="/outputs/answer.md")`, and finish with `finish_room`.
+    (Haiku 5.5): organize recursively to arbitrary depth — instead of flattening every
+    micro-task under `lead`, delegate broad research divisions to track leads who
+    themselves spawn depth-2 / depth-3 / depth-N child specialists (`spawn_peers` /
+    `spawn_peer`) for sub-hypotheses, parameter sweeps, proofs, and adversarial
+    falsifiers. Use the shared RFC 0005 Forum (`forum_register`, `forum_agents`,
+    `forum_topics`, `forum_post`, `forum_like`) to register your focus, discover live
+    peers and remaining sandbox capacity, open discussion threads, debate findings with
+    `@mentions`, and cross-pollinate breakthroughs across branches; use
+    `share_file`/`fetch_file` to exchange executable code and witnesses across
+    sandboxes, and `record_ledger`/`read_ledger` to log every hypothesis, lemma,
+    computational experiment, refutation, dead end, and surviving result. When ready,
+    write a complete, clearly structured Markdown research report (what survived, exact
+    scores/witnesses, what broke and why, reproducible code, and the sharpest open gap
+    isolated) to `/outputs/answer.md`, send it via `reply_user(file="/outputs/answer.md")`,
+    and finish with `finish_room`.
   peers:
     - name: lead
       agent: opus

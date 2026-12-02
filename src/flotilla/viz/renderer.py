@@ -188,6 +188,88 @@ def _collect_artifacts(
     return sorted(found.values(), key=_artifact_sort_key)
 
 
+def _build_forum_from_events(
+    events: list[SwarmEvent], fallback_dir: Path | None = None
+) -> dict[str, Any]:
+    """Reconstruct RFC 0005 Forum state (agents, topics, threaded posts, likes) from events or disk."""
+    agents: dict[str, dict[str, Any]] = {}
+    topics: dict[int, dict[str, Any]] = {}
+    likes: dict[int, list[str]] = {}
+    for ev in events:
+        d = ev.data or {}
+        if ev.kind == "agent_registered":
+            u = str(d.get("username") or ev.peer or ev.actor or "")
+            if u:
+                agents[u] = dict(d)
+        elif ev.kind == "forum_post":
+            tid = int(d.get("topic_id") or 1)
+            t = topics.setdefault(
+                tid,
+                {
+                    "id": tid,
+                    "title": str(d.get("topic_title") or f"Topic #{tid}"),
+                    "tags": list(d.get("tags") or []),
+                    "created_by": str(d.get("username") or ev.actor or "peer"),
+                    "created_at": d.get("created_at") or ev.ts,
+                    "last_posted_at": d.get("created_at") or ev.ts,
+                    "posts_count": 0,
+                    "posts": [],
+                },
+            )
+            pid = int(d.get("id") or len(t["posts"]) + 1)
+            if not any(p["id"] == pid for p in t["posts"]):
+                t["posts"].append({**d, "id": pid, "likes": []})
+                t["posts_count"] = len(t["posts"])
+                t["last_posted_at"] = d.get("created_at") or ev.ts
+        elif ev.kind == "forum_like":
+            pid = int(d.get("post_id") or 0)
+            u = str(ev.actor or "")
+            if pid and u:
+                lst = likes.setdefault(pid, [])
+                if u not in lst:
+                    lst.append(u)
+
+    if not agents and not topics and fallback_dir is not None and fallback_dir.is_dir():
+        for cand in sorted(fallback_dir.rglob("system/forum")):
+            if cand.is_dir() and any(
+                (cand / f).is_file() for f in ("topics.jsonl", "posts.jsonl", "agents.json")
+            ):
+                from flotilla.services.forum import ForumStore
+
+                return ForumStore.load_snapshot_from_dir(cand)
+
+    for t in topics.values():
+        for p in t["posts"]:
+            p["likes"] = likes.get(int(p["id"]), [])
+    return {
+        "agents": list(agents.values()),
+        "topics": [topics[k] for k in sorted(topics.keys())],
+        "boards": [],
+        "messages": [],
+    }
+
+
+def _extract_available_agents(yaml_text: str | None) -> list[dict[str, str]]:
+    if not yaml_text:
+        return []
+    try:
+        from flotilla.models.app import SwarmApp
+        from flotilla.models.workflow import Workflow
+
+        wf = None
+        try:
+            app_obj = SwarmApp.model_validate_yaml(yaml_text)
+            wf = app_obj.resolve_workflow()
+        except Exception:  # noqa: BLE001
+            wf = Workflow.model_validate_yaml(yaml_text)
+        return [
+            {"key": k, "model": str(spec.model or spec.harness or k)}
+            for k, spec in sorted(wf.agents.items())
+        ]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _discover_transcripts(run_dir: Path) -> list[Path]:
     found: list[Path] = []
     seen_real: set[Path] = set()
@@ -687,6 +769,8 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
     )
 
     ledger_entries = _build_ledger_from_events(events, fallback_dir=rdir)
+    forum_state = _build_forum_from_events(events, fallback_dir=rdir)
+    available_agents = _extract_available_agents(workflow_yaml)
     artifact_roots: list[tuple[Path, str]] = [
         (rdir / "outputs", "output"),
     ]
@@ -711,6 +795,8 @@ def load_viz_state(run_dir: Path | str) -> dict[str, Any]:
         "planned_edges": planned_edges,
         "handoffs": handoffs,
         "ledger": ledger_entries,
+        "forum": forum_state,
+        "available_agents": available_agents,
         "artifacts": artifacts,
         "rooms": [
             {
@@ -733,6 +819,10 @@ def render_viz_html(
     live: bool = False,
     state_url: str = "/api/state",
     sessions_url: str | None = None,
+    control_url: str | None = None,
+    message_url: str | None = None,
+    stop_url: str | None = None,
+    forum_url: str | None = None,
     state: dict[str, Any] | None = None,
 ) -> str:
     """Render a self-contained dark-mode interactive HTML visualizer for a Flotilla run."""
@@ -740,6 +830,10 @@ def render_viz_html(
     initial_json = _safe_json_for_script(state)
     live_flag = "true" if live else "false"
     state_url_json = json.dumps(state_url)
+    control_url_json = json.dumps(control_url or "")
+    message_url_json = json.dumps(message_url or "")
+    stop_url_json = json.dumps(stop_url or "")
+    forum_url_json = json.dumps(forum_url or "")
     title = f"Flotilla Viz — {state['name']}"
     back_link_html = (
         f'<a href="{sessions_url}" style="text-decoration:none;padding:4px 9px;border-radius:6px;'
@@ -845,9 +939,19 @@ def render_viz_html(
     background-image: radial-gradient(#1f2b42 1px, transparent 1px);
     background-size: 22px 22px;
   }}
-  svg {{ width: 100%; height: 100%; display: block; }}
+  svg {{ width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }}
+  svg.panning {{ cursor: grabbing; }}
   .room-bar {{
     position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; z-index: 5; flex-wrap: wrap;
+  }}
+  .zoom-bar {{
+    position: absolute; top: 12px; right: 12px; display: flex; align-items: center; gap: 4px; z-index: 5;
+    background: rgba(17,24,39,.9); border: 1px solid var(--border); border-radius: 8px; padding: 4px 6px;
+  }}
+  .zoom-bar button {{ padding: 2px 8px; font-size: 12px; font-weight: 700; min-width: 28px; }}
+  .zoom-pct {{
+    min-width: 42px; text-align: center; font-size: 11px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }}
   .legend {{
     position: absolute; bottom: 12px; left: 12px; display: flex; gap: 12px; flex-wrap: wrap;
@@ -1074,6 +1178,57 @@ def render_viz_html(
   .modal-title {{ font-size: 14px; font-weight: 700; color: #f8fafc; }}
   .modal-sub {{ font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; }}
   .modal-body {{ flex: 1; overflow-y: auto; padding: 20px 24px; }}
+
+  /* Event badges for Forum */
+  .k-forum_post {{ background: rgba(168,85,247,.22); color: #e9d5ff; }}
+  .k-forum_like {{ background: rgba(244,114,182,.20); color: #fbcfe8; }}
+  .k-agent_registered {{ background: rgba(45,212,191,.18); color: #99f6e4; }}
+
+  /* Forum tab */
+  .forum-wrap {{ max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }}
+  .forum-dir {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }}
+  .agent-card {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+  }}
+  .agent-card .ag-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }}
+  .agent-card .ag-focus {{ color: #cbd5e1; font-size: 12px; line-height: 1.45; }}
+  .forum-topic {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  }}
+  .forum-topic h4 {{ margin: 0 0 10px; font-size: 15px; color: #f8fafc; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }}
+  .forum-post {{
+    border-top: 1px solid rgba(36,48,71,.7); padding: 10px 0 8px;
+  }}
+  .forum-post.reply {{ margin-left: 18px; padding-left: 12px; border-left: 2px solid rgba(167,139,250,.45); }}
+  .forum-post-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; font-size: 11.5px; color: var(--muted); }}
+  .forum-compose {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 8px;
+  }}
+  .forum-compose input, .forum-compose textarea {{
+    background: #0c1220; border: 1px solid var(--border); border-radius: 7px; color: var(--text);
+    padding: 7px 10px; font: inherit; font-size: 12.5px; width: 100%;
+  }}
+
+  /* Live Steer / Interact Composer docked at sidebar bottom */
+  .live-bar {{
+    border-top: 1px solid var(--border); background: #0e1525; padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 6px;
+  }}
+  .live-bar-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; }}
+  .live-bar select, .live-bar input, .live-bar textarea {{
+    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12px;
+  }}
+  .live-bar-row {{ display: flex; gap: 6px; align-items: stretch; }}
+  .live-bar-row input {{ flex: 1; min-width: 0; }}
+  .spawn-drawer {{
+    display: none; flex-direction: column; gap: 6px; padding: 8px;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+  }}
+  .spawn-drawer.open {{ display: flex; }}
+  .live-toast {{ font-size: 11px; color: #86efac; min-height: 14px; }}
+  .live-toast.err {{ color: #fca5a5; }}
 </style>
 </head>
 <body>
@@ -1088,6 +1243,7 @@ def render_viz_html(
   <div class="metrics" id="metrics"></div>
   <div class="tabs">
     <button id="tabGraph" class="active" onclick="setView('graph')">Graph</button>
+    <button id="tabForum" onclick="setView('forum')">Forum<span id="badgeForum" class="tab-badge empty">0</span></button>
     <button id="tabLedger" onclick="setView('ledger')">Ledger<span id="badgeLedger" class="tab-badge empty">0</span></button>
     <button id="tabOutputs" onclick="setView('outputs')">Outputs<span id="badgeOutputs" class="tab-badge empty">0</span></button>
     <button id="tabYaml" onclick="setView('yaml')">Workflow YAML</button>
@@ -1106,8 +1262,24 @@ def render_viz_html(
 <div class="main">
   <div class="canvas-wrap">
     <div class="room-bar" id="roomBar"></div>
+    <div class="zoom-bar" id="zoomBar">
+      <button onclick="zoomBy(1 / 1.25)" title="Zoom in (+)">+</button>
+      <span class="zoom-pct" id="zoomPct">100%</span>
+      <button onclick="zoomBy(1.25)" title="Zoom out (-)">−</button>
+      <button onclick="resetZoom()" title="Reset / Fit (0)">Fit</button>
+    </div>
     <svg id="graph" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="legend" id="legend"></div>
+
+    <div class="overlay-panel" id="forumPanel">
+      <div class="panel-toolbar">
+        <div class="panel-tabs">
+          <strong style="font-size:12.5px">Message Board &amp; Peer Discovery (RFC 0005 Forum)</strong>
+        </div>
+        <span class="panel-meta" id="forumMeta"></span>
+      </div>
+      <div class="panel-scroll" id="forumBody"></div>
+    </div>
 
     <div class="overlay-panel" id="ledgerPanel">
       <div class="panel-toolbar">
@@ -1157,6 +1329,34 @@ def render_viz_html(
       </div>
     </div>
     <div class="feed" id="feed"></div>
+    <div class="live-bar" id="liveBar" style="display:none">
+      <div class="spawn-drawer" id="spawnDrawer">
+        <div style="display:flex;gap:6px">
+          <input id="spawnName" placeholder="peer slug (e.g. falsifier-2)" style="flex:1" />
+          <select id="spawnAgent"></select>
+        </div>
+        <textarea id="spawnPrompt" rows="2" placeholder="Assignment for the new peer..."></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:6px">
+          <button onclick="toggleSpawnDrawer(false)">Cancel</button>
+          <button class="active" onclick="submitSpawnPeer()">Spawn Sandbox →</button>
+        </div>
+      </div>
+      <div class="live-bar-top">
+        <div style="display:flex;align-items:center;gap:6px">
+          <span style="font-size:11px;color:var(--muted);font-weight:600" id="liveModeLbl">Interact</span>
+          <select id="steerTarget" title="Recipient peer"></select>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px">
+          <button id="btnToggleSpawn" onclick="toggleSpawnDrawer()" title="Spawn a specialist peer into this live swarm">+ Spawn</button>
+          <button id="btnStopSwarm" style="display:none;border-color:rgba(239,68,68,.5);color:#fca5a5" onclick="stopLiveSwarm()">Stop</button>
+        </div>
+      </div>
+      <div class="live-bar-row">
+        <input id="steerInput" placeholder="Message or steer the swarm live..." onkeydown="if(event.key==='Enter' && !event.shiftKey){{event.preventDefault();sendLiveMessage();}}" />
+        <button class="active" id="btnSendSteer" onclick="sendLiveMessage()">Send</button>
+      </div>
+      <div class="live-toast" id="liveToast"></div>
+    </div>
   </aside>
 </div>
 
@@ -1180,6 +1380,10 @@ def render_viz_html(
 <script>
 const LIVE_MODE = {live_flag};
 const STATE_URL = {state_url_json};
+const CONTROL_URL = {control_url_json};
+const MESSAGE_URL = {message_url_json};
+const STOP_URL = {stop_url_json};
+const FORUM_URL = {forum_url_json};
 let STATE = {initial_json};
 let CURRENT_VIEW = 'graph';
 let YAML_MODE = 'app';
@@ -1195,6 +1399,100 @@ let FEED_FILTER = 'all';
 let CURSOR = (STATE.events || []).length;
 let PINNED_END = true;
 let PLAY_TIMER = null;
+let BASE_VB = {{ x: 0, y: 0, w: 960, h: 620 }};
+let CAM = {{ x: 0, y: 0, w: 960, h: 620, moved: false }};
+let PAN_DRAG = null;
+
+function applyCamera() {{
+  const svg = document.getElementById('graph');
+  if (!svg) return;
+  svg.setAttribute('viewBox', `${{CAM.x.toFixed(1)}} ${{CAM.y.toFixed(1)}} ${{CAM.w.toFixed(1)}} ${{CAM.h.toFixed(1)}}`);
+  const pct = Math.round((BASE_VB.w / Math.max(1, CAM.w)) * 100);
+  const lbl = document.getElementById('zoomPct');
+  if (lbl) lbl.textContent = `${{pct}}%`;
+}}
+
+function setBaseViewBox(x, y, w, h) {{
+  const changed = (BASE_VB.x !== x || BASE_VB.y !== y || BASE_VB.w !== w || BASE_VB.h !== h);
+  BASE_VB = {{ x, y, w, h }};
+  if (!CAM.moved || changed && !CAM.moved) {{
+    CAM = {{ x, y, w, h, moved: false }};
+  }}
+  applyCamera();
+}}
+
+function resetZoom() {{
+  CAM = {{ ...BASE_VB, moved: false }};
+  applyCamera();
+}}
+
+function zoomBy(scaleFactor, anchorClientX, anchorClientY) {{
+  const svg = document.getElementById('graph');
+  if (!svg) return;
+  const minW = BASE_VB.w / 6;
+  const maxW = BASE_VB.w * 3;
+  const newW = Math.max(minW, Math.min(maxW, CAM.w * scaleFactor));
+  const actualScale = newW / CAM.w;
+  const newH = CAM.h * actualScale;
+  let ax = CAM.x + CAM.w / 2;
+  let ay = CAM.y + CAM.h / 2;
+  if (anchorClientX !== undefined && anchorClientY !== undefined) {{
+    const rect = svg.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {{
+      const rx = (anchorClientX - rect.left) / rect.width;
+      const ry = (anchorClientY - rect.top) / rect.height;
+      ax = CAM.x + rx * CAM.w;
+      ay = CAM.y + ry * CAM.h;
+    }}
+  }}
+  CAM.x = ax - (ax - CAM.x) * actualScale;
+  CAM.y = ay - (ay - CAM.y) * actualScale;
+  CAM.w = newW;
+  CAM.h = newH;
+  CAM.moved = true;
+  applyCamera();
+}}
+
+function initGraphPanZoom() {{
+  const svg = document.getElementById('graph');
+  if (!svg || svg.dataset.pzInit) return;
+  svg.dataset.pzInit = '1';
+  svg.addEventListener('wheel', (e) => {{
+    if (CURRENT_VIEW !== 'graph') return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? (1 / 1.14) : 1.14;
+    zoomBy(factor, e.clientX, e.clientY);
+  }}, {{ passive: false }});
+
+  svg.addEventListener('pointerdown', (e) => {{
+    if (CURRENT_VIEW !== 'graph' || e.button !== 0) return;
+    if (e.target.closest && e.target.closest('g[onclick]')) return;
+    PAN_DRAG = {{ x: e.clientX, y: e.clientY, camX: CAM.x, camY: CAM.y }};
+    svg.classList.add('panning');
+    try {{ svg.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+  }});
+
+  svg.addEventListener('pointermove', (e) => {{
+    if (!PAN_DRAG) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const dx = (e.clientX - PAN_DRAG.x) * (CAM.w / rect.width);
+    const dy = (e.clientY - PAN_DRAG.y) * (CAM.h / rect.height);
+    CAM.x = PAN_DRAG.camX - dx;
+    CAM.y = PAN_DRAG.camY - dy;
+    CAM.moved = true;
+    applyCamera();
+  }});
+
+  function endPan(e) {{
+    if (!PAN_DRAG) return;
+    PAN_DRAG = null;
+    svg.classList.remove('panning');
+    try {{ svg.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+  }}
+  svg.addEventListener('pointerup', endPan);
+  svg.addEventListener('pointercancel', endPan);
+}}
 
 const PEER_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#f472b6', '#fb923c', '#60a5fa', '#2dd4bf'];
 const PROVIDER_COLORS = {{
@@ -1461,8 +1759,9 @@ async function copyReader() {{
 }}
 
 function setView(v) {{
-  CURRENT_VIEW = ['graph', 'ledger', 'outputs', 'yaml'].includes(v) ? v : 'graph';
+  CURRENT_VIEW = ['graph', 'forum', 'ledger', 'outputs', 'yaml'].includes(v) ? v : 'graph';
   document.getElementById('tabGraph').classList.toggle('active', CURRENT_VIEW === 'graph');
+  document.getElementById('tabForum').classList.toggle('active', CURRENT_VIEW === 'forum');
   document.getElementById('tabLedger').classList.toggle('active', CURRENT_VIEW === 'ledger');
   document.getElementById('tabOutputs').classList.toggle('active', CURRENT_VIEW === 'outputs');
   document.getElementById('tabYaml').classList.toggle('active', CURRENT_VIEW === 'yaml');
@@ -1775,13 +2074,85 @@ function replayAtCursor(events) {{
   const nodes = {{}};
   const handoffs = [];
   const ledger = [];
+  const ledgerById = {{}};
+  const ledgerCollabEdges = {{}};
   const seenLedger = new Set();
+  const forumAgents = {{}};
+  const forumTopics = {{}};
+  const forumLikes = {{}};
+
+  function ensureRoom(rid, node) {{
+    if (!rooms[rid]) {{
+      rooms[rid] = {{
+        room_id: rid, node: node || rid,
+        peers: {{}}, peerOrder: [],
+        msgEdges: {{}}, collabEdges: {{}}, lifecycleEdges: [], messages: [], latestMsg: null
+      }};
+    }}
+    return rooms[rid];
+  }}
 
   for (const n of (STATE.nodes || [])) {{
     nodes[n.name] = {{ ...n, liveStatus: 'pending', liveCost: 0 }};
   }}
 
   for (const ev of slice) {{
+    if (ev.kind === 'agent_registered') {{
+      const d = ev.data || {{}};
+      const u = String(d.username || ev.peer || ev.actor || '');
+      if (u) forumAgents[u] = {{ ...d, username: u }};
+    }} else if (ev.kind === 'forum_post') {{
+      const d = ev.data || {{}};
+      const tid = Number(d.topic_id || 1);
+      if (!forumTopics[tid]) {{
+        forumTopics[tid] = {{
+          id: tid,
+          title: String(d.topic_title || `Topic #${{tid}}`),
+          tags: Array.isArray(d.tags) ? d.tags : [],
+          created_by: String(d.username || ev.actor || 'peer'),
+          created_at: d.created_at || ev.ts,
+          last_posted_at: d.created_at || ev.ts,
+          posts_count: 0,
+          posts: [],
+        }};
+      }}
+      const t = forumTopics[tid];
+      const pid = Number(d.id || t.posts.length + 1);
+      if (!t.posts.some(p => Number(p.id) === pid)) {{
+        t.posts.push({{ ...d, id: pid, likes: [] }});
+        t.posts_count = t.posts.length;
+        t.last_posted_at = d.created_at || ev.ts;
+      }}
+      if (ev.room_id) {{
+        const r = ensureRoom(ev.room_id, ev.node);
+        const actor = String(d.username || ev.actor || '');
+        const targets = new Set();
+        if (d.reply_to_username && d.reply_to_username !== actor) targets.add(String(d.reply_to_username));
+        if (Array.isArray(d.mentions)) {{
+          for (const m of d.mentions) {{
+            if (m && m !== actor) targets.add(String(m));
+          }}
+        }}
+        for (const dst of targets) {{
+          const k = `${{actor}}->${{dst}}`;
+          r.collabEdges[k] = (r.collabEdges[k] || 0) + 1;
+        }}
+      }}
+    }} else if (ev.kind === 'forum_like') {{
+      const d = ev.data || {{}};
+      const pid = Number(d.post_id || 0);
+      const u = String(ev.actor || '');
+      if (pid && u) {{
+        const arr = (forumLikes[pid] = forumLikes[pid] || []);
+        if (!arr.includes(u)) arr.push(u);
+      }}
+      if (ev.room_id && u && ev.target && u !== ev.target) {{
+        const r = ensureRoom(ev.room_id, ev.node);
+        const k = `${{u}}->${{ev.target}}`;
+        r.collabEdges[k] = (r.collabEdges[k] || 0) + 1;
+      }}
+    }}
+
     if (ev.kind === 'ledger_entry') {{
       const d = ev.data || {{}};
       const eid = String(d.id || `L${{ledger.length + 1}}`);
@@ -1790,23 +2161,38 @@ function replayAtCursor(events) {{
         const kind = String(d.kind || 'hypothesis');
         const status = String(d.status || 'proposed');
         const refs = Array.isArray(d.refs) ? d.refs.map(String) : [];
-        ledger.push({{
+        const author = String(d.author || ev.actor || 'peer');
+        const entry = {{
           id: eid,
           ts: d.ts || ev.ts,
-          author: String(d.author || ev.actor || 'peer'),
+          author,
           kind,
           status,
           title: String(d.title || eid),
           body: String(d.body || ''),
           refs,
           room_id: ev.room_id || null,
-        }});
+        }};
+        ledger.push(entry);
+        ledgerById[eid] = entry;
         if (refs.length > 0) {{
           const rset = new Set(refs);
           for (let j = 0; j < ledger.length - 1; j++) {{
             if (!rset.has(ledger[j].id)) continue;
             if (kind === 'refutation') ledger[j].status = 'falsified';
             else if (status === 'verified' && ledger[j].status === 'proposed') ledger[j].status = 'verified';
+          }}
+          for (const rid of refs) {{
+            const refAuthor = ledgerById[rid]?.author;
+            if (refAuthor && refAuthor !== author) {{
+              const k = `${{author}}->${{refAuthor}}`;
+              if (ev.room_id) {{
+                const r = ensureRoom(ev.room_id, ev.node);
+                r.collabEdges[k] = (r.collabEdges[k] || 0) + 1;
+              }} else {{
+                ledgerCollabEdges[k] = (ledgerCollabEdges[k] || 0) + 1;
+              }}
+            }}
           }}
         }}
       }}
@@ -1833,15 +2219,8 @@ function replayAtCursor(events) {{
       }};
     }} else if (ev.kind === 'artifact_handoff' && ev.actor && ev.target) {{
       handoffs.push({{ from: ev.actor, to: ev.target, artifact: ev.data?.artifact || '*', mount_as: ev.data?.mount_as || '' }});
-    }} else if (ev.room_id) {{
-      if (!rooms[ev.room_id]) {{
-        rooms[ev.room_id] = {{
-          room_id: ev.room_id, node: ev.node || ev.room_id,
-          peers: {{}}, peerOrder: [],
-          msgEdges: {{}}, lifecycleEdges: [], messages: [], latestMsg: null
-        }};
-      }}
-      const r = rooms[ev.room_id];
+    }} else if (ev.room_id && ['peer_joined', 'peer_removed', 'peer_done', 'message'].includes(ev.kind)) {{
+      const r = ensureRoom(ev.room_id, ev.node);
       if (ev.kind === 'peer_joined' && ev.peer) {{
         const dyn = Boolean(ev.data?.dynamic);
         if (!r.peers[ev.peer]) r.peerOrder.push(ev.peer);
@@ -1897,6 +2276,15 @@ function replayAtCursor(events) {{
       }}
     }}
   }}
+  for (const t of Object.values(forumTopics)) {{
+    for (const p of t.posts) {{
+      p.likes = forumLikes[Number(p.id)] || [];
+    }}
+  }}
+  const forum = {{
+    agents: Object.values(forumAgents),
+    topics: Object.keys(forumTopics).map(Number).sort((a, b) => a - b).map(k => forumTopics[k]),
+  }};
   // If scrubbed to the end of a completed run, surface manifest-only statuses (e.g. skipped)
   if (CURSOR >= events.length) {{
     for (const n of (STATE.nodes || [])) {{
@@ -1905,7 +2293,7 @@ function replayAtCursor(events) {{
       }}
     }}
   }}
-  return {{ rooms, nodes, handoffs, ledger, latestEvent: slice[slice.length - 1] || null }};
+  return {{ rooms, nodes, handoffs, ledger, ledgerCollabEdges, forum, latestEvent: slice[slice.length - 1] || null }};
 }}
 
 function renderHeader(snap) {{
@@ -1919,15 +2307,40 @@ function renderHeader(snap) {{
   const allPeers = rooms.flatMap(r => Object.values(r.peers));
   const spawned = allPeers.filter(p => p.dynamic).length;
   const removed = allPeers.filter(p => p.status === 'removed').length;
+  let maxDepth = 0;
+  for (const r of rooms) {{
+    const lName = r.peerOrder.find(name => r.peers[name]?.leader) || r.peerOrder[0];
+    for (const name of r.peerOrder) {{
+      let d = 0, cur = name;
+      const seen = new Set([cur]);
+      while (cur && cur !== lName && d <= r.peerOrder.length) {{
+        const par = r.peers[cur]?.spawnedBy;
+        if (!par || seen.has(par)) {{ d += 1; break; }}
+        seen.add(par);
+        d += 1;
+        cur = par;
+      }}
+      if (d > maxDepth) maxDepth = d;
+    }}
+  }}
   const nodeListAll = Object.values(snap.nodes);
   const nodeModels = nodeListAll.map(n => n.model).filter(Boolean);
   const distinctModels = new Set([...allPeers.map(p => p.model).filter(Boolean), ...nodeModels]).size;
   const msgs = rooms.reduce((acc, r) => acc + r.messages.length, 0);
   const ledgerCount = Math.max((snap.ledger || []).length, CURSOR >= (STATE.events || []).length ? (STATE.ledger || []).length : 0);
+  const forumSrc = (snap.forum?.topics?.length > 0 || CURSOR < (STATE.events || []).length)
+    ? snap.forum
+    : (STATE.forum || snap.forum);
+  const forumPostCount = (forumSrc?.topics || []).reduce((acc, t) => acc + (t.posts || []).length, 0);
   const outCount = getAvailableOutputs().length;
   const liveNodeCost = nodeListAll.reduce((acc, n) => acc + Number(n.liveCost || n.cost_usd || 0), 0);
   const displayCost = Math.max(Number(STATE.total_cost_usd || 0), liveNodeCost);
 
+  const bFor = document.getElementById('badgeForum');
+  if (bFor) {{
+    bFor.textContent = String(forumPostCount);
+    bFor.classList.toggle('empty', forumPostCount === 0);
+  }}
   const bLed = document.getElementById('badgeLedger');
   bLed.textContent = String(ledgerCount);
   bLed.classList.toggle('empty', ledgerCount === 0);
@@ -1938,8 +2351,10 @@ function renderHeader(snap) {{
   document.getElementById('metrics').innerHTML = `
     <span class="metric">Nodes <strong>${{(STATE.nodes || []).length}}</strong></span>
     <span class="metric">Peers <strong>${{allPeers.length}}</strong>${{spawned ? ` (<span style="color:#38bdf8">+${{spawned}}</span>` + (removed ? ` / <span style="color:#f87171">-${{removed}}</span>)` : ')') : ''}}</span>
+    ${{maxDepth > 0 ? `<span class="metric">Depth <strong>${{maxDepth}}</strong></span>` : ''}}
     ${{distinctModels ? `<span class="metric">Models <strong>${{distinctModels}}</strong></span>` : ''}}
     <span class="metric">Messages <strong>${{msgs}}</strong></span>
+    ${{forumPostCount ? `<span class="metric">Forum <strong>${{forumPostCount}}</strong></span>` : ''}}
     ${{ledgerCount ? `<span class="metric">Ledger <strong>${{ledgerCount}}</strong></span>` : ''}}
     <span class="metric">Cost <strong>$${{displayCost.toFixed(4)}}</strong></span>
   `;
@@ -1979,6 +2394,7 @@ function renderSwarmGraph(snap) {{
     ${{provLegend || '<span><i class="swatch" style="background:#38bdf8"></i>Active peer</span>'}}
     <span><i class="swatch" style="border:2px dashed #38bdf8;background:transparent"></i>Spawned at runtime</span>
     <span><i class="swatch" style="background:#22c55e"></i>Spawn arrow / Done</span>
+    <span><i class="swatch" style="background:#a78bfa"></i>Forum reply / Ledger ref</span>
     <span><i class="swatch" style="background:#ef4444"></i>Removed / Remove arrow</span>
   `;
 
@@ -1989,15 +2405,33 @@ function renderSwarmGraph(snap) {{
 
   const cx = 480, cy = 310;
   const n = room.peerOrder.length;
-  const dense = n > 7;
-  const nodeR = n <= 7 ? 46 : (n <= 13 ? 35 : (n <= 26 ? 27 : 22));
+  const leaderName = room.peerOrder.find(name => room.peers[name]?.leader) || room.peerOrder[0];
+  const depthOf = (name) => {{
+    let d = 0, cur = name;
+    const seen = new Set([cur]);
+    while (cur && cur !== leaderName && d <= n) {{
+      const par = room.peers[cur]?.spawnedBy;
+      if (!par || seen.has(par)) {{ d += 1; break; }}
+      seen.add(par);
+      d += 1;
+      cur = par;
+    }}
+    return d;
+  }};
+  let roomMaxDepth = 0;
+  for (const name of room.peerOrder) {{
+    const d = depthOf(name);
+    if (d > roomMaxDepth) roomMaxDepth = d;
+  }}
+  const dense = n > 7 || roomMaxDepth >= 2;
+  const nodeR = n <= 7 ? (roomMaxDepth >= 2 ? 36 : 46) : (n <= 13 ? 35 : (n <= 26 ? 27 : 22));
   const pos = {{}};
-  const ringRadii = [];
+  const ringMeta = [];
 
   if (!dense) {{
-    svg.setAttribute('viewBox', '0 0 960 620');
+    setBaseViewBox(0, 0, 960, 620);
     const radius = n <= 2 ? 180 : Math.min(230, 145 + n * 18);
-    ringRadii.push(radius);
+    ringMeta.push({{ radius, depth: null }});
     room.peerOrder.forEach((name, idx) => {{
       const angle = (-Math.PI / 2) + (2 * Math.PI * idx / n);
       pos[name] = {{
@@ -2008,12 +2442,14 @@ function renderSwarmGraph(snap) {{
       }};
     }});
   }} else {{
-    // Hierarchical multi-ring layout scaling smoothly from 8 to 50+ concurrent peers
-    const leaderName = room.peerOrder.find(name => room.peers[name]?.leader) || room.peerOrder[0];
-    const others = room.peerOrder.filter(name => name !== leaderName);
-    const direct = others.filter(name => !room.peers[name]?.spawnedBy || room.peers[name].spawnedBy === leaderName);
-    const sub = others.filter(name => !direct.includes(name));
-    const ordered = [...direct, ...sub];
+    // Hierarchical arbitrary-depth multi-ring layout scaling smoothly from 2 to 50+ concurrent peers
+    const byDepth = new Map();
+    for (const name of room.peerOrder) {{
+      if (name === leaderName) continue;
+      const d = Math.max(1, depthOf(name));
+      if (!byDepth.has(d)) byDepth.set(d, []);
+      byDepth.get(d).push(name);
+    }}
 
     pos[leaderName] = {{
       x: cx,
@@ -2021,41 +2457,51 @@ function renderSwarmGraph(snap) {{
       r: Math.max(nodeR + 6, 34),
       color: providerColor(room.peers[leaderName], 0),
     }};
-
-    const ringSpecs = [
-      {{ cap: 12, radius: 175 }},
-      {{ cap: 22, radius: 300 }},
-      {{ cap: 34, radius: 415 }},
-    ];
-    let offset = 0;
+    const angleByPeer = {{ [leaderName]: -Math.PI / 2 }};
+    const rings = [];
+    const depthKeys = Array.from(byDepth.keys()).sort((a, b) => a - b);
+    for (const d of depthKeys) {{
+      const list = byDepth.get(d);
+      if (d > 1) {{
+        list.sort((a, b) => (angleByPeer[room.peers[a]?.spawnedBy] ?? 0) - (angleByPeer[room.peers[b]?.spawnedBy] ?? 0));
+      }}
+      const cap = d === 1 ? 14 : (d === 2 ? 22 : 30);
+      for (let i = 0; i < list.length; i += cap) {{
+        rings.push({{ depth: d, chunk: list.slice(i, i + cap) }});
+      }}
+    }}
     let maxR = 175;
-    ringSpecs.forEach((spec, rIdx) => {{
-      if (offset >= ordered.length) return;
-      const chunk = ordered.slice(offset, offset + spec.cap);
-      offset += chunk.length;
-      ringRadii.push(spec.radius);
-      maxR = spec.radius;
+    let colorIdx = 1;
+    rings.forEach((spec, rIdx) => {{
+      const radius = 175 + rIdx * 125;
+      ringMeta.push({{ radius, depth: spec.depth }});
+      maxR = radius;
+      const chunk = spec.chunk;
       const phase = rIdx % 2 === 1 ? (Math.PI / Math.max(1, chunk.length)) : 0;
       chunk.forEach((name, i) => {{
         const ang = (-Math.PI / 2) + phase + (2 * Math.PI * i / chunk.length);
+        angleByPeer[name] = ang;
         pos[name] = {{
-          x: cx + spec.radius * Math.cos(ang),
-          y: cy + spec.radius * Math.sin(ang),
+          x: cx + radius * Math.cos(ang),
+          y: cy + radius * Math.sin(ang),
           r: nodeR,
-          color: providerColor(room.peers[name], offset + i + 1),
+          color: providerColor(room.peers[name], colorIdx++),
         }};
       }});
     }});
     const pad = nodeR + 64;
     const vbW = Math.max(960, Math.round((maxR + pad) * 2.15));
     const vbH = Math.max(620, Math.round((maxR + pad) * 2.05));
-    svg.setAttribute('viewBox', `${{Math.round(cx - vbW / 2)}} ${{Math.round(cy - vbH / 2)}} ${{vbW}} ${{vbH}}`);
+    setBaseViewBox(Math.round(cx - vbW / 2), Math.round(cy - vbH / 2), vbW, vbH);
   }}
 
   let out = `
     <defs>
       <marker id="arr-msg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+      </marker>
+      <marker id="arr-collab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa" />
       </marker>
       <marker id="arr-spawn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
@@ -2065,8 +2511,11 @@ function renderSwarmGraph(snap) {{
       </marker>
     </defs>
   `;
-  for (const rr of ringRadii) {{
-    out += `<circle cx="${{cx}}" cy="${{cy}}" r="${{rr}}" fill="none" stroke="#1e293b" stroke-dasharray="4 6" stroke-width="1.4" />`;
+  for (const rm of ringMeta) {{
+    out += `<circle cx="${{cx}}" cy="${{cy}}" r="${{rm.radius}}" fill="none" stroke="#1e293b" stroke-dasharray="4 6" stroke-width="1.4" />`;
+    if (roomMaxDepth >= 2 && rm.depth) {{
+      out += `<text x="${{cx + rm.radius * 0.72}}" y="${{cy - rm.radius * 0.72 - 4}}" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="700" letter-spacing="0.9">DEPTH ${{rm.depth}}</text>`;
+    }}
   }}
   if (!dense) {{
     out += `
@@ -2098,6 +2547,22 @@ function renderSwarmGraph(snap) {{
     if (!dense || isLatest) {{
       out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 9}}" width="22" height="17" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />`;
       out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#bae6fd" font-size="10" font-family="monospace">${{count}}</text>`;
+    }}
+  }}
+
+  // Cross-peer Forum reply / @mention / Ledger citation edges
+  const combinedCollab = {{ ...(room.collabEdges || {{}}) }};
+  for (const [k, cnt] of Object.entries(snap.ledgerCollabEdges || {{}})) {{
+    combinedCollab[k] = (combinedCollab[k] || 0) + cnt;
+  }}
+  for (const [k, count] of Object.entries(combinedCollab)) {{
+    const [src, dst] = k.split('->');
+    if (!pos[src] || !pos[dst]) continue;
+    const p = edgePath(pos[src], pos[dst], dense ? -28 : -34);
+    out += `<path d="${{p.d}}" fill="none" stroke="rgba(167,139,250,0.72)" stroke-width="${{Math.min(3.4, 1.35 + count * 0.45)}}" stroke-dasharray="4 3" marker-end="url(#arr-collab)" />`;
+    if (!dense || count > 1) {{
+      out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 8}}" width="22" height="15" rx="7" fill="#131026" stroke="#a78bfa" stroke-width="1" />`;
+      out += `<text x="${{p.lx}}" y="${{p.ly + 2.5}}" text-anchor="middle" fill="#ddd6fe" font-size="9.5" font-family="monospace">${{count}}</text>`;
     }}
   }}
 
@@ -2173,7 +2638,7 @@ function renderSwarmGraph(snap) {{
 
 function renderDagGraph(snap) {{
   const svg = document.getElementById('graph');
-  svg.setAttribute('viewBox', '0 0 960 620');
+  setBaseViewBox(0, 0, 960, 620);
   const roomIds = Array.from(new Set([...(STATE.rooms || []).map(r => r.room_id), ...Object.keys(snap.rooms)]));
   document.getElementById('roomBar').innerHTML = roomIds.map(rid =>
     `<button onclick="openSwarmRoom('${{esc(rid)}}')">Inspect Swarm: ${{esc(rid)}} →</button>`
@@ -2493,19 +2958,41 @@ function renderInspector(snap) {{
     const p = r && r.peers[SELECTED_ENTITY.name];
     if (!p) {{ box.innerHTML = `<h3>Peer</h3><div style="color:var(--muted)">Not active at event #${{CURSOR}}.</div>`; return; }}
     const prov = inferProviderClient(p.model, p.provider);
+    const lName = r.peerOrder.find(nm => r.peers[nm]?.leader) || r.peerOrder[0];
+    let pDepth = 0, cur = p.name;
+    const seenD = new Set([cur]);
+    while (cur && cur !== lName && pDepth <= r.peerOrder.length) {{
+      const par = r.peers[cur]?.spawnedBy;
+      if (!par || seenD.has(par)) {{ pDepth += 1; break; }}
+      seenD.add(par);
+      pDepth += 1;
+      cur = par;
+    }}
+    const forumSrc = (snap.forum?.agents?.length > 0 || CURSOR < (STATE.events || []).length)
+      ? snap.forum
+      : (STATE.forum || snap.forum);
+    const reg = (forumSrc?.agents || []).find(a => a.username === p.name);
+    const canInteract = LIVE_MODE && (CONTROL_URL || MESSAGE_URL) && p.status !== 'removed';
+    const canRemoveNow = LIVE_MODE && CONTROL_URL && STATE.status === 'running' && p.status !== 'removed';
     box.innerHTML = `
       <h3>Peer · ${{esc(p.name)}}</h3>
       <div class="kv">
         <div class="k">Status</div><div class="v">${{esc(p.status)}}</div>
+        <div class="k">Depth</div><div class="v">${{pDepth === 0 ? '0 (root)' : String(pDepth)}}</div>
         ${{prov ? `<div class="k">Provider</div><div class="v">${{esc(PROVIDER_LABELS[prov] || prov)}}</div>` : ''}}
         ${{p.model ? `<div class="k">Model</div><div class="v">${{esc(p.model)}}</div>` : ''}}
         <div class="k">Agent</div><div class="v">${{esc(p.agent || 'default')}}</div>
         <div class="k">Service</div><div class="v">${{esc(p.service || p.name)}}</div>
         <div class="k">Role</div><div class="v">${{p.leader ? 'leader' : (p.dynamic ? 'spawned peer' : 'initial peer')}}</div>
         ${{p.spawnedBy ? `<div class="k">Spawned By</div><div class="v">${{esc(p.spawnedBy)}}</div>` : ''}}
+        ${{reg?.focus ? `<div class="k">Forum Focus</div><div class="v">${{esc(reg.focus)}}</div>` : ''}}
         ${{p.removedBy ? `<div class="k">Removed By</div><div class="v">${{esc(p.removedBy)}} (${{esc(p.removeReason)}})</div>` : ''}}
         ${{p.doneSummary ? `<div class="k">Done Summary</div><div class="v">${{esc(p.doneSummary)}}</div>` : ''}}
       </div>
+      ${{canInteract ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+        <button class="active" onclick="focusSteerPeer('${{esc(p.name)}}')">Steer @${{esc(p.name)}}</button>
+        ${{canRemoveNow ? `<button style="border-color:rgba(239,68,68,.5);color:#fca5a5" onclick="removeLivePeer('${{esc(p.name)}}')">Remove</button>` : ''}}
+      </div>` : ''}}
     `;
     return;
   }}
@@ -2544,10 +3031,10 @@ function renderFeed(scrollIntoView = false) {{
   READER_STORE = [];
   const items = [];
   events.forEach((ev, idx) => {{
-    if (FEED_FILTER === 'message' && !['message', 'user_message', 'user_reply'].includes(ev.kind)) return;
+    if (FEED_FILTER === 'message' && !['message', 'user_message', 'user_reply', 'forum_post', 'forum_like'].includes(ev.kind)) return;
     if (FEED_FILTER === 'ledger' && !['ledger_entry', 'file_shared'].includes(ev.kind)) return;
     if (FEED_FILTER === 'tools' && ev.kind !== 'tool_activity') return;
-    if (FEED_FILTER === 'membership' && !['peer_joined', 'peer_removed', 'peer_done'].includes(ev.kind)) return;
+    if (FEED_FILTER === 'membership' && !['peer_joined', 'peer_removed', 'peer_done', 'agent_registered'].includes(ev.kind)) return;
     if (FEED_FILTER === 'node' && !['node_started', 'node_finished', 'artifact_handoff'].includes(ev.kind)) return;
 
     const stepNum = idx + 1;
@@ -2570,6 +3057,22 @@ function renderFeed(scrollIntoView = false) {{
       const tag = ev.data?.tag && ev.data.tag !== 'message' ? ` <span class="lref">${{esc(ev.data.tag)}}</span>` : '';
       body = `<div><strong>${{esc(ev.actor)}}</strong> → <em>${{esc(ev.target || 'all')}}</em>${{tag}}</div>` +
         makeMdPreview(ev.data?.body || '', `${{ev.actor || 'peer'}} → ${{ev.target || 'all'}}`, `Event #${{stepNum}} · ${{shortTs(ev.ts)}} · ${{ev.data?.tag || 'message'}}`);
+    }} else if (ev.kind === 'forum_post') {{
+      const d = ev.data || {{}};
+      const tid = d.topic_id || 1;
+      const ttitle = d.topic_title || `Topic #${{tid}}`;
+      const replyPart = d.reply_to_username ? ` replied to <em>@${{esc(d.reply_to_username)}}</em> in` : ' opened';
+      const tagsHtml = (d.tags || []).map(t => `<span class="lref">${{esc(t)}}</span>`).join(' ');
+      body = `<div><strong>${{esc(d.username || ev.actor || 'peer')}}</strong>${{replyPart}} <strong>#${{esc(tid)}} ${{esc(ttitle)}}</strong> ${{tagsHtml}}</div>` +
+        makeMdPreview(d.raw || '', `Forum #${{tid}} · ${{ttitle}}`, `by ${{d.username || ev.actor || 'peer'}} · post #${{d.post_number || 1}} · ${{shortTs(ev.ts)}}`);
+    }} else if (ev.kind === 'forum_like') {{
+      compact = true;
+      const d = ev.data || {{}};
+      body = `<strong>${{esc(ev.actor || 'peer')}}</strong> ♥ endorsed post #${{esc(d.post_id || '?')}} by <strong>${{esc(ev.target || 'peer')}}</strong> (Topic #${{esc(d.topic_id || '?')}})`;
+    }} else if (ev.kind === 'agent_registered') {{
+      compact = true;
+      const d = ev.data || {{}};
+      body = `<strong>${{esc(d.username || ev.peer || ev.actor || 'peer')}}</strong> [${{esc(d.status || 'active')}}]${{d.depth ? ` (depth ${{esc(d.depth)}})` : ''}}: ${{esc(d.focus || 'registered')}}`;
     }} else if (ev.kind === 'ledger_entry') {{
       const d = ev.data || {{}};
       const kind = String(d.kind || 'hypothesis');
@@ -2650,17 +3153,422 @@ function renderFeed(scrollIntoView = false) {{
   }}
 }}
 
-function render(scrollFeed = false) {{
+let LAST_TARGET_SIG = '';
+let LAST_AGENT_SIG = '';
+let LIVE_TOAST_TIMER = null;
+
+function showLiveToast(msg, isErr = false) {{
+  const el = document.getElementById('liveToast');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('err', Boolean(isErr));
+  if (LIVE_TOAST_TIMER) clearTimeout(LIVE_TOAST_TIMER);
+  if (msg) {{
+    LIVE_TOAST_TIMER = setTimeout(() => {{ el.textContent = ''; }}, 4500);
+  }}
+}}
+
+async function refreshStateNow(forceForum = false) {{
+  if (!STATE_URL) return;
+  try {{
+    const res = await fetch(STATE_URL, {{ cache: 'no-store' }});
+    if (!res.ok) return;
+    const next = await res.json();
+    const prevLen = (STATE.events || []).length;
+    const nextLen = (next.events || []).length;
+    STATE = next;
+    if (PINNED_END || CURSOR === prevLen) CURSOR = nextLen;
+    if (!SELECTED_ROOM && STATE.rooms && STATE.rooms.length > 0) {{
+      SELECTED_ROOM = STATE.rooms[0].room_id;
+    }}
+    render(nextLen > prevLen, forceForum);
+  }} catch (_err) {{}}
+}}
+
+function renderForumView(snap, force = false) {{
+  const bodyEl = document.getElementById('forumBody');
+  const metaEl = document.getElementById('forumMeta');
+  if (!bodyEl) return;
+  // Don't blow away active human typing during 1s background polls
+  if (!force && bodyEl.contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {{
+    return;
+  }}
+
+  const useLiveForum = (snap.forum?.topics?.length > 0 || snap.forum?.agents?.length > 0 || CURSOR < (STATE.events || []).length);
+  const f = useLiveForum ? snap.forum : (STATE.forum || snap.forum || {{ agents: [], topics: [] }});
+
+  // Merge registered forum agents with live room peers so even pre-v0.4 runs display peer directory
+  const agentMap = new Map();
+  for (const r of Object.values(snap.rooms || {{}})) {{
+    for (const name of (r.peerOrder || [])) {{
+      const p = r.peers[name];
+      if (!p) continue;
+      agentMap.set(name, {{
+        username: name,
+        model: p.model || p.agent || '',
+        status: p.status || 'active',
+        focus: p.doneSummary || (p.leader ? 'Room leader' : (p.spawnedBy ? `Spawned by ${{p.spawnedBy}}` : 'Peer')),
+        spawned_by: p.spawnedBy || null,
+      }});
+    }}
+  }}
+  for (const ag of (f.agents || [])) {{
+    const prev = agentMap.get(ag.username) || {{}};
+    agentMap.set(ag.username, {{ ...prev, ...ag }});
+  }}
+  const agents = Array.from(agentMap.values());
+  const topics = (f.topics || []).slice().sort((a, b) => Number(b.id) - Number(a.id));
+  const totalPosts = topics.reduce((acc, t) => acc + (t.posts || []).length, 0);
+  if (metaEl) {{
+    metaEl.textContent = `${{agents.length}} peer${{agents.length === 1 ? '' : 's'}} · ${{topics.length}} topic${{topics.length === 1 ? '' : 's'}} · ${{totalPosts}} post${{totalPosts === 1 ? '' : 's'}}`;
+  }}
+
+  const canPost = LIVE_MODE && Boolean(FORUM_URL);
+  const dirHtml = agents.length > 0
+    ? `<div>
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:8px;font-weight:700">Peer Directory (${{agents.length}})</div>
+        <div class="forum-dir">${{agents.map(a => {{
+          const st = String(a.status || 'active');
+          const stCls = st === 'done' ? 'succeeded' : st === 'removed' || st === 'failed' ? 'failed' : 'running';
+          return `
+            <div class="agent-card">
+              <div class="ag-top">
+                <strong>@${{esc(a.username)}}</strong>
+                <span class="pill ${{stCls}}">${{esc(st)}}</span>
+              </div>
+              <div style="font-size:11px;color:var(--muted);font-family:monospace;margin-bottom:4px">
+                ${{esc(shortModel(a.model) || 'peer')}}${{a.depth ? ` · depth ${{esc(a.depth)}}` : ''}}${{a.spawned_by ? ` · ↑${{esc(a.spawned_by)}}` : ''}}
+              </div>
+              <div class="ag-focus">${{esc(a.focus || 'Active in swarm')}}</div>
+              ${{canPost ? `<div style="margin-top:6px"><button onclick="focusSteerPeer('${{esc(a.username)}}')" style="padding:2px 7px;font-size:11px">Steer @${{esc(a.username)}}</button></div>` : ''}}
+            </div>
+          `;
+        }}).join('')}}</div>
+      </div>`
+    : '';
+
+  const composeHtml = canPost
+    ? `<div class="forum-compose">
+        <div style="font-size:11.5px;font-weight:700;color:#e9d5ff">Open a New Forum Topic (broadcast to swarm)</div>
+        <input id="forumNewTitle" placeholder="Topic title (e.g. Try depth-2 sub-swarms on orbit-symmetric seeds)" />
+        <textarea id="forumNewBody" rows="2" placeholder="Write Markdown / LaTeX or @mention any peer (e.g. @lead @verifier)..."></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:6px">
+          <button class="active" onclick="submitForumTopic()">Post Topic</button>
+        </div>
+      </div>`
+    : '';
+
+  const topicsHtml = topics.length === 0
+    ? `<div class="empty">No Forum topics yet. Agents use <code>forum_post</code> to open threads, reply to peers, and upvote findings — and operators can post above.</div>`
+    : topics.map(t => {{
+        const tagsHtml = (t.tags || []).map(tag => `<span class="lref">${{esc(tag)}}</span>`).join(' ');
+        const postsHtml = (t.posts || []).map(p => {{
+          const isReply = Number(p.post_number || 1) > 1;
+          const likes = Array.isArray(p.likes) ? p.likes : [];
+          const replyLbl = p.reply_to_username ? ` → <em>@${{esc(p.reply_to_username)}}</em>` : '';
+          return `
+            <div class="forum-post${{isReply ? ' reply' : ''}}">
+              <div class="forum-post-head">
+                <span><strong>@${{esc(p.username || 'peer')}}</strong>${{replyLbl}} · #${{esc(p.post_number || 1)}} · ${{shortTs(p.created_at)}}</span>
+                ${{canPost
+                  ? `<button onclick="likeForumPost(${{Number(p.id)}})" style="padding:1px 7px;font-size:11px">♥ ${{likes.length}}</button>`
+                  : `<span style="color:#f472b6">♥ ${{likes.length}}</span>`}}
+              </div>
+              ${{renderMarkdown(p.raw || '')}}
+            </div>
+          `;
+        }}).join('');
+        const replyForm = canPost
+          ? `<div style="display:flex;gap:6px;margin-top:10px">
+              <input id="forumReply_${{Number(t.id)}}" placeholder="Reply to topic #${{Number(t.id)}} (use @peer to notify)..." style="flex:1;background:#0c1220;border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 9px;font-size:12px" onkeydown="if(event.key==='Enter'){{event.preventDefault();submitForumReply(${{Number(t.id)}});}}" />
+              <button class="active" onclick="submitForumReply(${{Number(t.id)}})">Reply</button>
+            </div>`
+          : '';
+        return `
+          <div class="forum-topic">
+            <h4>
+              <span><span class="lid">#${{esc(t.id)}}</span> ${{esc(t.title || '')}} ${{tagsHtml}}</span>
+              <span class="ev-time">by @${{esc(t.created_by || 'peer')}} · ${{(t.posts || []).length}} post${{(t.posts || []).length === 1 ? '' : 's'}}</span>
+            </h4>
+            ${{postsHtml}}
+            ${{replyForm}}
+          </div>
+        `;
+      }}).join('');
+
+  bodyEl.innerHTML = `<div class="forum-wrap">${{dirHtml}}${{composeHtml}}${{topicsHtml}}</div>`;
+  typesetAllMath(bodyEl);
+}}
+
+async function submitForumTopic() {{
+  if (!FORUM_URL) return;
+  const titleEl = document.getElementById('forumNewTitle');
+  const bodyEl = document.getElementById('forumNewBody');
+  const title = (titleEl?.value || '').trim();
+  const body = (bodyEl?.value || '').trim();
+  if (!body) {{ showLiveToast('Enter a topic message first.', true); return; }}
+  try {{
+    const res = await fetch(FORUM_URL.replace(/(\\?.*)?$/, '/topics$1'), {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ username: 'operator', title: title || body.slice(0, 72), body }}),
+    }});
+    if (!res.ok) throw new Error(await res.text());
+    if (titleEl) titleEl.value = '';
+    if (bodyEl) bodyEl.value = '';
+    showLiveToast('Posted Forum topic ✓');
+    await refreshStateNow(true);
+  }} catch (err) {{
+    showLiveToast(`Forum post failed: ${{err.message || err}}`, true);
+  }}
+}}
+
+async function submitForumReply(topicId) {{
+  if (!FORUM_URL) return;
+  const inp = document.getElementById(`forumReply_${{topicId}}`);
+  const body = (inp?.value || '').trim();
+  if (!body) return;
+  try {{
+    const res = await fetch(FORUM_URL.replace(/(\\?.*)?$/, '/topics$1'), {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ username: 'operator', topic_id: topicId, body }}),
+    }});
+    if (!res.ok) throw new Error(await res.text());
+    if (inp) inp.value = '';
+    showLiveToast(`Replied to Topic #${{topicId}} ✓`);
+    await refreshStateNow(true);
+  }} catch (err) {{
+    showLiveToast(`Reply failed: ${{err.message || err}}`, true);
+  }}
+}}
+
+async function likeForumPost(postId) {{
+  if (!FORUM_URL) return;
+  try {{
+    const res = await fetch(FORUM_URL.replace(/(\\?.*)?$/, `/posts/${{postId}}/like$1`), {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ username: 'operator' }}),
+    }});
+    if (!res.ok) throw new Error(await res.text());
+    await refreshStateNow(true);
+  }} catch (err) {{
+    showLiveToast(`Like failed: ${{err.message || err}}`, true);
+  }}
+}}
+
+function renderLiveBar(snap) {{
+  const bar = document.getElementById('liveBar');
+  if (!bar) return;
+  if (!LIVE_MODE || (!CONTROL_URL && !MESSAGE_URL)) {{
+    bar.style.display = 'none';
+    return;
+  }}
+  bar.style.display = 'flex';
+
+  const status = String(STATE.status || 'running').toLowerCase();
+  const isRunning = status === 'running';
+  const isCancelled = status === 'cancelled';
+  const lbl = document.getElementById('liveModeLbl');
+  const inp = document.getElementById('steerInput');
+  const sendBtn = document.getElementById('btnSendSteer');
+  const spawnBtn = document.getElementById('btnToggleSpawn');
+  const stopBtn = document.getElementById('btnStopSwarm');
+  const targetSel = document.getElementById('steerTarget');
+  const agentSel = document.getElementById('spawnAgent');
+
+  if (lbl) {{
+    lbl.textContent = isRunning ? '● Steer Live' : (isCancelled ? 'Stopped' : 'Next Turn');
+    lbl.style.color = isRunning ? '#7dd3fc' : (isCancelled ? '#fca5a5' : '#86efac');
+  }}
+  if (inp) {{
+    inp.disabled = isCancelled;
+    inp.placeholder = isRunning
+      ? 'Steer @all or a selected peer live...'
+      : (isCancelled ? 'Session stopped — start a new swarm from All Swarms' : 'Send follow-up prompt to launch next turn...');
+  }}
+  if (sendBtn) {{
+    sendBtn.disabled = isCancelled;
+    sendBtn.textContent = isRunning ? 'Steer' : 'Send Turn';
+  }}
+  if (spawnBtn) spawnBtn.style.display = (isRunning && CONTROL_URL) ? 'inline-block' : 'none';
+  if (stopBtn) stopBtn.style.display = (isRunning && STOP_URL) ? 'inline-block' : 'none';
+  if (!isRunning) toggleSpawnDrawer(false);
+
+  // Sync recipient dropdown without clobbering current selection
+  if (targetSel) {{
+    const roomPeers = [];
+    for (const r of Object.values(snap.rooms || {{}})) {{
+      for (const name of (r.peerOrder || [])) {{
+        if (r.peers[name]?.status !== 'removed' && !roomPeers.includes(name)) roomPeers.push(name);
+      }}
+    }}
+    const opts = isRunning
+      ? ['all', ...roomPeers.filter(p => p !== 'all')]
+      : ['lead', ...roomPeers.filter(p => p !== 'lead')];
+    const sig = `${{isRunning ? 'R' : 'I'}}:${{opts.join(',')}}`;
+    if (sig !== LAST_TARGET_SIG) {{
+      const prev = targetSel.value;
+      targetSel.innerHTML = opts.map(o => `<option value="${{esc(o)}}">${{o === 'all' ? '@all (broadcast)' : '@' + esc(o)}}</option>`).join('');
+      if (prev && opts.includes(prev)) targetSel.value = prev;
+      LAST_TARGET_SIG = sig;
+    }}
+  }}
+
+  // Sync agent dropdown in Spawn drawer
+  if (agentSel) {{
+    const av = STATE.available_agents || [];
+    const sig = av.map(a => a.key).join(',');
+    if (sig !== LAST_AGENT_SIG) {{
+      agentSel.innerHTML = av.length > 0
+        ? av.map(a => `<option value="${{esc(a.key)}}">${{esc(a.key)}} (${{esc(shortModel(a.model))}})</option>`).join('')
+        : `<option value="">default agent</option>`;
+      LAST_AGENT_SIG = sig;
+    }}
+  }}
+}}
+
+function toggleSpawnDrawer(force) {{
+  const d = document.getElementById('spawnDrawer');
+  if (!d) return;
+  const open = force !== undefined ? Boolean(force) : !d.classList.contains('open');
+  d.classList.toggle('open', open);
+  if (open) {{
+    const nameEl = document.getElementById('spawnName');
+    if (nameEl) nameEl.focus();
+  }}
+}}
+
+function focusSteerPeer(name) {{
+  const sel = document.getElementById('steerTarget');
+  const inp = document.getElementById('steerInput');
+  if (sel && name) {{
+    if (!Array.from(sel.options).some(o => o.value === name)) {{
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = '@' + name;
+      sel.appendChild(opt);
+    }}
+    sel.value = name;
+  }}
+  if (inp) {{
+    inp.focus();
+    inp.scrollIntoView({{ block: 'nearest' }});
+  }}
+}}
+
+async function sendLiveMessage() {{
+  const inp = document.getElementById('steerInput');
+  const sel = document.getElementById('steerTarget');
+  const btn = document.getElementById('btnSendSteer');
+  const body = (inp?.value || '').trim();
+  const target = sel?.value || 'lead';
+  if (!body) return;
+  const isRunning = String(STATE.status || '').toLowerCase() === 'running';
+  if (btn) btn.disabled = true;
+  try {{
+    if (isRunning && CONTROL_URL) {{
+      const res = await fetch(CONTROL_URL, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ op: 'steer', target, body }}),
+      }});
+      if (!res.ok) throw new Error(await res.text());
+      inp.value = '';
+      showLiveToast(`Steered @${{target}} live ✓`);
+    }} else if (MESSAGE_URL) {{
+      const res = await fetch(MESSAGE_URL, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ message: body, target: target === 'all' ? 'lead' : target }}),
+      }});
+      if (!res.ok) throw new Error(await res.text());
+      const out = await res.json();
+      inp.value = '';
+      showLiveToast(out.action === 'new_turn' ? 'Launched next turn on Modal ✓' : `Delivered to @${{target}} ✓`);
+    }}
+    await refreshStateNow();
+  }} catch (err) {{
+    showLiveToast(`Send failed: ${{err.message || err}}`, true);
+  }} finally {{
+    if (btn) btn.disabled = false;
+  }}
+}}
+
+async function submitSpawnPeer() {{
+  if (!CONTROL_URL) return;
+  const nameEl = document.getElementById('spawnName');
+  const agentEl = document.getElementById('spawnAgent');
+  const promptEl = document.getElementById('spawnPrompt');
+  const peer = (nameEl?.value || '').trim();
+  const agent = (agentEl?.value || '').trim() || null;
+  const prompt = (promptEl?.value || '').trim();
+  if (!peer || !prompt) {{
+    showLiveToast('Provide both a peer slug and an assignment prompt.', true);
+    return;
+  }}
+  try {{
+    const res = await fetch(CONTROL_URL, {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ op: 'spawn', peer, agent, prompt }}),
+    }});
+    if (!res.ok) throw new Error(await res.text());
+    if (nameEl) nameEl.value = '';
+    if (promptEl) promptEl.value = '';
+    toggleSpawnDrawer(false);
+    showLiveToast(`Spawning @${{peer}} sandbox...`);
+    await refreshStateNow();
+  }} catch (err) {{
+    showLiveToast(`Spawn failed: ${{err.message || err}}`, true);
+  }}
+}}
+
+async function removeLivePeer(name) {{
+  if (!CONTROL_URL || !name) return;
+  try {{
+    const res = await fetch(CONTROL_URL, {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ op: 'remove', peer: name, reason: 'removed by operator from UI' }}),
+    }});
+    if (!res.ok) throw new Error(await res.text());
+    showLiveToast(`Removal queued for @${{name}}`);
+    await refreshStateNow();
+  }} catch (err) {{
+    showLiveToast(`Remove failed: ${{err.message || err}}`, true);
+  }}
+}}
+
+async function stopLiveSwarm() {{
+  if (!STOP_URL) return;
+  if (!window.confirm('Stop this live swarm session? Active sandboxes will be cancelled.')) return;
+  try {{
+    const res = await fetch(STOP_URL, {{ method: 'POST' }});
+    if (!res.ok) throw new Error(await res.text());
+    showLiveToast('Swarm stop requested');
+    await refreshStateNow();
+  }} catch (err) {{
+    showLiveToast(`Stop failed: ${{err.message || err}}`, true);
+  }}
+}}
+
+function render(scrollFeed = false, forceForum = false) {{
   const snap = replayAtCursor(STATE.events || []);
   renderHeader(snap);
+  const forumPanel = document.getElementById('forumPanel');
   const yamlPanel = document.getElementById('yamlPanel');
   const ledgerPanel = document.getElementById('ledgerPanel');
   const outputsPanel = document.getElementById('outputsPanel');
+  if (forumPanel) forumPanel.classList.toggle('open', CURRENT_VIEW === 'forum');
   yamlPanel.classList.toggle('open', CURRENT_VIEW === 'yaml');
   ledgerPanel.classList.toggle('open', CURRENT_VIEW === 'ledger');
   outputsPanel.classList.toggle('open', CURRENT_VIEW === 'outputs');
 
-  if (CURRENT_VIEW === 'yaml') {{
+  if (CURRENT_VIEW === 'forum') {{
+    renderForumView(snap, forceForum);
+  }} else if (CURRENT_VIEW === 'yaml') {{
     renderYamlView();
   }} else if (CURRENT_VIEW === 'ledger') {{
     renderLedgerView(snap);
@@ -2672,17 +3580,22 @@ function render(scrollFeed = false) {{
   }}
   renderInspector(snap);
   renderFeed(scrollFeed);
+  renderLiveBar(snap);
   typesetAllMath();
 }}
 
 document.addEventListener('keydown', (e) => {{
   if (e.key === 'Escape' && READER_STATE) {{ closeReader(); return; }}
-  if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
   if (e.key === 'ArrowRight') {{ e.preventDefault(); stepBy(1); }}
   else if (e.key === 'ArrowLeft') {{ e.preventDefault(); stepBy(-1); }}
   else if (e.key === ' ') {{ e.preventDefault(); togglePlay(); }}
+  else if (CURRENT_VIEW === 'graph' && (e.key === '+' || e.key === '=')) {{ e.preventDefault(); zoomBy(1 / 1.25); }}
+  else if (CURRENT_VIEW === 'graph' && e.key === '-') {{ e.preventDefault(); zoomBy(1.25); }}
+  else if (CURRENT_VIEW === 'graph' && e.key === '0') {{ e.preventDefault(); resetZoom(); }}
 }});
 
+initGraphPanZoom();
 render(true);
 
 if (LIVE_MODE) {{
@@ -2695,12 +3608,19 @@ if (LIVE_MODE) {{
       const nextLen = (next.events || []).length;
       const prevArtSig = (STATE.artifacts || []).map(a => `${{a.name}}:${{a.size}}`).join(',');
       const nextArtSig = (next.artifacts || []).map(a => `${{a.name}}:${{a.size}}`).join(',');
+      const forumSig = (f) => {{
+        const ts = (f && f.topics) || [];
+        const posts = ts.reduce((a, t) => a + (t.posts || []).length, 0);
+        const likes = ts.reduce((a, t) => a + (t.posts || []).reduce((b, p) => b + (p.likes || []).length, 0), 0);
+        return `${{((f && f.agents) || []).length}}:${{ts.length}}:${{posts}}:${{likes}}`;
+      }};
       const changed = (
         nextLen !== prevLen ||
         next.status !== STATE.status ||
         next.total_cost_usd !== STATE.total_cost_usd ||
         next.workflow_yaml !== STATE.workflow_yaml ||
         (next.ledger || []).length !== (STATE.ledger || []).length ||
+        forumSig(next.forum) !== forumSig(STATE.forum) ||
         nextArtSig !== prevArtSig
       );
       if (!changed) return;

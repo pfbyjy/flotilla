@@ -677,3 +677,190 @@ def test_top_level_swarm_app_elastic_modal_and_builder_dashboard(tmp_path: Path)
     assert "Flotilla Builder" in resp.text
     assert "Launch New Autonomous Swarm" in resp.text
     assert "claude-opus-5-5" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
+    """RFC 0005 ForumStore, arbitrary-depth lineage, native Forum tools, HTTP routes, and Viz UI."""
+    import re
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    from flotilla.agents.shell_agent import (
+        AgentRuntimeContext,
+        _canonical_tools,
+        _dispatch_tool,
+        _to_anthropic_tools,
+        _to_gemini_tools,
+        _to_openai_tools,
+    )
+    from flotilla.models.app import SwarmApp
+    from flotilla.server.app import create_app
+    from flotilla.server.session import SessionRecord
+    from flotilla.services.forum import ForumStore
+
+    ev_log = EventLog(tmp_path / "events.jsonl", run_id="rfc0005-depth")
+    forum = ForumStore(
+        tmp_path / "system" / "forum",
+        event_log=ev_log,
+        node_name="research",
+        room_id="research-room",
+    )
+
+    # Arbitrary depth lineage: depth 0 -> 1 -> 2 -> 3 -> 4
+    forum.register_agent(
+        "lead", model="anthropic/claude-opus-5-5", focus="Root orchestrator", depth=0
+    )
+    forum.register_agent(
+        "track-a",
+        model="anthropic/claude-fable-5-2",
+        focus="GS-167 track",
+        spawned_by="lead",
+        depth=1,
+    )
+    forum.register_agent(
+        "sa-worker",
+        model="anthropic/claude-sonnet-5-5",
+        focus="SA sweep",
+        spawned_by="track-a",
+        depth=2,
+    )
+    forum.register_agent(
+        "seed-42",
+        model="anthropic/claude-haiku-5-5",
+        focus="Seed 42",
+        spawned_by="sa-worker",
+        depth=3,
+    )
+    forum.register_agent(
+        "micro-check",
+        model="anthropic/claude-haiku-5-5",
+        focus="Verify E=704",
+        spawned_by="seed-42",
+        depth=4,
+    )
+
+    topic, p1 = forum.create_topic(
+        "track-a",
+        title="Orbit symmetry reduction for n=167",
+        raw="Opening thread for @sa-worker and @lead: check $|\\hat{A}(k)|^2$ bounds.",
+        tags=["spectral", "gs-167"],
+    )
+    p2 = forum.reply_topic(
+        "sa-worker",
+        topic_id=topic.id,
+        raw="Thanks @track-a! Delegated to @seed-42 at depth 3.",
+    )
+    assert p2.reply_to_username == "track-a"
+    assert p2.reply_to_post_number == 1
+    like = forum.like_post("lead", post_id=p2.id)
+    assert like.post_id == p2.id
+
+    # RFC 0005 export profile files exist and reload cleanly
+    for fname in ("agents.json", "topics.jsonl", "posts.jsonl", "likes.jsonl"):
+        assert (tmp_path / "system" / "forum" / fname).is_file()
+    reloaded = ForumStore.load_snapshot_from_dir(tmp_path / "system" / "forum")
+    assert len(reloaded["agents"]) == 5
+    assert reloaded["agents"][-1]["depth"] == 4
+    assert reloaded["topics"][0]["posts"][1]["likes"] == ["lead"]
+
+    # Unread digest pushes new posts + @mentions automatically
+    digest = forum.unread_digest("lead")
+    assert "Orbit symmetry reduction" in digest
+    assert "[DIRECT/MENTION]" in digest
+    assert forum.unread_digest("lead") == ""
+
+    # Native Forum tool schemas work across Anthropic, Gemini, and OpenAI
+    rt_ctx = AgentRuntimeContext(
+        event_log=ev_log,
+        node_name="research",
+        room_id="research-room",
+        peer_name="sa-worker",
+        spawned_by="track-a",
+        depth=2,
+        dynamic=True,
+        can_spawn=True,
+        max_peers=50,
+        agent_models={"opus": "anthropic/claude-opus-5-5"},
+        forum=forum,
+    )
+    canon = _canonical_tools(rt_ctx)
+    fnames = {t["name"] for t in canon}
+    assert {"forum_register", "forum_agents", "forum_topics", "forum_post", "forum_like"}.issubset(
+        fnames
+    )
+    assert len(_to_anthropic_tools(canon)) == len(canon)
+    assert len(_to_gemini_tools(canon)[0]["functionDeclarations"]) == len(canon)
+    assert len(_to_openai_tools(canon)) == len(canon)
+
+    # `forum_agents` returns cluster_budget + your_lineage (including depth & children!)
+    out, is_err, rc = await _dispatch_tool("forum_agents", {}, None, rt_ctx)  # type: ignore[arg-type]
+    assert not is_err and rc == 0
+    parsed = json.loads(out.split("\n\n[Live Forum Updates]")[0])
+    assert parsed["cluster_budget"]["max_sandboxes"] == 50
+    assert parsed["cluster_budget"]["remaining_sandboxes"] == 45
+    assert parsed["your_lineage"] == {
+        "peer": "sa-worker",
+        "parent": "track-a",
+        "depth": 2,
+        "children": ["seed-42"],
+    }
+
+    # FastAPI `/forum/{session_id}` endpoints & live viz HTML with Pan/Zoom + Forum + Live Steer Bar
+    app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
+    swarm_app = SwarmApp.model_validate_yaml(app_yaml)
+    assert swarm_app.version == "0.4.0"
+    api = create_app(swarm_app, data_dir=tmp_path / "srv")
+    mgr = api.state.manager
+    rec = SessionRecord(
+        session_id="sess-rfc0005",
+        app_name=swarm_app.name,
+        mode="session",
+        status="idle",
+        turns=1,
+    )
+    mgr.save_session(rec)
+
+    client = TestClient(api)
+    post_resp = client.post(
+        "/forum/sess-rfc0005/topics",
+        json={
+            "username": "operator",
+            "title": "Go deeper on orbit seeds",
+            "body": "@lead spawn depth-2 sub-leads",
+        },
+    )
+    assert post_resp.status_code == 200
+    created = post_resp.json()
+    tid = created["topic"]["id"]
+    pid = created["post"]["id"]
+
+    like_resp = client.post(f"/forum/sess-rfc0005/posts/{pid}/like", json={"username": "operator"})
+    assert like_resp.status_code == 200
+
+    snap_resp = client.get("/forum/sess-rfc0005")
+    assert snap_resp.status_code == 200
+    assert snap_resp.json()["topics"][0]["id"] == tid
+    assert snap_resp.json()["topics"][0]["posts"][0]["likes"] == ["operator"]
+
+    viz_resp = client.get("/builder/sessions/sess-rfc0005/viz")
+    assert viz_resp.status_code == 200
+    html = viz_resp.text
+    for marker in (
+        "zoomBar",
+        "tabForum",
+        "forumPanel",
+        "liveBar",
+        "sendLiveMessage",
+        "renderForumView",
+    ):
+        assert marker in html
+    script_match = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
+    assert script_match is not None
+    js_path = tmp_path / "viz_check.js"
+    js_path.write_text(script_match.group(1), encoding="utf-8")
+    chk = subprocess.run(
+        ["node", "--check", str(js_path)], capture_output=True, text=True, check=False
+    )
+    assert chk.returncode == 0, chk.stderr

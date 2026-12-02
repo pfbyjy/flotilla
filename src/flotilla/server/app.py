@@ -20,6 +20,7 @@ from flotilla.run import SandboxBackend
 from flotilla.runtime.promote import promote_run_to_eval
 from flotilla.server.session import SessionManager, TurnDispatcher, project_consumer_event
 from flotilla.server.ui import render_builder_dashboard, render_consumer_ui
+from flotilla.services.forum import ForumStore
 from flotilla.settings import FlotillaSettings
 from flotilla.viz.renderer import render_viz_html
 
@@ -296,15 +297,113 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         bkey = _extract_bearer(request, "builder_key") or _extract_bearer(request, "api_key")
         qs = f"?builder_key={bkey}" if bkey else ""
+        cqs = f"?api_key={bkey}" if bkey else ""
         target = Path(rec.latest_run_dir) if rec.latest_run_dir else manager.session_dir(session_id)
         html = render_viz_html(
             target if target.is_dir() else manager.session_dir(session_id),
             live=True,
             state_url=f"/builder/sessions/{session_id}/state{qs}",
             sessions_url=f"/builder{qs}",
+            control_url=f"/builder/sessions/{session_id}/control{qs}",
+            message_url=f"/sessions/{session_id}/messages{cqs}",
+            stop_url=f"/sessions/{session_id}/stop{cqs}",
+            forum_url=f"/forum/{session_id}{qs}",
             state=state,
         )
         return HTMLResponse(html)
+
+    def _session_forum_store(session_id: str) -> ForumStore:
+        rec = manager.load_session(session_id)
+        sdir = manager.session_dir(session_id)
+        # Prefer the active turn's step forum dir if present, else session-level system/forum
+        target = Path(rec.latest_run_dir) if rec.latest_run_dir else sdir
+        if target.is_dir():
+            for cand in sorted(target.glob("trials/*/step_artifacts/*/system/forum")):
+                if cand.is_dir():
+                    return ForumStore(cand, event_log=manager._event_log(session_id))
+        return ForumStore(sdir / "system" / "forum", event_log=manager._event_log(session_id))
+
+    @api.get("/forum/{session_id}", dependencies=[Depends(_require_builder_auth)])
+    async def get_forum_snapshot(session_id: str) -> dict[str, Any]:
+        try:
+            store = _session_forum_store(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return store.snapshot_dict()
+
+    @api.post("/forum/{session_id}/topics", dependencies=[Depends(_require_builder_auth)])
+    async def post_forum_topic(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rec = manager.load_session(session_id)
+            store = _session_forum_store(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        user = str(payload.get("username") or "operator")
+        body = str(payload.get("body") or payload.get("raw") or "").strip()
+        if not body:
+            raise HTTPException(status_code=422, detail="body is required")
+        tid = payload.get("topic_id")
+        if tid is not None:
+            try:
+                post = store.reply_topic(
+                    user,
+                    topic_id=int(tid),
+                    raw=body,
+                    reply_to_post_number=(
+                        int(payload["reply_to_post_number"])
+                        if payload.get("reply_to_post_number") is not None
+                        else None
+                    ),
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if rec.status == "running":
+                await manager.send_builder_control(
+                    session_id,
+                    ControlMessage(
+                        op="steer",
+                        actor=user,
+                        target="all",
+                        body=f"[Forum Reply on Topic #{int(tid)}] {body}",
+                    ),
+                )
+            manager.dispatcher.commit_storage()
+            return {"ok": True, "post": post.model_dump(mode="json")}
+        title = str(payload.get("title") or body.splitlines()[0][:80]).strip()
+        tags = [str(t) for t in (payload.get("tags") or []) if t]
+        topic, post = store.create_topic(user, title=title, raw=body, tags=tags)
+        if rec.status == "running":
+            await manager.send_builder_control(
+                session_id,
+                ControlMessage(
+                    op="steer",
+                    actor=user,
+                    target="all",
+                    body=f"[New Forum Topic #{topic.id}: {topic.title}] {body}",
+                ),
+            )
+        manager.dispatcher.commit_storage()
+        return {
+            "ok": True,
+            "topic": topic.model_dump(mode="json"),
+            "post": post.model_dump(mode="json"),
+        }
+
+    @api.post(
+        "/forum/{session_id}/posts/{post_id}/like", dependencies=[Depends(_require_builder_auth)]
+    )
+    async def like_forum_post(
+        session_id: str, post_id: int, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        try:
+            store = _session_forum_store(session_id)
+            like = store.like_post(
+                str((payload or {}).get("username") or "operator"), post_id=post_id
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        manager.dispatcher.commit_storage()
+        return {"ok": True, "like": like.model_dump(mode="json")}
 
     @api.get("/builder/sessions/{session_id}/events", dependencies=[Depends(_require_builder_auth)])
     async def builder_session_events(

@@ -74,11 +74,15 @@ class AgentRuntimeContext:
     room_id: str | None = None
     peer_name: str | None = None
     is_leader: bool = False
+    spawned_by: str | None = None
+    depth: int = 0
     dynamic: bool = False
     can_spawn: bool = False
     can_remove: bool = False
     max_peers: int = 6
     agent_models: dict[str, str] = field(default_factory=dict)
+    forum: Any | None = None
+    bridge: Any | None = None
 
 
 _ACTIVE_RT_CTX: ContextVar[AgentRuntimeContext | None] = ContextVar(
@@ -182,23 +186,39 @@ def _system_prompt_for(rt_ctx: AgentRuntimeContext | None) -> str:
             "Record concrete hypotheses, lemmas, computational experiments, refutations, and "
             "dead ends in the shared Research Ledger via `record_ledger` so all peers can build "
             "on verified results and avoid dead ends.",
+            "Use the shared Message Board / Forum (`forum_register`, `forum_agents`, `forum_topics`, "
+            "`forum_post`, `forum_like`) to discover what peers are working on, open discussion "
+            "threads, reply directly to other peers' findings or objections (`@peer`), and "
+            "cross-pollinate ideas across tracks — new forum posts, `@mentions`, and live human "
+            "steering messages are pushed to you automatically on tool results.",
             "Write requested deliverables under `/outputs/`.",
         ]
         if rt_ctx.dynamic and rt_ctx.can_spawn:
             models_desc = ", ".join(f"`{k}` ({m})" for k, m in sorted(rt_ctx.agent_models.items()))
+            lineage_note = (
+                f"You are currently at spawn depth {rt_ctx.depth}"
+                + (f" (spawned by `{rt_ctx.spawned_by}`)" if rt_ctx.spawned_by else " (root)")
+                + "."
+            )
             lines.append(
-                f"You have an elastic cloud cluster budget of up to {rt_ctx.max_peers} concurrent "
-                f"independent sandboxes (available agent keys: {models_desc or 'default'}). "
-                "When a problem benefits from parallel exploration, sub-teams, independent model "
-                "families, large-scale computational search, or adversarial falsification, use "
-                "`spawn_peer` or `spawn_peers` (batch) to fan out across parallel sandboxes — "
-                "spawned peers can also spawn their own sub-specialists."
+                f"{lineage_note} You have access to an elastic cloud cluster budget of up to "
+                f"{rt_ctx.max_peers} concurrent independent sandboxes (available agent keys: "
+                f"{models_desc or 'default'}; call `forum_agents` anytime to see remaining free "
+                "sandboxes and live peer lineage). Spawning is recursive to arbitrary depth "
+                "(depth 0 -> 1 -> 2 -> 3 -> ...): whenever your own track splits into distinct "
+                "sub-hypotheses, parameter regimes, proof lemmas, or needs an independent "
+                "verifier/falsifier, use `spawn_peer` or `spawn_peers` (batch) to launch your own "
+                f"depth-{rt_ctx.depth + 1} child sandboxes, coordinate with them via `forum_post` "
+                "(`@peer`), wait for/harvest their results, and prune dead branches."
             )
         if not rt_ctx.is_leader:
             lines.append(
-                "Report your findings, counterexamples, and shared scripts via `record_ledger`, "
-                "`share_file`, and `post_message` (leave `reply_user` to the room leader), then "
-                "call `finish_room` when your sub-investigation is complete."
+                "You are a full autonomous sub-lead, not just a single-script worker: decompose "
+                "complex sub-problems recursively by spawning child peers when valuable, cross-check "
+                "other peers' threads on the Forum (`forum_topics`/`forum_post`/`forum_like`), "
+                "record findings and refutations via `record_ledger`, share code via `share_file`, "
+                "(leave `reply_user` to the root leader), and call `finish_room` once your branch "
+                "and any child peers you spawned have converged."
             )
         return " ".join(lines)
 
@@ -431,6 +451,94 @@ def _canonical_tools(rt_ctx: AgentRuntimeContext | None) -> list[dict[str, Any]]
             },
         ]
     )
+    if rt_ctx.forum is not None:
+        tools.extend(
+            [
+                {
+                    "name": "forum_register",
+                    "description": (
+                        "Register or update your live focus, status, and research topics in the "
+                        "shared Message Board directory so peers can dynamically discover you."
+                    ),
+                    "properties": {
+                        "focus": {
+                            "type": "string",
+                            "description": "Concise summary of what you are actively working on.",
+                        },
+                        "status": {
+                            "type": "string",
+                            "description": "Current status (e.g. 'exploring', 'verifying', 'stuck', 'synthesizing').",
+                        },
+                        "topics": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Short keywords/tags for your area (e.g. ['psd', 'goethals-seidel']).",
+                        },
+                    },
+                    "required": ["focus"],
+                },
+                {
+                    "name": "forum_agents",
+                    "description": "Discover all peers registered on the Message Board, their models, live focus, and status.",
+                    "properties": {},
+                    "required": [],
+                },
+                {
+                    "name": "forum_topics",
+                    "description": (
+                        "Browse open Forum topics (omit `topic_id`) or read all threaded posts and "
+                        "likes in a specific topic (pass `topic_id`)."
+                    ),
+                    "properties": {
+                        "topic_id": {
+                            "type": "integer",
+                            "description": "Optional topic ID to read its full thread.",
+                        },
+                    },
+                    "required": [],
+                },
+                {
+                    "name": "forum_post",
+                    "description": (
+                        "Open a new Forum topic (provide `title` + `body`) OR reply to an existing "
+                        "topic (provide `topic_id` + `body`, optional `reply_to_post_number`). "
+                        "Use `@peer` to mention/notify specific peers directly."
+                    ),
+                    "properties": {
+                        "body": {
+                            "type": "string",
+                            "description": "Post content (Markdown + LaTeX allowed).",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Topic title when starting a new thread.",
+                        },
+                        "topic_id": {
+                            "type": "integer",
+                            "description": "Existing topic ID when replying.",
+                        },
+                        "reply_to_post_number": {
+                            "type": "integer",
+                            "description": "Optional post number within the topic you are replying to.",
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional tags when creating a new topic.",
+                        },
+                    },
+                    "required": ["body"],
+                },
+                {
+                    "name": "forum_like",
+                    "description": "Upvote / endorse a useful post on the Forum by its `post_id`.",
+                    "properties": {
+                        "post_id": {"type": "integer", "description": "Numeric post ID to like."},
+                    },
+                    "required": ["post_id"],
+                },
+            ]
+        )
     return tools
 
 
@@ -581,7 +689,44 @@ def _summarize_tool_call(name: str, args: dict[str, Any]) -> str:
         return f"reply_user: {args.get('file') or str(args.get('body', ''))[:60]}"
     if name == "finish_room":
         return f"finish_room: {str(args.get('summary', 'done'))[:80]}"
+    if name == "forum_register":
+        return f"forum_register [{args.get('status', 'active')}]: {str(args.get('focus', ''))[:80]}"
+    if name == "forum_agents":
+        return "forum_agents (discover peers)"
+    if name == "forum_topics":
+        tid = args.get("topic_id")
+        return f"forum_topics (topic #{tid})" if tid else "forum_topics (list)"
+    if name == "forum_post":
+        if args.get("topic_id"):
+            return f"forum_post → topic #{args['topic_id']}: {str(args.get('body', ''))[:70]}"
+        return f"forum_post [new topic]: {str(args.get('title', ''))[:70]}"
+    if name == "forum_like":
+        return f"forum_like: post #{args.get('post_id', '?')}"
     return f"{name}"
+
+
+def _collect_live_updates(rt_ctx: AgentRuntimeContext | None) -> str:
+    """Gather any unread Forum posts, @mentions, or direct/human steering messages for this peer."""
+    if not rt_ctx or not rt_ctx.peer_name:
+        return ""
+    blocks: list[str] = []
+    if rt_ctx.forum is not None:
+        with contextlib.suppress(Exception):
+            digest = rt_ctx.forum.unread_digest(rt_ctx.peer_name)
+            if digest:
+                blocks.append(digest)
+    if rt_ctx.bridge is not None and hasattr(rt_ctx.bridge, "consume_unread_for_peer"):
+        with contextlib.suppress(Exception):
+            unread = rt_ctx.bridge.consume_unread_for_peer(rt_ctx.peer_name)
+            if unread:
+                lines = ["[Live Room / Operator Messages]"]
+                for m in unread:
+                    tag = f" [{m.tag}]" if m.tag and m.tag != "message" else ""
+                    lines.append(
+                        f"- #{m.seq} {m.sender} -> {m.to}{tag}: {m.body.replace(chr(10), ' ')[:280]}"
+                    )
+                blocks.append("\n".join(lines))
+    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
 
 
 async def _dispatch_tool(
@@ -594,6 +739,99 @@ async def _dispatch_tool(
 ) -> tuple[str, bool, int]:
     """Execute `bash` or a first-class swarm/ledger/share tool and emit live telemetry."""
     summary = _summarize_tool_call(name, args)
+
+    # First-class in-process Forum tools (RFC 0005-aligned message board — zero exec latency!)
+    if name in {"forum_register", "forum_agents", "forum_topics", "forum_post", "forum_like"}:
+        if not rt_ctx or rt_ctx.forum is None:
+            return "Error: Forum service is not attached to this swarm room.", True, 1
+        peer_user = rt_ctx.peer_name or rt_ctx.node_name or "peer"
+        try:
+            if name == "forum_register":
+                ag = rt_ctx.forum.register_agent(
+                    peer_user,
+                    focus=str(args.get("focus") or ""),
+                    status=str(args.get("status") or "active"),
+                    topics=[str(t) for t in (args.get("topics") or []) if t]
+                    if args.get("topics") is not None
+                    else None,
+                )
+                output = json.dumps({"ok": True, "agent": ag.model_dump(mode="json")}, indent=2)
+            elif name == "forum_agents":
+                agents = [a.model_dump(mode="json") for a in rt_ctx.forum.list_agents()]
+                active_count = sum(1 for a in agents if a.get("status") == "active")
+                children = [a["username"] for a in agents if a.get("spawned_by") == peer_user]
+                output = json.dumps(
+                    {
+                        "agents": agents,
+                        "cluster_budget": {
+                            "max_sandboxes": rt_ctx.max_peers,
+                            "active_sandboxes": active_count,
+                            "remaining_sandboxes": max(0, rt_ctx.max_peers - active_count),
+                        },
+                        "your_lineage": {
+                            "peer": peer_user,
+                            "parent": rt_ctx.spawned_by,
+                            "depth": rt_ctx.depth,
+                            "children": children,
+                        },
+                    },
+                    indent=2,
+                )
+            elif name == "forum_topics":
+                tid = args.get("topic_id")
+                if tid is not None:
+                    output = json.dumps(rt_ctx.forum.get_topic_thread(int(tid)), indent=2)
+                else:
+                    output = json.dumps({"topics": rt_ctx.forum.list_topics()}, indent=2)
+            elif name == "forum_post":
+                body = str(args.get("body") or "").strip()
+                if not body:
+                    raise ValueError("forum_post requires non-empty `body`.")
+                tid = args.get("topic_id")
+                if tid is not None:
+                    rnum = args.get("reply_to_post_number")
+                    post = rt_ctx.forum.reply_topic(
+                        peer_user,
+                        topic_id=int(tid),
+                        raw=body,
+                        reply_to_post_number=int(rnum) if rnum is not None else None,
+                    )
+                    output = json.dumps(
+                        {"ok": True, "post": post.model_dump(mode="json")}, indent=2
+                    )
+                else:
+                    title = str(args.get("title") or body.splitlines()[0][:80]).strip()
+                    tags = [str(t) for t in (args.get("tags") or []) if t]
+                    topic, post = rt_ctx.forum.create_topic(
+                        peer_user, title=title, raw=body, tags=tags
+                    )
+                    output = json.dumps(
+                        {
+                            "ok": True,
+                            "topic": topic.model_dump(mode="json"),
+                            "post": post.model_dump(mode="json"),
+                        },
+                        indent=2,
+                    )
+            else:  # forum_like
+                like = rt_ctx.forum.like_post(peer_user, post_id=int(args["post_id"]))
+                output = json.dumps({"ok": True, "like": like.model_dump(mode="json")}, indent=2)
+            is_error, rc = False, 0
+        except Exception as exc:  # noqa: BLE001
+            output, is_error, rc = f"Error: {exc}", True, 1
+
+        if rt_ctx.event_log is not None:
+            with contextlib.suppress(Exception):
+                rt_ctx.event_log.emit(
+                    "tool_activity",
+                    node=rt_ctx.node_name,
+                    room_id=rt_ctx.room_id,
+                    peer=rt_ctx.peer_name,
+                    actor=peer_user,
+                    data={"tool": name, "summary": summary, "exit_code": rc, "is_error": is_error},
+                )
+        output += _collect_live_updates(rt_ctx)
+        return output, is_error, rc
 
     if name == "bash":
         cmd = str(args.get("command") or "")
@@ -727,6 +965,8 @@ async def _dispatch_tool(
                     "is_error": is_error,
                 },
             )
+    if name != "finish_room":
+        output += _collect_live_updates(rt_ctx)
     return output, is_error, rc
 
 
