@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import shlex
 import shutil
 import tomllib
 from collections.abc import Callable
@@ -67,6 +68,10 @@ from flotilla.settings import FlotillaSettings
 logger = logging.getLogger(__name__)
 
 AgentBuilder = Callable[[HarborAgentConfig, Path], BaseAgent]
+
+
+def _agent_extra_env(agent: BaseAgent) -> dict[str, str]:
+    return dict(getattr(agent, "extra_env", None) or {})
 
 
 def _default_agent_builder(config: HarborAgentConfig, logs_dir: Path) -> BaseAgent:
@@ -284,6 +289,18 @@ class FlotillaDagRunner:
             f"(checked inline prompt, prompt_file, steps/{step.name}/instruction.md)."
         )
 
+    async def _prepare_sidecar(self, svc_env: ServiceEnvironment) -> None:
+        """Give a sidecar what Harbor prepares on `main`: a known user and `/logs/agent`."""
+        if self.config.agent.user is None:
+            await svc_env.resolve_service_user()
+        logs_dir = shlex.quote(str(EnvironmentPaths.agent_dir))
+        res = await svc_env.exec(f"mkdir -p {logs_dir} && chmod 777 {logs_dir}", user="root")
+        if res.return_code != 0:
+            raise RuntimeError(
+                f"Could not create {EnvironmentPaths.agent_dir} on service '{svc_env.service}': "
+                f"{(res.stderr or res.stdout or '').strip()}"
+            )
+
     async def _ensure_harness_installed(
         self,
         *,
@@ -305,6 +322,8 @@ class FlotillaDagRunner:
                 if pair_key in self._installed_agents:
                     return
             svc_env = self._service_env(service)
+            if not svc_env.is_main:
+                await self._prepare_sidecar(svc_env)
             cache_dir = self.config.execution.agent_tools_cache_dir
             if cache_dir:
                 exists, _ = await svc_env.path_exists(f"{cache_dir.rstrip('/')}/{agent_id}")
@@ -316,7 +335,8 @@ class FlotillaDagRunner:
             agent = self._agent_builder(agent_cfg, logs_dir)
             with (
                 svc_env.with_default_user(self.config.agent.user),
-                svc_env.scoped_exec_env(agent_cfg.env),
+                svc_env.scoped_exec_env({**agent_cfg.env, **_agent_extra_env(agent)}),
+                svc_env.agent_shell(),
             ):
                 await agent.setup(svc_env)  # type: ignore[arg-type]
             async with self._setup_lock:
@@ -348,6 +368,9 @@ class FlotillaDagRunner:
                 if pair_key not in seen_keys:
                     seen_keys.add(pair_key)
                     pairs.append((service, ref))
+
+        sidecars = sorted({svc for svc, _ in pairs if not self._service_env(svc).is_main})
+        await asyncio.gather(*(self._service_env(svc).wait_ready() for svc in sidecars))
 
         async def _install_one(idx: int, service: str, ref: AgentRef | None) -> None:
             if stagger_sec > 0 and idx > 0:
@@ -560,7 +583,7 @@ class FlotillaDagRunner:
         agent = self._agent_builder(agent_cfg, logs_dir)
         ctx = ctx if ctx is not None else AgentContext()
 
-        merged_env = {**agent_cfg.env, **(extra_env or {})}
+        merged_env = {**agent_cfg.env, **_agent_extra_env(agent), **(extra_env or {})}
         model_label = agent_cfg.model_name or agent_cfg.name or "default"
 
         use_resume = bool(
@@ -579,6 +602,7 @@ class FlotillaDagRunner:
                 with (
                     svc_env.with_default_user(self.config.agent.user),
                     svc_env.scoped_exec_env(merged_env),
+                    svc_env.agent_shell(),
                 ):
                     coro = (
                         agent.resume(instruction, svc_env, ctx)  # type: ignore[arg-type]

@@ -46,6 +46,11 @@ class ServiceEnvironment:
             f"flotilla_exec_env_{self._service}_{id(self)}",
             default=(),
         )
+        self._agent_shell: ContextVar[bool] = ContextVar(
+            f"flotilla_agent_shell_{self._service}_{id(self)}",
+            default=False,
+        )
+        self._service_uid: int | None = None
 
     @property
     def base_env(self) -> BaseEnvironment:
@@ -61,10 +66,25 @@ class ServiceEnvironment:
 
     @property
     def default_user(self) -> str | int | None:
+        """The user agents should own their files as.
+
+        A sidecar never inherits the main container's default user: without a scoped user it
+        reports the uid its Compose `user:` runs as, once `resolve_service_user()` ran.
+        """
         user = self._default_user_var.get()
         if user is not None:
             return user
+        if not self.is_main:
+            return self._service_uid
         return getattr(self._base, "default_user", None)
+
+    def _exec_user(self, user: str | int | None) -> str | int | None:
+        """The user to pass to Harbor; `None` keeps a sidecar's Compose `user:` (uid and gid)."""
+        if user is not None:
+            return user
+        if self.is_main:
+            return self.default_user
+        return self._default_user_var.get()
 
     @contextlib.contextmanager
     def with_default_user(self, user: str | int | None) -> Generator[None, None, None]:
@@ -87,6 +107,20 @@ class ServiceEnvironment:
         finally:
             self._env_overlays.reset(token)
 
+    @contextlib.contextmanager
+    def agent_shell(self) -> Generator[None, None, None]:
+        """Run sidecar commands with bash, or `sh` where bash is missing, for an agent's calls.
+
+        Harbor's `service_exec` runs sidecar commands with `sh -c`, while `exec` on `main`
+        uses bash and installed harnesses rely on bash syntax. Flotilla's own helpers run
+        outside this scope and stay POSIX `sh`.
+        """
+        token = self._agent_shell.set(True)
+        try:
+            yield
+        finally:
+            self._agent_shell.reset(token)
+
     def _merge_scoped_env(self, env: dict[str, str] | None) -> dict[str, str] | None:
         overlays = self._env_overlays.get()
         if not overlays and not env:
@@ -107,7 +141,7 @@ class ServiceEnvironment:
         timeout_sec: int | None = None,
         user: str | int | None = None,
     ) -> ExecResult:
-        effective_user = user if user is not None else self.default_user
+        effective_user = self._exec_user(user)
         merged_env = self._merge_scoped_env(env)
         if self.is_main:
             return await self._base.exec(
@@ -117,6 +151,8 @@ class ServiceEnvironment:
                 timeout_sec=timeout_sec,
                 user=effective_user,
             )
+        if self._agent_shell.get():
+            command = f'exec "$(command -v bash || echo sh)" -c {shlex.quote(command)}'
         return await self._base.service_exec(
             command,
             service=self._service,
@@ -125,6 +161,17 @@ class ServiceEnvironment:
             timeout_sec=timeout_sec,
             user=effective_user,
         )
+
+    async def resolve_service_user(self) -> None:
+        """Record the uid this service runs as, so `default_user` reports it to harnesses."""
+        res = await self.exec("id -u")
+        uid = (res.stdout or "").strip()
+        if res.return_code != 0 or not uid.isdecimal():
+            raise RuntimeError(
+                f"Could not resolve the user of service '{self._service}': "
+                f"{(res.stderr or res.stdout or '').strip()}"
+            )
+        self._service_uid = int(uid)
 
     async def upload_bytes(
         self,
