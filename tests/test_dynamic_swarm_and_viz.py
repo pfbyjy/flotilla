@@ -887,7 +887,8 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
     # FastAPI `/forum/{session_id}` endpoints, Lean 4 inline Dockerfile compilation, and v0.5.0 Viz UI
     app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
     swarm_app = SwarmApp.model_validate_yaml(app_yaml)
-    assert swarm_app.version == "0.6.1"
+    assert swarm_app.version == "0.6.2"
+    assert swarm_app.modal_timeout_sec == 14400
     assert swarm_app.environment is not None and swarm_app.environment.inline_dockerfile is not None
     assert "lean --version" in swarm_app.environment.inline_dockerfile
 
@@ -978,3 +979,87 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
         ["node", "--check", str(js_path)], capture_output=True, text=True, check=False
     )
     assert chk.returncode == 0, chk.stderr
+
+
+def test_dead_worker_reconciles_to_idle_and_steer_launches_next_turn(tmp_path: Path):
+    """If a remote worker hits timeout/crash, status reconciles to idle and steer promotes to new_turn."""
+    from fastapi.testclient import TestClient
+
+    from flotilla.control import ControlMessage, FileControlChannel
+    from flotilla.models.app import SwarmApp
+    from flotilla.server.app import create_app
+    from flotilla.server.session import SessionRecord
+
+    class FakeTimedOutDispatcher:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+            self.dispatched: list[tuple[str, int, str]] = []
+
+        def control_channel_for(self, session_id: str) -> FileControlChannel:
+            return FileControlChannel(self.root / session_id / "inbox")
+
+        async def dispatch_turn(self, session_id: str, turn: int, message: str) -> str | None:
+            self.dispatched.append((session_id, turn, message))
+            return f"fc-live-{turn}"
+
+        async def dispatch_eval(self, session_id: str, eval_id: str, spec: dict[str, Any]) -> str:
+            return f"fc-eval-{eval_id}"
+
+        async def force_cancel(self, session_id: str, call_id: str | None) -> None:
+            return
+
+        def check_call_status(self, call_id: str) -> tuple[str, str | None]:
+            if call_id == "fc-dead-timeout":
+                return ("failed", "Previous turn hit Modal timeout (1800s).")
+            return ("running", None)
+
+        def reload_storage(self) -> None:
+            return
+
+        def commit_storage(self) -> None:
+            return
+
+    swarm_app = SwarmApp.model_validate_yaml(
+        Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
+    )
+    disp = FakeTimedOutDispatcher(tmp_path / "inbox_root")
+    api = create_app(swarm_app, data_dir=tmp_path / "srv", dispatcher=disp)  # type: ignore[arg-type]
+    mgr = api.state.manager
+    rec = SessionRecord(
+        session_id="sess-stuck",
+        app_name=swarm_app.name,
+        mode="session",
+        status="running",
+        turns=3,
+        active_call_id="fc-dead-timeout",
+    )
+    mgr.save_session(rec)
+    disp.control_channel_for("sess-stuck").push(
+        ControlMessage(op="steer", actor="operator", target="all", body="stale unread msg")
+    )
+
+    client = TestClient(api)
+    # 1. Reading session reconciles dead worker to idle & drains stale unread control messages.
+    got = client.get("/sessions/sess-stuck")
+    assert got.status_code == 200
+    assert got.json()["status"] == "idle"
+    assert "timeout" in (got.json().get("error") or "").lower()
+    assert disp.control_channel_for("sess-stuck").drain() == []
+
+    # 2. Spawning on an idle session returns 409 instead of silently dropping into a dead queue.
+    sp = client.post(
+        "/builder/sessions/sess-stuck/control",
+        json={"op": "spawn", "peer": "w1", "prompt": "hi"},
+    )
+    assert sp.status_code == 409
+
+    # 3. Steering an idle session cleanly promotes to a new turn (Turn 4)!
+    st = client.post(
+        "/builder/sessions/sess-stuck/control",
+        json={"op": "steer", "target": "all", "body": "can you keep going?"},
+    )
+    assert st.status_code == 200
+    body = st.json()
+    assert body["action"] == "new_turn"
+    assert body["status"] == "running"
+    assert disp.dispatched == [("sess-stuck", 4, "can you keep going?")]

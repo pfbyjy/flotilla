@@ -127,6 +127,10 @@ class TurnDispatcher(Protocol):
 
     async def force_cancel(self, session_id: str, call_id: str | None) -> None: ...
 
+    def check_call_status(
+        self, call_id: str
+    ) -> tuple[Literal["running", "finished", "failed"], str | None]: ...
+
     def reload_storage(self) -> None: ...
 
     def commit_storage(self) -> None: ...
@@ -138,20 +142,30 @@ class LocalTurnDispatcher:
     def __init__(self, manager: SessionManager) -> None:
         self._manager = manager
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._ended_calls: dict[str, tuple[Literal["finished", "failed"], str | None]] = {}
 
     def control_channel_for(self, session_id: str) -> ControlChannel:
         return FileControlChannel(self._manager.session_dir(session_id) / "control_inbox")
 
     async def dispatch_turn(self, session_id: str, turn: int, message: str) -> str | None:
+        call_id = f"local:{session_id}:t{turn}"
         task = asyncio.create_task(self._manager.execute_turn(session_id, turn, message))
         self._tasks[session_id] = task
 
-        def _cleanup(_t: asyncio.Task[None]) -> None:
-            if self._tasks.get(session_id) is _t:
+        def _cleanup(done_task: asyncio.Task[None]) -> None:
+            if self._tasks.get(session_id) is done_task:
                 self._tasks.pop(session_id, None)
+            if done_task.cancelled():
+                self._ended_calls[call_id] = ("failed", "Turn was cancelled.")
+            else:
+                exc = done_task.exception()
+                if exc is not None:
+                    self._ended_calls[call_id] = ("failed", f"{type(exc).__name__}: {exc}")
+                else:
+                    self._ended_calls[call_id] = ("finished", None)
 
         task.add_done_callback(_cleanup)
-        return f"local:{session_id}:t{turn}"
+        return call_id
 
     async def dispatch_eval(
         self, session_id: str, eval_id: str, spec: dict[str, Any]
@@ -165,6 +179,14 @@ class LocalTurnDispatcher:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+
+    def check_call_status(
+        self, call_id: str
+    ) -> tuple[Literal["running", "finished", "failed"], str | None]:
+        ended = self._ended_calls.get(call_id)
+        if ended is not None:
+            return ended
+        return ("running", None)
 
     def reload_storage(self) -> None:
         return
@@ -279,12 +301,74 @@ class SessionManager:
         tmp.replace(path)
         self.dispatcher.commit_storage()
 
-    def load_session(self, session_id: str) -> SessionRecord:
-        self.dispatcher.reload_storage()
+    def _read_session_raw(self, session_id: str) -> SessionRecord:
         path = self._record_path(session_id)
         if not path.is_file():
             raise KeyError(f"Session '{session_id}' not found.")
         return SessionRecord.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def _reconcile_live_status(self, rec: SessionRecord) -> SessionRecord:
+        """Detect a worker that timed out or crashed hard without updating `session.json`."""
+        if rec.status != "running" or not rec.active_call_id:
+            return rec
+        checker = getattr(self.dispatcher, "check_call_status", None)
+        if checker is None:
+            return rec
+        call_id = rec.active_call_id
+        try:
+            call_state, detail = checker(call_id)
+        except Exception:  # noqa: BLE001
+            return rec
+        if call_state == "running":
+            return rec
+
+        # Re-read storage once in case the worker just finished and committed session.json.
+        self.dispatcher.reload_storage()
+        try:
+            fresh = self._read_session_raw(rec.session_id)
+        except KeyError:
+            return rec
+        if fresh.status != "running" or fresh.active_call_id != call_id:
+            return fresh
+
+        # Recover any partial turn events & point latest_run_dir to the turn that ran.
+        sdir = self.session_dir(fresh.session_id)
+        log = self._event_log(fresh.session_id)
+        turn_dir = sdir / "turns" / f"turn_{max(1, fresh.turns):03d}"
+        if turn_dir.is_dir():
+            log.merge_from(turn_dir / "events.jsonl")
+            trials_dir = turn_dir / "trials"
+            if trials_dir.is_dir():
+                for tr_ev in sorted(trials_dir.glob("*/events.jsonl")):
+                    log.merge_from(tr_ev)
+            fresh.latest_run_dir = str(turn_dir)
+
+        # Drain any unread control messages stranded for the dead worker.
+        with contextlib.suppress(Exception):
+            self.dispatcher.control_channel_for(fresh.session_id).drain()
+
+        if fresh.mode == "session":
+            next_status: SessionStatus = "idle"
+        else:
+            next_status = "completed" if call_state == "finished" else "failed"
+        fresh.status = next_status
+        fresh.active_call_id = None
+        if detail:
+            fresh.error = detail
+        log.emit(
+            "session_status",
+            data={
+                "status": next_status,
+                "detail": detail or "Previous turn ended; ready for your next message.",
+            },
+        )
+        self.save_session(fresh)
+        return fresh
+
+    def load_session(self, session_id: str, *, reconcile: bool = True) -> SessionRecord:
+        self.dispatcher.reload_storage()
+        rec = self._read_session_raw(session_id)
+        return self._reconcile_live_status(rec) if reconcile else rec
 
     def list_sessions(self) -> list[SessionRecord]:
         self.dispatcher.reload_storage()
@@ -295,7 +379,8 @@ class SessionManager:
             p = sub / "session.json"
             if p.is_file():
                 try:
-                    records.append(SessionRecord.model_validate_json(p.read_text(encoding="utf-8")))
+                    rec = SessionRecord.model_validate_json(p.read_text(encoding="utf-8"))
+                    records.append(self._reconcile_live_status(rec))
                 except Exception:  # noqa: BLE001
                     continue
         records.sort(key=lambda r: r.updated_at, reverse=True)
@@ -501,11 +586,30 @@ class SessionManager:
         self,
         session_id: str,
         msg: ControlMessage,
-    ) -> None:
-        self.load_session(session_id)
+    ) -> tuple[SessionRecord, Literal["steered", "new_turn"]]:
+        rec = self.load_session(session_id)
+        if rec.status != "running":
+            if (
+                msg.op in ("steer", "user_message")
+                and msg.body.strip()
+                and rec.mode == "session"
+                and rec.status != "cancelled"
+            ):
+                return await self.send_message(
+                    session_id,
+                    message=msg.body.strip(),
+                    target=msg.target if msg.target != "all" else "lead",
+                )
+            if msg.op == "cancel":
+                return rec, "steered"
+            raise RuntimeError(
+                f"Session '{session_id}' is not currently running (status: {rec.status}). "
+                "Send a follow-up message to launch the next turn."
+            )
         channel = self.dispatcher.control_channel_for(session_id)
         channel.push(msg)
         self.dispatcher.commit_storage()
+        return rec, "steered"
 
     async def stop_session(self, session_id: str, *, force: bool = False) -> SessionRecord:
         rec = self.load_session(session_id)
@@ -538,7 +642,7 @@ class SessionManager:
 
     async def execute_turn(self, session_id: str, turn: int, message: str) -> None:
         """Execute one turn of the SwarmApp workflow inside a sandboxed Flotilla `Run`."""
-        rec = self.load_session(session_id)
+        rec = self.load_session(session_id, reconcile=False)
         sdir = self.session_dir(session_id)
         turn_dir = sdir / "turns" / f"turn_{turn:03d}"
         turn_dir.mkdir(parents=True, exist_ok=True)
@@ -547,9 +651,34 @@ class SessionManager:
 
         prior_outputs: Path | None = None
         if turn > 1:
-            prev_out = sdir / "turns" / f"turn_{turn - 1:03d}" / "outputs"
-            if prev_out.is_dir():
-                prior_outputs = prev_out
+            staged = turn_dir / "_previous_turn"
+            staged_any = False
+
+            def _stage_tree(src_root: Path, subprefix: str = "") -> None:
+                nonlocal staged_any
+                if not src_root.is_dir():
+                    return
+                for item in sorted(src_root.rglob("*")):
+                    if not item.is_file():
+                        continue
+                    rel = item.relative_to(src_root)
+                    dst = (staged / subprefix / rel) if subprefix else (staged / rel)
+                    if dst.exists():
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with contextlib.suppress(OSError):
+                        shutil.copy2(item, dst)
+                        staged_any = True
+
+            # Stage previous turn's outputs and shared files first, then earlier turns' artifacts.
+            for prev_t in range(turn - 1, 0, -1):
+                pdir = sdir / "turns" / f"turn_{prev_t:03d}"
+                _stage_tree(pdir / "outputs")
+                for sh_dir in sorted(pdir.glob("trials/*/step_artifacts/*/shared")):
+                    _stage_tree(sh_dir, "shared")
+            _stage_tree(artifacts_root)
+            if staged_any:
+                prior_outputs = staged
 
         prior_history = [
             {"role": m.role, "content": m.content}
@@ -606,7 +735,7 @@ class SessionManager:
                         new_artifacts.append(rel_name)
 
             # Reload latest record (user might have steered or cancelled mid-turn)
-            rec = self.load_session(session_id)
+            rec = self.load_session(session_id, reconcile=False)
             rec.artifacts.update(collected_artifacts)
             rec.latest_run_dir = str(turn_dir)
             rec.total_cost_usd = round(rec.total_cost_usd + manifest.total_cost_usd, 8)
@@ -674,14 +803,14 @@ class SessionManager:
             self.save_session(rec)
 
         except asyncio.CancelledError:
-            rec = self.load_session(session_id)
+            rec = self.load_session(session_id, reconcile=False)
             rec.status = "cancelled"
             rec.active_call_id = None
             log.emit("session_status", data={"status": "cancelled", "detail": "Cancelled."})
             self.save_session(rec)
             raise
         except Exception as exc:  # noqa: BLE001
-            rec = self.load_session(session_id)
+            rec = self.load_session(session_id, reconcile=False)
             if rec.status != "cancelled":
                 rec.status = "failed"
                 rec.error = f"{type(exc).__name__}: {exc}"

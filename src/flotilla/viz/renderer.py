@@ -1682,6 +1682,14 @@ def render_viz_html(
   .spawn-drawer.open {{ display: flex; }}
   .live-toast {{ font-size: 11px; color: var(--green); min-height: 14px; }}
   .live-toast.err {{ color: var(--red); }}
+  .float-toast {{
+    display: none; position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 60;
+    padding: 8px 14px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    background: rgba(14,15,18,.95); color: #6ee7b7; border: 1px solid rgba(52,211,153,.35);
+    box-shadow: 0 12px 36px rgba(0,0,0,.6); backdrop-filter: blur(12px); pointer-events: none;
+  }}
+  .float-toast.open {{ display: inline-flex; align-items: center; gap: 6px; }}
+  .float-toast.err {{ color: #fda4af; border-color: rgba(251,113,133,.4); }}
 </style>
 </head>
 <body>
@@ -1824,6 +1832,7 @@ def render_viz_html(
   </aside>
 </div>
 
+<div class="float-toast" id="floatToast"></div>
 <div class="modal-backdrop" id="readerModal" onclick="if(event.target===this) closeReader()">
   <div class="modal-card">
     <div class="modal-head">
@@ -4200,12 +4209,22 @@ let LIVE_TOAST_TIMER = null;
 
 function showLiveToast(msg, isErr = false) {{
   const el = document.getElementById('liveToast');
-  if (!el) return;
-  el.textContent = msg || '';
-  el.classList.toggle('err', Boolean(isErr));
+  const fl = document.getElementById('floatToast');
+  if (el) {{
+    el.textContent = msg || '';
+    el.classList.toggle('err', Boolean(isErr));
+  }}
+  if (fl) {{
+    fl.textContent = msg || '';
+    fl.classList.toggle('err', Boolean(isErr));
+    fl.classList.toggle('open', Boolean(msg));
+  }}
   if (LIVE_TOAST_TIMER) clearTimeout(LIVE_TOAST_TIMER);
   if (msg) {{
-    LIVE_TOAST_TIMER = setTimeout(() => {{ el.textContent = ''; }}, 4500);
+    LIVE_TOAST_TIMER = setTimeout(() => {{
+      if (el) el.textContent = '';
+      if (fl) {{ fl.textContent = ''; fl.classList.remove('open'); }}
+    }}, 4500);
   }}
 }}
 
@@ -4285,8 +4304,13 @@ async function sendInboxDm(targetSpec, inputId = 'dmInboxInput') {{
         body: JSON.stringify({{ op: 'steer', target: targetSpec, body }}),
       }});
       if (!res.ok) throw new Error(await res.text());
+      const out = await res.json().catch(() => ({{}}));
       inp.value = '';
-      showLiveToast(isGroup ? `Group DM sent to ${{targetSpec}} ✓` : `DM sent to @${{targetSpec}} ✓`);
+      showLiveToast(
+        out.action === 'new_turn'
+          ? 'Launched next turn on Modal ✓'
+          : (isGroup ? `Group DM sent to ${{targetSpec}} ✓` : `DM sent to @${{targetSpec}} ✓`)
+      );
     }} else if (MESSAGE_URL) {{
       const res = await fetch(MESSAGE_URL, {{
         method: 'POST',
@@ -5304,8 +5328,9 @@ async function sendLiveMessage() {{
         body: JSON.stringify({{ op: 'steer', target, body }}),
       }});
       if (!res.ok) throw new Error(await res.text());
+      const out = await res.json().catch(() => ({{}}));
       inp.value = '';
-      showLiveToast(`Steered @${{target}} live ✓`);
+      showLiveToast(out.action === 'new_turn' ? 'Launched next turn on Modal ✓' : `Steered @${{target}} live ✓`);
     }} else if (MESSAGE_URL) {{
       const res = await fetch(MESSAGE_URL, {{
         method: 'POST',

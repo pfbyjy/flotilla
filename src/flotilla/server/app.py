@@ -440,7 +440,7 @@ def create_app(
         if req.op not in {"steer", "spawn", "remove", "cancel"}:
             raise HTTPException(status_code=422, detail=f"Unsupported op '{req.op}'.")
         try:
-            await manager.send_builder_control(
+            rec, action = await manager.send_builder_control(
                 session_id,
                 ControlMessage(
                     op=req.op,  # type: ignore[arg-type]
@@ -455,7 +455,15 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {"ok": True, "session_id": session_id, "op": req.op}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "op": req.op,
+            "action": action,
+            "status": rec.status,
+        }
 
     @api.post(
         "/builder/sessions/{session_id}/promote", dependencies=[Depends(_require_builder_auth)]

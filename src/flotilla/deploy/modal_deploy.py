@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 from pathlib import Path
 
 import modal
@@ -142,6 +143,7 @@ class ModalTurnDispatcher:
         self._queue = queue
         self._worker_fn = worker_fn
         self._eval_fn = eval_fn
+        self._call_status_cache: dict[str, tuple[float, tuple[str, str | None]]] = {{}}
 
     def control_channel_for(self, session_id: str):
         return ModalQueueControlChannel(self._queue, session_id)
@@ -159,8 +161,31 @@ class ModalTurnDispatcher:
     async def force_cancel(self, session_id: str, call_id: str | None) -> None:
         if not call_id:
             return
+        self._call_status_cache.pop(call_id, None)
         with contextlib.suppress(Exception):
             await modal.FunctionCall.from_id(call_id).cancel.aio()
+
+    def check_call_status(self, call_id: str) -> tuple[str, str | None]:
+        now = time.monotonic()
+        cached = self._call_status_cache.get(call_id)
+        if cached is not None and (now - cached[0]) < 5.0:
+            return cached[1]
+        try:
+            modal.FunctionCall.from_id(call_id).get(timeout=0)
+            res: tuple[str, str | None] = ("finished", None)
+        except TimeoutError:
+            res = ("running", None)
+        except Exception as exc:  # noqa: BLE001
+            name = type(exc).__name__
+            if "Timeout" in name:
+                res = (
+                    "failed",
+                    f"Previous turn hit Modal timeout ({{exc}}). Ready for your next message.",
+                )
+            else:
+                res = ("failed", f"Previous turn ended unexpectedly ({{name}}: {{exc}}).")
+        self._call_status_cache[call_id] = (now, res)
+        return res
 
     def reload_storage(self) -> None:
         with contextlib.suppress(Exception):

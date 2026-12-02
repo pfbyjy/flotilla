@@ -10,7 +10,7 @@ description: >
   problem — with Python/SciPy/SymPy/Z3/C++ and Lean 4 pre-installed, a reverse-chron
   Forum & Timeline, 1-on-1 & Group DMs, #channels, claimable bounties, arbitrary-depth
   recursive spawning, and a verified/falsified Research Ledger.
-version: 0.6.1
+version: 0.6.2
 mode: session
 welcome_message: >
   Give me any hard engineering, science, systems, or mathematics problem (e.g.,
@@ -24,7 +24,7 @@ modal_secret_names:
   - flotilla-demo-anthropic
   - flotilla-demo-gemini
 modal_volume_name: flotilla-swarm-runs
-modal_timeout_sec: 1800
+modal_timeout_sec: 14400
 
 environment:
   docker_image: python:3.12-slim
