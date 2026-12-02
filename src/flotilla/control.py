@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import uuid
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -89,3 +90,30 @@ def set_active_control_channel(channel: ControlChannel | None):
 
 def reset_active_control_channel(token) -> None:
     _ACTIVE_CONTROL_CHANNEL.reset(token)
+
+
+@dataclass
+class SessionMemory:
+    """Persistent cross-turn swarm memory (Forum, Research Ledger, Shared Files, DMs)."""
+
+    forum_dir: Path | None = None
+    initial_ledger: list[dict[str, Any]] = field(default_factory=list)
+    initial_shared_dir: Path | None = None
+    initial_messages: list[dict[str, Any]] = field(default_factory=list)
+
+
+_ACTIVE_SESSION_MEMORY: ContextVar[SessionMemory | None] = ContextVar(
+    "flotilla_active_session_memory", default=None
+)
+
+
+def get_active_session_memory() -> SessionMemory | None:
+    return _ACTIVE_SESSION_MEMORY.get()
+
+
+def set_active_session_memory(memory: SessionMemory | None):
+    return _ACTIVE_SESSION_MEMORY.set(memory)
+
+
+def reset_active_session_memory(token) -> None:
+    _ACTIVE_SESSION_MEMORY.reset(token)

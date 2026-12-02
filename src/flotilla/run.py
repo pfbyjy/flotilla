@@ -43,8 +43,11 @@ from harbor.trial.trial import Trial
 
 from flotilla.control import (
     ControlChannel,
+    SessionMemory,
     reset_active_control_channel,
+    reset_active_session_memory,
     set_active_control_channel,
+    set_active_session_memory,
 )
 from flotilla.events import EventLog
 from flotilla.models.agents import AgentRef, AgentSpec
@@ -368,6 +371,7 @@ class Run:
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
         control_channel: ControlChannel | None = None,
+        session_memory: SessionMemory | None = None,
     ) -> None:
         self.name = name
         self.settings = settings or FlotillaSettings()
@@ -402,6 +406,7 @@ class Run:
         self._nodes: list[NodeRecord] = []
         self._node_lock = asyncio.Lock()
         self.control_channel = control_channel
+        self.session_memory = session_memory
         self.event_log = EventLog(self.run_dir / "events.jsonl", run_id=self.run_id)
         self.manifest: RunManifest | None = None
 
@@ -656,6 +661,7 @@ class Run:
                 env_spec=env_spec,
             )
             tok = set_active_control_channel(self.control_channel)
+            mem_tok = set_active_session_memory(self.session_memory)
             try:
                 outcome = await self.backend.execute_trial(
                     task_dir=task_dir,
@@ -667,6 +673,7 @@ class Run:
                     load_trajectory=load_trajectory,
                 )
             finally:
+                reset_active_session_memory(mem_tok)
                 reset_active_control_channel(tok)
         finished_at = datetime.now(UTC)
         if outcome.events_path is not None:
@@ -767,6 +774,7 @@ class Run:
             },
         )
         tok = set_active_control_channel(self.control_channel)
+        mem_tok = set_active_session_memory(self.session_memory)
         try:
             outcome = await self.backend.execute_trial(
                 task_dir=snap_dir,
@@ -778,6 +786,7 @@ class Run:
                 load_trajectory=str(load_trajectory) if load_trajectory else None,
             )
         finally:
+            reset_active_session_memory(mem_tok)
             reset_active_control_channel(tok)
         finished_at = datetime.now(UTC)
         if outcome.events_path is not None:
@@ -1916,6 +1925,7 @@ class Flotilla:
         execution: ExecutionConfig | None = None,
         verify: bool | None = None,
         control_channel: ControlChannel | None = None,
+        session_memory: SessionMemory | None = None,
     ) -> Run:
         return Run(
             name=name,
@@ -1928,4 +1938,5 @@ class Flotilla:
             execution=execution,
             verify=verify,
             control_channel=control_channel,
+            session_memory=session_memory,
         )

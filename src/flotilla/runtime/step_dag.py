@@ -41,7 +41,12 @@ from flotilla.agents.shell_agent import (
     set_active_agent_context,
 )
 from flotilla.bridges.collab import CollabBridge, ControlRequest
-from flotilla.control import ControlChannel, get_active_control_channel
+from flotilla.control import (
+    ControlChannel,
+    SessionMemory,
+    get_active_control_channel,
+    get_active_session_memory,
+)
 from flotilla.events import EventLog
 from flotilla.models.agents import AgentOverride, AgentRef, AgentSpec, infer_provider
 from flotilla.models.dag import (
@@ -167,6 +172,7 @@ class FlotillaDagRunner:
         settings: FlotillaSettings | None = None,
         agent_builder: AgentBuilder = _default_agent_builder,
         control_channel: ControlChannel | None = None,
+        session_memory: SessionMemory | None = None,
     ) -> None:
         self.config = config
         self.plan: StepDagPlan = config.plan()
@@ -180,6 +186,7 @@ class FlotillaDagRunner:
         )
         self._agent_builder = agent_builder
         self._control_channel = control_channel or get_active_control_channel()
+        self._session_memory = session_memory or get_active_session_memory()
 
         self._service_envs: dict[str, ServiceEnvironment] = {
             svc: ServiceEnvironment(base_env, svc) for svc in self.plan.all_services
@@ -724,12 +731,20 @@ class FlotillaDagRunner:
                         await el.download_dir("/outputs", dest)
                 await el.terminate()
 
+            mem = self._session_memory
+            forum_root = (
+                mem.forum_dir
+                if (mem is not None and mem.forum_dir is not None)
+                else (self._artifacts_root / step.name / "system" / "forum")
+            )
             forum_store = ForumStore(
-                self._artifacts_root / step.name / "system" / "forum",
+                forum_root,
                 event_log=self._event_log,
                 node_name=step.name,
                 room_id=step.board.room_id or step.name,
             )
+            if mem is not None and mem.forum_dir is not None:
+                forum_store.mark_prior_agents_paused()
             peer_lineage: dict[str, tuple[str | None, int]] = {
                 p.name: (None, 0) for p in step.participants
             }
@@ -973,6 +988,9 @@ class FlotillaDagRunner:
                 control_channel=self._control_channel,
                 agent_models=agent_models,
                 default_model=step_default_cfg.model_name,
+                initial_ledger=mem.initial_ledger if mem is not None else None,
+                initial_shared_dir=mem.initial_shared_dir if mem is not None else None,
+                initial_messages=mem.initial_messages if mem is not None else None,
             )
             await bridge.setup()
             await bridge.start_relay()
@@ -1422,6 +1440,7 @@ def install_flotilla_runtime(settings: FlotillaSettings | None = None) -> None:
                 default_agent_config=self.config.agent,
                 settings=active_settings,
                 control_channel=get_active_control_channel(),
+                session_memory=get_active_session_memory(),
             )
             await runner.prepare()
             self._flotilla_runner = runner  # type: ignore[attr-defined]

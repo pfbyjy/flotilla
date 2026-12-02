@@ -222,6 +222,19 @@ class ForumStore:
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         tmp.replace(self.root_dir / "agents.json")
 
+    def mark_prior_agents_paused(self) -> int:
+        """Mark previously-active agents from an earlier turn as paused when waking a new turn."""
+        changed = 0
+        with self._lock:
+            for ag in self._agents.values():
+                if ag.status in ("active", "seeking_help", "blocked"):
+                    ag.status = "paused"
+                    ag.updated_at = _now_iso()
+                    changed += 1
+            if changed:
+                self._save_agents()
+        return changed
+
     def register_agent(
         self,
         username: str,

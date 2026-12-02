@@ -1819,6 +1819,7 @@ def render_viz_html(
           <select id="steerTarget" title="Recipient peer"></select>
         </div>
         <div style="display:flex;align-items:center;gap:5px">
+          <button id="btnWakeSwarm" style="display:none;border-color:rgba(52,211,153,.35);color:#6ee7b7;background:rgba(52,211,153,.09)" onclick="wakeSwarmNow()" title="Resume immediately with all prior Ledger, Forum, and shared files loaded">Wake &amp; Continue</button>
           <button id="btnToggleSpawn" onclick="toggleSpawnDrawer()" title="Spawn a specialist peer into this live swarm">+ Spawn</button>
           <button id="btnStopSwarm" style="display:none;border-color:rgba(251,113,133,.32);color:#fda4af;background:rgba(251,113,133,.08)" onclick="stopLiveSwarm()">Stop</button>
         </div>
@@ -5165,9 +5166,10 @@ async function submitForumTopic() {{
       body: JSON.stringify({{ username: 'operator', title: title || body.slice(0, 72), body }}),
     }});
     if (!res.ok) throw new Error(await res.text());
+    const out = await res.json().catch(() => ({{}}));
     if (titleEl) titleEl.value = '';
     if (bodyEl) bodyEl.value = '';
-    showLiveToast('Posted Forum topic ✓');
+    showLiveToast(out.action === 'new_turn' ? 'Posted & woke swarm on Modal ✓' : 'Posted Forum topic ✓');
     await refreshStateNow(true);
   }} catch (err) {{
     showLiveToast(`Forum post failed: ${{err.message || err}}`, true);
@@ -5186,8 +5188,9 @@ async function submitForumReply(topicId) {{
       body: JSON.stringify({{ username: 'operator', topic_id: topicId, body }}),
     }});
     if (!res.ok) throw new Error(await res.text());
+    const out = await res.json().catch(() => ({{}}));
     if (inp) inp.value = '';
-    showLiveToast(`Replied to Topic #${{topicId}} ✓`);
+    showLiveToast(out.action === 'new_turn' ? `Replied & woke swarm (Topic #${{topicId}}) ✓` : `Replied to Topic #${{topicId}} ✓`);
     await refreshStateNow(true);
   }} catch (err) {{
     showLiveToast(`Reply failed: ${{err.message || err}}`, true);
@@ -5224,6 +5227,7 @@ function renderLiveBar(snap) {{
   const lbl = document.getElementById('liveModeLbl');
   const inp = document.getElementById('steerInput');
   const sendBtn = document.getElementById('btnSendSteer');
+  const wakeBtn = document.getElementById('btnWakeSwarm');
   const spawnBtn = document.getElementById('btnToggleSpawn');
   const stopBtn = document.getElementById('btnStopSwarm');
   const targetSel = document.getElementById('steerTarget');
@@ -5232,19 +5236,20 @@ function renderLiveBar(snap) {{
   if (lbl) {{
     lbl.innerHTML = isRunning
       ? '<span class="dot" style="display:inline-block;margin-right:5px;vertical-align:1px"></span>Steer Live'
-      : (isCancelled ? 'Stopped' : 'Next Turn');
+      : (isCancelled ? 'Stopped' : 'Sleeping');
     lbl.style.color = isRunning ? '#6ee7b7' : (isCancelled ? '#fda4af' : 'var(--muted2)');
   }}
   if (inp) {{
-    inp.disabled = isCancelled;
+    inp.disabled = false;
     inp.placeholder = isRunning
       ? 'Steer @all or a selected peer live...'
-      : (isCancelled ? 'Session stopped — start a new swarm from All Swarms' : 'Send follow-up prompt to launch next turn...');
+      : 'Message to wake & continue the swarm...';
   }}
   if (sendBtn) {{
-    sendBtn.disabled = isCancelled;
-    sendBtn.textContent = isRunning ? 'Steer' : 'Send Turn';
+    sendBtn.disabled = false;
+    sendBtn.textContent = isRunning ? 'Steer' : 'Send';
   }}
+  if (wakeBtn) wakeBtn.style.display = (!isRunning && (MESSAGE_URL || CONTROL_URL)) ? 'inline-block' : 'none';
   if (spawnBtn) spawnBtn.style.display = (isRunning && CONTROL_URL) ? 'inline-block' : 'none';
   if (stopBtn) stopBtn.style.display = (isRunning && STOP_URL) ? 'inline-block' : 'none';
   if (!isRunning) toggleSpawnDrawer(false);
@@ -5308,6 +5313,31 @@ function focusSteerPeer(name) {{
   if (inp) {{
     inp.focus();
     inp.scrollIntoView({{ block: 'nearest' }});
+  }}
+}}
+
+async function wakeSwarmNow() {{
+  const inp = document.getElementById('steerInput');
+  const custom = (inp?.value || '').trim();
+  const body = custom || 'Wake up and continue right where the swarm left off using the loaded Ledger, Forum threads, and shared files.';
+  const btn = document.getElementById('btnWakeSwarm');
+  if (btn) btn.disabled = true;
+  try {{
+    if (MESSAGE_URL) {{
+      const res = await fetch(MESSAGE_URL, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ message: body, target: 'lead' }}),
+      }});
+      if (!res.ok) throw new Error(await res.text());
+      if (custom && inp) inp.value = '';
+      showLiveToast('Woke swarm with full prior memory ✓');
+      await refreshStateNow(true);
+    }}
+  }} catch (err) {{
+    showLiveToast(`Wake failed: ${{err.message || err}}`, true);
+  }} finally {{
+    if (btn) btn.disabled = false;
   }}
 }}
 

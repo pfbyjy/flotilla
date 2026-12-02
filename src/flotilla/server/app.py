@@ -313,15 +313,9 @@ def create_app(
         return HTMLResponse(html)
 
     def _session_forum_store(session_id: str) -> ForumStore:
-        rec = manager.load_session(session_id)
-        sdir = manager.session_dir(session_id)
-        # Prefer the active turn's step forum dir if present, else session-level system/forum
-        target = Path(rec.latest_run_dir) if rec.latest_run_dir else sdir
-        if target.is_dir():
-            for cand in sorted(target.glob("trials/*/step_artifacts/*/system/forum")):
-                if cand.is_dir():
-                    return ForumStore(cand, event_log=manager._event_log(session_id))
-        return ForumStore(sdir / "system" / "forum", event_log=manager._event_log(session_id))
+        manager.load_session(session_id)
+        fdir = manager.ensure_session_forum_dir(session_id)
+        return ForumStore(fdir, event_log=manager._event_log(session_id))
 
     @api.get("/forum/{session_id}", dependencies=[Depends(_require_builder_auth)])
     async def get_forum_snapshot(session_id: str) -> dict[str, Any]:
@@ -342,7 +336,9 @@ def create_app(
         body = str(payload.get("body") or payload.get("raw") or "").strip()
         if not body:
             raise HTTPException(status_code=422, detail="body is required")
+        wake = bool(payload.get("wake", True))
         tid = payload.get("topic_id")
+        action = "posted"
         if tid is not None:
             try:
                 post = store.reply_topic(
@@ -357,34 +353,31 @@ def create_app(
                 )
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+            note = f"[Forum Reply on Topic #{int(tid)}] {body}"
             if rec.status == "running":
-                await manager.send_builder_control(
+                _, action = await manager.send_builder_control(
                     session_id,
-                    ControlMessage(
-                        op="steer",
-                        actor=user,
-                        target="all",
-                        body=f"[Forum Reply on Topic #{int(tid)}] {body}",
-                    ),
+                    ControlMessage(op="steer", actor=user, target="all", body=note),
                 )
+            elif wake and rec.mode == "session":
+                _, action = await manager.send_message(session_id, message=note, target="lead")
             manager.dispatcher.commit_storage()
-            return {"ok": True, "post": post.model_dump(mode="json")}
+            return {"ok": True, "action": action, "post": post.model_dump(mode="json")}
         title = str(payload.get("title") or body.splitlines()[0][:80]).strip()
         tags = [str(t) for t in (payload.get("tags") or []) if t]
         topic, post = store.create_topic(user, title=title, raw=body, tags=tags)
+        note = f"[New Forum Topic #{topic.id}: {topic.title}] {body}"
         if rec.status == "running":
-            await manager.send_builder_control(
+            _, action = await manager.send_builder_control(
                 session_id,
-                ControlMessage(
-                    op="steer",
-                    actor=user,
-                    target="all",
-                    body=f"[New Forum Topic #{topic.id}: {topic.title}] {body}",
-                ),
+                ControlMessage(op="steer", actor=user, target="all", body=note),
             )
+        elif wake and rec.mode == "session":
+            _, action = await manager.send_message(session_id, message=note, target="lead")
         manager.dispatcher.commit_storage()
         return {
             "ok": True,
+            "action": action,
             "topic": topic.model_dump(mode="json"),
             "post": post.model_dump(mode="json"),
         }

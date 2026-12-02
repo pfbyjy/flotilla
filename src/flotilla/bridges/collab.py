@@ -83,7 +83,7 @@ class LedgerEntry(BaseModel):
     kind: str = "hypothesis"
     status: Literal["proposed", "verified", "falsified", "open"] = "proposed"
     title: str
-    body: str
+    body: str = ""
     refs: list[str] = Field(default_factory=list)
 
 
@@ -795,6 +795,9 @@ class CollabBridge:
         control_channel: ControlChannel | None = None,
         agent_models: dict[str, str] | None = None,
         default_model: str | None = None,
+        initial_ledger: list[dict[str, Any]] | None = None,
+        initial_shared_dir: Path | None = None,
+        initial_messages: list[dict[str, Any]] | None = None,
     ) -> None:
         self.room_id = board.room_id or room_id
         self.board = board
@@ -809,14 +812,75 @@ class CollabBridge:
         self._default_model = default_model
 
         self._messages: list[CollabMessage] = []
+        if initial_messages:
+            for row in initial_messages:
+                with contextlib.suppress(Exception):
+                    self._messages.append(
+                        CollabMessage(
+                            seq=len(self._messages) + 1,
+                            ts=str(row.get("ts") or datetime.now(UTC).isoformat()),
+                            room_id=self.room_id,
+                            sender=str(row.get("sender") or "peer"),
+                            to=str(row.get("to") or "all"),
+                            tag=str(row.get("tag") or "message"),
+                            body=str(row.get("body") or ""),
+                        )
+                    )
         self._done_peers: dict[str, str] = {}
         self._removed_peers: dict[str, str] = {}
         self._membership_events: list[MembershipEvent] = []
         self._ledger: list[LedgerEntry] = []
+        if initial_ledger:
+            seen_ids: set[str] = set()
+            valid_statuses = {"proposed", "verified", "falsified", "open"}
+            for row in initial_ledger:
+                if not isinstance(row, dict):
+                    continue
+                eid = str(row.get("id") or f"L{len(self._ledger) + 1}")
+                if eid in seen_ids:
+                    continue
+                st = str(row.get("status") or "proposed").lower()
+                if st not in valid_statuses:
+                    st = "proposed"
+                entry = LedgerEntry(
+                    id=eid,
+                    ts=str(row.get("ts") or datetime.now(UTC).isoformat()),
+                    author=str(row.get("author") or "peer"),
+                    kind=str(row.get("kind") or "hypothesis"),
+                    status=st,  # type: ignore[arg-type]
+                    title=str(row.get("title") or eid),
+                    body=str(row.get("body") or ""),
+                    refs=[str(r) for r in (row.get("refs") or []) if r],
+                )
+                seen_ids.add(eid)
+                self._ledger.append(entry)
         self._shared_files: dict[str, bytes] = {}
+        if initial_shared_dir is not None and Path(initial_shared_dir).is_dir():
+            sroot = Path(initial_shared_dir)
+            skip_names = {
+                "room-transcript.json",
+                "room-transcript.jsonl",
+                "ledger.json",
+                "run-manifest.json",
+                "session.json",
+                "events.jsonl",
+                "shell_agent_trace.json",
+            }
+            for item in sorted(sroot.rglob("*")):
+                if not item.is_file() or item.name in skip_names or item.name.startswith("."):
+                    continue
+                if item.name in self._shared_files:
+                    continue
+                try:
+                    raw = item.read_bytes()
+                except OSError:
+                    continue
+                if len(raw) <= 2 * 1024 * 1024:
+                    self._shared_files[item.name] = raw
+        init_seq = len(self._messages)
         self._delivered_shared: dict[str, set[str]] = {p.name: set() for p in participants}
-        self._delivered_seq: dict[str, int] = {p.name: 0 for p in participants}
-        self._push_seq: dict[str, int] = {p.name: 0 for p in participants}
+        self._delivered_seq: dict[str, int] = {p.name: init_seq for p in participants}
+        self._push_seq: dict[str, int] = {p.name: init_seq for p in participants}
         self._spawned_count: int = 0
         self._last_activity_mono: float = time.monotonic()
         self._stop_reason: str = "running"
@@ -1338,6 +1402,7 @@ class CollabBridge:
                 )
         await self._sync_peers_roster()
         await self._sync_ledger()
+        await self._sync_shared_files()
         self._last_activity_mono = time.monotonic()
 
     async def add_peer(

@@ -887,7 +887,7 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
     # FastAPI `/forum/{session_id}` endpoints, Lean 4 inline Dockerfile compilation, and v0.5.0 Viz UI
     app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
     swarm_app = SwarmApp.model_validate_yaml(app_yaml)
-    assert swarm_app.version == "0.6.2"
+    assert swarm_app.version == "0.7.0"
     assert swarm_app.modal_timeout_sec == 14400
     assert swarm_app.environment is not None and swarm_app.environment.inline_dockerfile is not None
     assert "lean --version" in swarm_app.environment.inline_dockerfile
@@ -935,6 +935,7 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
             "username": "operator",
             "title": "Go deeper on orbit seeds",
             "body": "@lead spawn depth-2 sub-leads",
+            "wake": False,
         },
     )
     assert post_resp.status_code == 200
@@ -1063,3 +1064,80 @@ def test_dead_worker_reconciles_to_idle_and_steer_launches_next_turn(tmp_path: P
     assert body["action"] == "new_turn"
     assert body["status"] == "running"
     assert disp.dispatched == [("sess-stuck", 4, "can you keep going?")]
+
+    # 4. Stopping (`cancelled`) a session puts it to sleep — posting in the Forum wakes it right back up!
+    stop = client.post("/sessions/sess-stuck/stop")
+    assert stop.status_code == 200
+    assert stop.json()["status"] == "cancelled"
+    wake_forum = client.post(
+        "/forum/sess-stuck/topics",
+        json={
+            "username": "operator",
+            "title": "Resume H(668) Lean bridge",
+            "body": "@lead pick up right where Turn 3 left off",
+        },
+    )
+    assert wake_forum.status_code == 200
+    assert wake_forum.json()["action"] == "new_turn"
+    assert disp.dispatched[-1][0:2] == ("sess-stuck", 5)
+
+    # 5. Persistent cross-turn memory: CollabBridge seeds L1..L2 (next is L3), shared files, DMs,
+    #    and ForumStore marks prior-turn active agents as paused while retaining full history.
+    from flotilla.bridges.collab import CollabBridge
+    from flotilla.runtime.service_env import ServiceEnvironment
+    from flotilla.services.forum import ForumStore
+
+    shared_seed = tmp_path / "prior_shared"
+    shared_seed.mkdir()
+    (shared_seed / "GS.lean").write_text("theorem gs_ok : True := trivial\n", encoding="utf-8")
+
+    fdir = tmp_path / "persisted_forum"
+    f1 = ForumStore(fdir)
+    f1.register_agent("lead", model="anthropic/claude-opus-5-5", focus="Lean track")
+    f1.register_agent(
+        "lean-gs", model="anthropic/claude-opus-5-5", focus="GS theorem", spawned_by="lead", depth=1
+    )
+    f1.create_topic("lead", title="Lean bridge", raw="Keep going")
+
+    # Waking up on Turn N+1 reloads Topic #1 and marks prior-turn sandboxes as paused
+    f2 = ForumStore(fdir)
+    assert f2.mark_prior_agents_paused() == 2
+    assert len(f2.list_topics()) == 1
+    assert all(a.status == "paused" for a in f2.list_agents())
+
+    base_env = LocalIsolatedMultiServiceEnv(tmp_path / "wake_containers")
+    lead_env = ServiceEnvironment(base_env, "main")
+    bridge = CollabBridge(
+        room_id="research-room",
+        board=BoardConfig(dynamic=True, allow_spawn="any"),
+        participants=[CollabParticipant(name="lead", service="main", leader=True)],
+        service_envs={"lead": lead_env},
+        initial_ledger=[
+            {
+                "id": "L1",
+                "author": "lead",
+                "kind": "lemma",
+                "status": "verified",
+                "title": "Parity",
+            },
+            {"id": "L2", "author": "lean-gs", "kind": "proof", "status": "verified", "title": "GS"},
+        ],
+        initial_shared_dir=shared_seed,
+        initial_messages=[
+            {"sender": "lean-gs", "to": "lead", "tag": "dm", "body": "GS.lean compiles clean"}
+        ],
+    )
+    assert [e.id for e in bridge.ledger_entries] == ["L1", "L2"]
+    assert bridge.shared_file_names == ["GS.lean"]
+    assert len(bridge.read_dms_for_peer("lead")) == 1
+    assert bridge.consume_unread_for_peer("lead") == []  # Prior DMs don't spam unread!
+    assert bridge._ingest_ledger_item(
+        {
+            "author": "lead",
+            "kind": "result",
+            "status": "verified",
+            "title": "Bridge",
+            "refs": ["L2"],
+        }
+    )
+    assert [e.id for e in bridge.ledger_entries] == ["L1", "L2", "L3"]

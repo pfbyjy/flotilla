@@ -12,7 +12,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from flotilla.control import ControlChannel, ControlMessage, FileControlChannel
+from flotilla.control import ControlChannel, ControlMessage, FileControlChannel, SessionMemory
 from flotilla.events import EventLog, SwarmEvent
 from flotilla.models.app import SwarmApp
 from flotilla.models.run import VerifierSpec
@@ -292,6 +292,38 @@ class SessionManager:
     def _event_log(self, session_id: str) -> EventLog:
         return EventLog(self.session_dir(session_id) / "events.jsonl", run_id=session_id)
 
+    def ensure_session_forum_dir(self, session_id: str) -> Path:
+        """Return durable session-level `system/forum`, migrating from prior turns if needed."""
+        sdir = self.session_dir(session_id)
+        fdir = sdir / "system" / "forum"
+        fdir.mkdir(parents=True, exist_ok=True)
+        has_state = any(
+            (fdir / fn).is_file()
+            for fn in ("topics.jsonl", "posts.jsonl", "agents.json", "bounties.jsonl")
+        )
+        if not has_state:
+            turns_dir = sdir / "turns"
+            if turns_dir.is_dir():
+                for tdir in sorted(turns_dir.iterdir(), reverse=True):
+                    if not tdir.is_dir():
+                        continue
+                    for cand in sorted(tdir.glob("trials/*/step_artifacts/*/system/forum")):
+                        if cand.is_dir() and any(
+                            (cand / fn).is_file()
+                            for fn in (
+                                "topics.jsonl",
+                                "posts.jsonl",
+                                "agents.json",
+                                "bounties.jsonl",
+                            )
+                        ):
+                            for item in cand.iterdir():
+                                if item.is_file() and not (fdir / item.name).exists():
+                                    with contextlib.suppress(OSError):
+                                        shutil.copy2(item, fdir / item.name)
+                            return fdir
+        return fdir
+
     def save_session(self, record: SessionRecord) -> None:
         record.updated_at = datetime.now(UTC).isoformat()
         path = self._record_path(record.session_id)
@@ -557,9 +589,6 @@ class SessionManager:
                 "start a new session."
             )
 
-        if rec.status == "cancelled":
-            raise RuntimeError(f"Session '{session_id}' was stopped; start a new session.")
-
         next_turn = rec.turns + 1
         rec.turns = next_turn
         rec.status = "running"
@@ -572,7 +601,7 @@ class SessionManager:
         )
         self._event_log(session_id).emit(
             "session_status",
-            data={"status": "running", "detail": f"Processing turn {next_turn}..."},
+            data={"status": "running", "detail": f"Waking swarm for turn {next_turn}..."},
         )
         self.save_session(rec)
 
@@ -589,12 +618,7 @@ class SessionManager:
     ) -> tuple[SessionRecord, Literal["steered", "new_turn"]]:
         rec = self.load_session(session_id)
         if rec.status != "running":
-            if (
-                msg.op in ("steer", "user_message")
-                and msg.body.strip()
-                and rec.mode == "session"
-                and rec.status != "cancelled"
-            ):
+            if msg.op in ("steer", "user_message") and msg.body.strip() and rec.mode == "session":
                 return await self.send_message(
                     session_id,
                     message=msg.body.strip(),
@@ -604,7 +628,7 @@ class SessionManager:
                 return rec, "steered"
             raise RuntimeError(
                 f"Session '{session_id}' is not currently running (status: {rec.status}). "
-                "Send a follow-up message to launch the next turn."
+                "Send a follow-up message to wake the swarm."
             )
         channel = self.dispatcher.control_channel_for(session_id)
         channel.push(msg)
@@ -686,12 +710,105 @@ class SessionManager:
             if m.role in ("user", "assistant")
         ]
 
+        # Build durable cross-turn SessionMemory (Forum, Research Ledger, Shared Files, DMs)
+        forum_dir = self.ensure_session_forum_dir(session_id)
+        initial_ledger: list[dict[str, Any]] = []
+        initial_dms: list[dict[str, Any]] = []
+        wake_message = message
+        if turn > 1:
+            from flotilla.viz.renderer import _build_forum_from_events, _build_ledger_from_events
+
+            prior_events = self.load_all_events(session_id)
+            initial_ledger = _build_ledger_from_events(prior_events, fallback_dir=sdir)
+            prior_forum = _build_forum_from_events(prior_events, fallback_dir=forum_dir)
+            for ev in prior_events:
+                if ev.kind == "message" and ev.actor and ev.actor != "system":
+                    tgt = str(ev.target or "all")
+                    if tgt != "all" and not tgt.startswith("#"):
+                        initial_dms.append(
+                            {
+                                "ts": ev.ts,
+                                "sender": ev.actor,
+                                "to": tgt,
+                                "tag": str((ev.data or {}).get("tag") or "dm"),
+                                "body": str((ev.data or {}).get("body") or ""),
+                            }
+                        )
+            initial_dms = initial_dms[-60:]
+
+            brief_lines: list[str] = [
+                f"## Resuming Persistent Swarm Session (Turn {turn})",
+                "This swarm is waking up with its FULL prior memory already loaded into your tools:",
+            ]
+            if initial_ledger:
+                next_lid = f"L{len(initial_ledger) + 1}"
+                brief_lines.append(
+                    f"- **Research Ledger (`read_ledger`)**: {len(initial_ledger)} prior entries loaded "
+                    f"(next new ID is `{next_lid}` — do NOT redo already-verified entries):"
+                )
+                for row in initial_ledger[-12:]:
+                    brief_lines.append(
+                        f"  - `{row.get('id')}` [{row.get('status')}/{row.get('kind')}] "
+                        f"{str(row.get('title') or '')[:110]}"
+                    )
+            topics = prior_forum.get("topics") or []
+            if topics:
+                brief_lines.append(
+                    f"- **Public Forum (`forum_topics`)**: {len(topics)} active thread(s) already loaded:"
+                )
+                for t in topics[-8:]:
+                    brief_lines.append(
+                        f"  - Topic #{t.get('id')}: {str(t.get('title') or '')[:100]} "
+                        f"({len(t.get('posts') or [])} posts)"
+                    )
+            open_bounties = [
+                b for b in (prior_forum.get("bounties") or []) if b.get("status") != "resolved"
+            ]
+            if open_bounties:
+                brief_lines.append(
+                    f"- **Open Bounties (`bounty_board`)**: {len(open_bounties)} unresolved"
+                )
+            if prior_outputs is not None and prior_outputs.is_dir():
+                fnames = sorted({p.name for p in prior_outputs.rglob("*") if p.is_file()})
+                if fnames:
+                    sample = ", ".join(f"`{n}`" for n in fnames[:20])
+                    extra = f" (+{len(fnames) - 20} more)" if len(fnames) > 20 else ""
+                    brief_lines.append(
+                        f"- **Shared Files (`fetch_file` & `/inputs/previous_turn`)**: {sample}{extra}"
+                    )
+            brief_lines.append(
+                "- **Sandboxes**: Previous turn's worker sandboxes have shut down; you have a fresh "
+                "full sandbox budget — spawn whatever specialists you need to pick up right where "
+                "the swarm left off."
+            )
+            recent_msgs = [
+                ev
+                for ev in prior_events
+                if ev.kind in ("forum_post", "message", "ledger_entry") and ev.actor != "system"
+            ][-6:]
+            if recent_msgs:
+                brief_lines.append("- **Latest activity right before sleep**:")
+                for ev in recent_msgs:
+                    d = ev.data or {}
+                    snippet = str(d.get("title") or d.get("raw") or d.get("body") or "").replace(
+                        "\n", " "
+                    )[:140]
+                    brief_lines.append(f"  - `{ev.kind}` by `@{ev.actor or 'peer'}`: {snippet}")
+            wake_message = "\n".join(brief_lines) + "\n\n" + message
+
+        session_memory = SessionMemory(
+            forum_dir=forum_dir,
+            initial_ledger=initial_ledger,
+            initial_shared_dir=prior_outputs,
+            initial_messages=initial_dms,
+        )
+
         channel = self.dispatcher.control_channel_for(session_id)
         log = self._event_log(session_id)
 
         try:
             wf = self.swarm_app.build_turn_workflow(
-                message=message,
+                message=wake_message,
                 consumer_inputs=rec.inputs,
                 history=prior_history,
                 context_file=turn_dir / "app_context.json",
@@ -706,6 +823,7 @@ class SessionManager:
                 settings=self.settings,
                 backend=self.backend,
                 control_channel=channel,
+                session_memory=session_memory,
             ) as run:
                 await run.workflow(wf, base_dir=self.base_dir)
                 manifest = run.save_manifest()
