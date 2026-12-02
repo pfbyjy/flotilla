@@ -27,6 +27,82 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 
 _MAX_INLINE_B64_CHARS = 32_000
 
+KILL_EXEC_PROCESSES_SCRIPT = r"""
+process() {
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  set -- ${stat##*) }
+  printf '%s %s %s\n' "$2" "$1" "${20}"
+}
+container_cgroup() {
+  group=$(cat "/proc/$1/cgroup" 2>/dev/null) || return 1
+  case "${group##*/}" in harbor-exec-*) group=${group%/*} ;; esac
+  printf '%s\n' "${group%/}"
+}
+if ! group=$(container_cgroup "$$"); then
+  echo "Could not read the service's cgroup" >&2
+  exit 1
+fi
+service_pid=
+service_start=
+for dir in /proc/[0-9]*; do
+  pid=${dir#/proc/}
+  [ "$(container_cgroup "$pid")" = "$group" ] || continue
+  info=$(process "$pid") || continue
+  set -- $info
+  [ "$1" = 0 ] || continue
+  if [ -z "$service_start" ] || [ "$3" -lt "$service_start" ] ||
+      { [ "$3" -eq "$service_start" ] && [ "$pid" -lt "$service_pid" ]; }; then
+    service_pid=$pid
+    service_start=$3
+  fi
+done
+if [ -z "$service_pid" ] || [ "$service_pid" = "$$" ]; then
+  echo "Could not identify the service's initial process" >&2
+  exit 1
+fi
+own=" $service_pid "
+pid=$$
+while [ "$pid" -gt 0 ]; do
+  own="$own$pid "
+  info=$(process "$pid") || break
+  pid=${info%% *}
+done
+while :; do
+  targets=""
+  for dir in /proc/[0-9]*; do
+    target=${dir#/proc/}
+    [ "$(container_cgroup "$target")" = "$group" ] || continue
+    info=$(process "$target") || continue
+    set -- $info
+    case "$2" in Z|X) continue ;; esac
+    pid=$target
+    while [ "$pid" -gt 1 ]; do
+      case "$own" in *" $pid "*) break ;; esac
+      parent=${info%% *}
+      if [ "$parent" = 0 ]; then targets="$targets $target:$3"; break; fi
+      pid=$parent
+      info=$(process "$pid") || break
+    done
+  done
+  [ -z "$targets" ] && exit 0
+  for entry in $targets; do
+    target=${entry%:*}
+    started=${entry#*:}
+    info=$(process "$target") || continue
+    set -- $info
+    [ "$3" = "$started" ] || continue
+    case "$2" in Z|X) continue ;; esac
+    if ! error=$(kill -KILL "$target" 2>&1) && info=$(process "$target"); then
+      set -- $info
+      [ "$3" = "$started" ] || continue
+      case "$2" in Z|X) continue ;; esac
+      printf 'PID %s: %s\n' "$target" "$error" >&2
+      exit 1
+    fi
+  done
+done
+"""
+
 
 class ServiceEnvironment:
     """Service-scoped proxy around a Harbor `BaseEnvironment`."""
@@ -263,6 +339,25 @@ class ServiceEnvironment:
             f"Service '{self._service}' did not become ready within {timeout_sec}s"
             + (f" ({last_err})" if last_err else "")
         )
+
+    async def kill_exec_processes(self) -> None:
+        """Kill every process started through exec in this service, and their descendants.
+
+        Processes are matched by the container's cgroup (per-exec `harbor-exec-*` child
+        cgroups count as the container's). The container's initial process, which is the
+        earliest process with parent PID 0 in that cgroup even when another service owns
+        PID 1 in a shared PID namespace, keeps running with its descendants, so the service
+        stays up and can be reused. A process that detached and was re-parented to the
+        container's init counts as one of its descendants and is left running. Requires
+        Linux `/proc`; raises `RuntimeError` when the script cannot identify or kill the
+        processes.
+        """
+        res = await self.exec(KILL_EXEC_PROCESSES_SCRIPT, user="root")
+        if res.return_code != 0:
+            raise RuntimeError(
+                f"Could not kill exec processes on service '{self._service}' "
+                f"(exit {res.return_code}): {(res.stderr or res.stdout or '').strip()}"
+            )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._base, name)
