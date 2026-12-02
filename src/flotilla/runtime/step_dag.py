@@ -33,6 +33,7 @@ from harbor.models.task.config import VerifierEnvironmentMode
 from harbor.models.trial.config import AgentConfig as HarborAgentConfig
 from harbor.models.trial.paths import EnvironmentPaths
 from harbor.models.trial.result import ExceptionInfo, StepResult, TimingInfo
+from harbor.trial.sync_trajectory import sync_trajectory
 from harbor.trial.trial import load_model_usage_from_trajectory, resolve_task_verifier_mode
 
 from flotilla.agents.shell_agent import (
@@ -575,7 +576,10 @@ class FlotillaDagRunner:
         )
         rt_token = set_active_agent_context(effective_rt)
         try:
-            async with self._acquire_provider_slot(provider):
+            async with (
+                self._acquire_provider_slot(provider),
+                sync_trajectory(svc_env, agent, logs_dir),  # type: ignore[arg-type]
+            ):
                 with (
                     svc_env.with_default_user(self.config.agent.user),
                     svc_env.scoped_exec_env(merged_env),
