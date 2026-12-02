@@ -75,20 +75,12 @@ class ControlRequest(BaseModel):
 
 
 class LedgerEntry(BaseModel):
-    """Structured research claim, lemma, experiment, refutation, or dead end shared across a swarm."""
+    """Structured hypothesis, design, experiment, finding, refutation, or dead end shared across a swarm."""
 
     id: str
     ts: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     author: str
-    kind: Literal[
-        "hypothesis",
-        "lemma",
-        "experiment",
-        "refutation",
-        "dead_end",
-        "subproblem",
-        "result",
-    ] = "hypothesis"
+    kind: str = "hypothesis"
     status: Literal["proposed", "verified", "falsified", "open"] = "proposed"
     title: str
     body: str
@@ -566,7 +558,7 @@ def main() -> int:
     p_ladd.add_argument(
         "--kind",
         default="hypothesis",
-        choices=["hypothesis", "lemma", "experiment", "refutation", "dead_end", "subproblem", "result"],
+        help="Entry kind (e.g. hypothesis, design, experiment, benchmark, finding, refutation, dead_end, subproblem, result, lemma).",
     )
     p_ladd.add_argument(
         "--status",
@@ -859,20 +851,120 @@ class CollabBridge:
     def stop_reason(self) -> str:
         return self._stop_reason
 
+    @staticmethod
+    def _recipient_set(to_field: str) -> set[str]:
+        return {part.strip().lstrip("@") for part in str(to_field or "").split(",") if part.strip()}
+
+    @classmethod
+    def _is_targeted_to(cls, msg: CollabMessage, peer_name: str) -> bool:
+        if msg.to == "all":
+            return True
+        return peer_name in cls._recipient_set(msg.to)
+
     def consume_unread_for_peer(self, peer_name: str, *, max_items: int = 5) -> list[CollabMessage]:
-        """Return new direct, broadcast, or human-steering messages since `peer_name`'s last check."""
+        """Return new direct, group-DM, broadcast, or human-steering messages since `peer_name`'s last check."""
         last_seq = self._push_seq.get(peer_name, 0)
         unseen = [
             m
             for m in self._messages
             if m.seq > last_seq
             and m.sender != peer_name
-            and m.to in ("all", peer_name)
+            and self._is_targeted_to(m, peer_name)
             and m.tag not in ("membership", "file_shared")
         ]
         if self._messages:
             self._push_seq[peer_name] = self._messages[-1].seq
         return unseen[-max_items:]
+
+    def post_message_direct(
+        self,
+        *,
+        sender: str,
+        to: str = "all",
+        body: str,
+        tag: str = "message",
+        recipients: list[str] | None = None,
+    ) -> CollabMessage:
+        """Append a room broadcast, 1-on-1 DM, or Group DM in-process with zero container exec latency."""
+        if recipients:
+            clean_recips = sorted(
+                {
+                    r.strip().lstrip("@")
+                    for r in recipients
+                    if r and r.strip() and r.strip() != sender
+                }
+            )
+            eff_to = ",".join(clean_recips) if clean_recips else "all"
+            eff_tag = (
+                "group_dm" if len(clean_recips) > 1 else ("dm" if len(clean_recips) == 1 else tag)
+            )
+        else:
+            raw_parts = [p.strip().lstrip("@") for p in str(to or "all").split(",") if p.strip()]
+            if len(raw_parts) > 1:
+                eff_to = ",".join(sorted({p for p in raw_parts if p != sender})) or "all"
+                eff_tag = "group_dm" if "," in eff_to else "dm"
+            else:
+                eff_to = raw_parts[0] if raw_parts else "all"
+                eff_tag = tag or ("dm" if eff_to != "all" else "message")
+        msg = CollabMessage(
+            seq=len(self._messages) + 1,
+            ts=datetime.now(UTC).isoformat(),
+            room_id=self.room_id,
+            sender=sender,
+            to=eff_to,
+            tag=eff_tag,
+            body=body,
+        )
+        self._messages.append(msg)
+        self._last_activity_mono = time.monotonic()
+        if self._event_log is not None:
+            participants = (
+                sorted({sender, *self._recipient_set(eff_to)})
+                if eff_to != "all" and not eff_to.startswith("#")
+                else []
+            )
+            self._event_log.emit(
+                "message",
+                node=self._node_name,
+                room_id=self.room_id,
+                actor=msg.sender,
+                target=msg.to,
+                data={
+                    "seq": msg.seq,
+                    "tag": msg.tag,
+                    "body": msg.body,
+                    **({"participants": participants} if participants else {}),
+                },
+            )
+        return msg
+
+    def read_dms_for_peer(
+        self,
+        peer_name: str,
+        *,
+        with_peer: str | None = None,
+        limit: int = 30,
+    ) -> list[CollabMessage]:
+        """Return 1-on-1 and Group DMs involving `peer_name` (optionally filtered to `with_peer`)."""
+        out: list[CollabMessage] = []
+        for m in self._messages:
+            if m.to in ("all", "") or m.to.startswith("#") or m.sender == "system":
+                continue
+            members = {m.sender, *self._recipient_set(m.to)}
+            if peer_name not in members:
+                continue
+            if with_peer and with_peer not in members:
+                continue
+            out.append(m)
+        return out[-limit:]
+
+    @property
+    def ledger_entries(self) -> list[LedgerEntry]:
+        return list(self._ledger)
+
+    @property
+    def shared_file_names(self) -> list[str]:
+        return sorted(self._shared_files.keys())
 
     @property
     def leader_name(self) -> str | None:
@@ -907,7 +999,7 @@ class CollabBridge:
             f'- `{cli} reply "<message>"` (send a direct user-facing response)',
             f"- `{cli} read --wait 15` (read unread peer or user messages)",
             f"- `{cli} history` (view full room transcript)",
-            f'- `{cli} ledger add --kind <hypothesis|lemma|experiment|refutation|dead_end|subproblem|result> --title "..." "<details>"` (record structured findings in the shared Research Ledger)',
+            f'- `{cli} ledger add --kind <hypothesis|design|experiment|benchmark|finding|refutation|dead_end|subproblem|result> --title "..." "<details>"` (record structured findings in the shared Research Ledger)',
             f"- `{cli} ledger list` (read all peers' hypotheses, verified results, refutations, and dead ends)",
             f"- `{cli} share <path>` / `{cli} shared` / `{cli} fetch <name> [dest]` (share scripts, proofs, or data across isolated peer sandboxes)",
             f'- `{cli} done "<summary>"` when your work in this room is complete.',
@@ -1407,7 +1499,7 @@ class CollabBridge:
                 m
                 for m in self._messages
                 if m.seq > last_seq
-                and (m.to in ("all", participant.name) or m.sender == participant.name)
+                and (self._is_targeted_to(m, participant.name) or m.sender == participant.name)
             ]
             for msg in pending:
                 inbox_file = f"{room_dir}/inbox/{msg.seq:06d}.json"
@@ -1542,26 +1634,39 @@ class CollabBridge:
                 target = ext.target
                 if target == "lead":
                     target = self.leader_name or "all"
+                recips = self._recipient_set(target)
+                is_group = len(recips) > 1 and target != "all"
+                msg_tag = "group_dm" if is_group else ext.op
                 msg = CollabMessage(
                     seq=len(self._messages) + 1,
                     ts=ext.ts,
                     room_id=self.room_id,
                     sender=ext.actor,
-                    to=target,
-                    tag=ext.op,
+                    to=",".join(sorted(recips)) if is_group else target,
+                    tag=msg_tag,
                     body=ext.body,
                 )
                 self._messages.append(msg)
                 added += 1
                 self._last_activity_mono = time.monotonic()
                 if self._event_log is not None:
+                    participants = (
+                        sorted({msg.sender, *recips})
+                        if msg.to != "all" and not msg.to.startswith("#")
+                        else []
+                    )
                     self._event_log.emit(
                         "message",
                         node=self._node_name,
                         room_id=self.room_id,
                         actor=msg.sender,
                         target=msg.to,
-                        data={"seq": msg.seq, "tag": msg.tag, "body": msg.body},
+                        data={
+                            "seq": msg.seq,
+                            "tag": msg.tag,
+                            "body": msg.body,
+                            **({"participants": participants} if participants else {}),
+                        },
                     )
             elif process_control and ext.op == "spawn" and ext.peer:
                 req = ControlRequest(

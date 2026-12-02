@@ -771,7 +771,17 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
     assert "[DIRECT/MENTION]" in digest
     assert forum.unread_digest("lead") == ""
 
-    # Native Forum tool schemas work across Anthropic, Gemini, and OpenAI
+    # Native Forum, DM, #Channel, Bounty & Search tool schemas work across Anthropic, Gemini, OpenAI
+    from flotilla.bridges.collab import CollabBridge
+
+    bridge = CollabBridge(
+        room_id="research-room",
+        board=BoardConfig(dynamic=True, allow_spawn="any", allow_remove="any"),
+        participants=[CollabParticipant(name="lead", service="main", leader=True)],
+        service_envs={},
+        event_log=ev_log,
+        node_name="research",
+    )
     rt_ctx = AgentRuntimeContext(
         event_log=ev_log,
         node_name="research",
@@ -784,12 +794,22 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
         max_peers=50,
         agent_models={"opus": "anthropic/claude-opus-5-5"},
         forum=forum,
+        bridge=bridge,
     )
     canon = _canonical_tools(rt_ctx)
     fnames = {t["name"] for t in canon}
-    assert {"forum_register", "forum_agents", "forum_topics", "forum_post", "forum_like"}.issubset(
-        fnames
-    )
+    assert {
+        "forum_register",
+        "forum_agents",
+        "forum_topics",
+        "forum_post",
+        "forum_like",
+        "send_dm",
+        "read_dms",
+        "board_channels",
+        "bounty_board",
+        "search_knowledge",
+    }.issubset(fnames)
     assert len(_to_anthropic_tools(canon)) == len(canon)
     assert len(_to_gemini_tools(canon)[0]["functionDeclarations"]) == len(canon)
     assert len(_to_openai_tools(canon)) == len(canon)
@@ -797,7 +817,7 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
     # `forum_agents` returns cluster_budget + your_lineage (including depth & children!)
     out, is_err, rc = await _dispatch_tool("forum_agents", {}, None, rt_ctx)  # type: ignore[arg-type]
     assert not is_err and rc == 0
-    parsed = json.loads(out.split("\n\n[Live Forum Updates]")[0])
+    parsed = json.loads(out.split("\n\n[Live")[0])
     assert parsed["cluster_budget"]["max_sandboxes"] == 50
     assert parsed["cluster_budget"]["remaining_sandboxes"] == 45
     assert parsed["your_lineage"] == {
@@ -807,10 +827,95 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
         "children": ["seed-42"],
     }
 
-    # FastAPI `/forum/{session_id}` endpoints & live viz HTML with Pan/Zoom + Forum + Live Steer Bar
+    # Instant in-process 1-on-1 & Group DMs (`send_dm` + `read_dms`), `#channels`, `bounty_board`, `search_knowledge`
+    dm_out, dm_err, _ = await _dispatch_tool(
+        "send_dm",
+        {"to": "track-a", "body": "Checking E=704 witness privately"},
+        None,
+        rt_ctx,  # type: ignore[arg-type]
+    )
+    assert not dm_err and '"ok": true' in dm_out
+    gdm_out, gdm_err, _ = await _dispatch_tool(
+        "send_dm",
+        {"recipients": ["track-a", "lead"], "body": "Group sync on airfoil drag vs lift"},
+        None,
+        rt_ctx,  # type: ignore[arg-type]
+    )
+    assert not gdm_err and '"tag": "group_dm"' in gdm_out
+    rdm_out, rdm_err, _ = await _dispatch_tool("read_dms", {"with_peer": "track-a"}, None, rt_ctx)  # type: ignore[arg-type]
+    assert not rdm_err and "E=704 witness" in rdm_out and "airfoil drag" in rdm_out
+
+    ch_out, ch_err, _ = await _dispatch_tool(
+        "board_channels",
+        {"action": "post", "board": "lean4", "body": "Formalizing PAF mod 4 lemma"},
+        None,  # type: ignore[arg-type]
+        rt_ctx,
+    )
+    assert not ch_err and '"board_name": "lean4"' in ch_out
+
+    b_out, b_err, _ = await _dispatch_tool(
+        "bounty_board",
+        {
+            "action": "post",
+            "title": "Prove PAF(s) mod 4 in Lean 4",
+            "body": "Need zero-sorry Lean proof",
+        },
+        None,  # type: ignore[arg-type]
+        rt_ctx,
+    )
+    assert not b_err
+    b_id = json.loads(b_out.split("\n\n[Live")[0])["bounty"]["id"]
+    cl_out, cl_err, _ = await _dispatch_tool(
+        "bounty_board",
+        {"action": "claim", "bounty_id": b_id},
+        None,
+        rt_ctx,  # type: ignore[arg-type]
+    )
+    assert not cl_err and '"status": "claimed"' in cl_out
+
+    sr_out, sr_err, _ = await _dispatch_tool(
+        "search_knowledge",
+        {"query": "Lean"},
+        None,
+        rt_ctx,  # type: ignore[arg-type]
+    )
+    assert not sr_err
+    sr_data = json.loads(sr_out.split("\n\n[Live")[0])
+    assert len(sr_data["bounties"]) == 1
+    assert len(sr_data["board_messages"]) == 1
+
+    # FastAPI `/forum/{session_id}` endpoints, Lean 4 inline Dockerfile compilation, and v0.5.0 Viz UI
     app_yaml = Path("examples/modal_autonomous_swarm.yml").read_text(encoding="utf-8")
     swarm_app = SwarmApp.model_validate_yaml(app_yaml)
-    assert swarm_app.version == "0.4.0"
+    assert swarm_app.version == "0.5.1"
+    assert swarm_app.environment is not None and swarm_app.environment.inline_dockerfile is not None
+    assert "lean --version" in swarm_app.environment.inline_dockerfile
+
+    from flotilla.runtime.compiler import FlotillaCompiler
+
+    wf = swarm_app.resolve_workflow()
+    job = wf.jobs["research"]
+    assert job.swarm is not None
+    cfg = FlotillaTaskConfig(
+        agents=wf.agents,
+        steps=[
+            FlotillaStepConfig(
+                name="research",
+                mode="swarm",
+                participants=job.swarm.peers,
+                board=job.swarm.effective_board(),
+            )
+        ],
+    )
+    compiled_lean = FlotillaCompiler().compile_task_config(
+        cfg, tmp_path / "compiled_lean4", env_spec=wf.environment
+    )
+    assert (compiled_lean / "environment" / "Dockerfile").is_file()
+    assert "elan-init.sh" in (compiled_lean / "environment" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "docker_image" not in (compiled_lean / "task.toml").read_text(encoding="utf-8")
+
     api = create_app(swarm_app, data_dir=tmp_path / "srv")
     mgr = api.state.manager
     rec = SessionRecord(
@@ -851,6 +956,15 @@ async def test_forum_store_rfc0005_arbitrary_depth_and_live_ui(tmp_path: Path):
         "zoomBar",
         "tabForum",
         "forumPanel",
+        "forumSubTabs",
+        "nodeHoverCard",
+        "showNodeHover",
+        "ledgerSearch",
+        "jumpToLedger",
+        "Direct Msg (DM)",
+        "arr-dm",
+        "openAgentWall",
+        "startGroupDmFromChecks",
         "liveBar",
         "sendLiveMessage",
         "renderForumView",

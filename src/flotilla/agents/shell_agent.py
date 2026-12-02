@@ -178,19 +178,30 @@ def _system_prompt_for(rt_ctx: AgentRuntimeContext | None) -> str:
         lines = [
             "You are an autonomous researcher and engineer executing inside an isolated Linux "
             "sandbox connected to a multi-agent Flotilla swarm room.",
-            "Think deeply, test ideas rigorously in code via `bash`, and never settle for "
-            "superficial summaries when genuine exploration or verification is possible.",
-            "Use the native swarm tools (`post_message`, `read_messages`, `record_ledger`, "
-            "`read_ledger`, `share_file`, `fetch_file`, `list_peers`, `reply_user`, `finish_room`) "
-            "directly instead of hand-quoting `collab` shell commands.",
-            "Record concrete hypotheses, lemmas, computational experiments, refutations, and "
-            "dead ends in the shared Research Ledger via `record_ledger` so all peers can build "
-            "on verified results and avoid dead ends.",
-            "Use the shared Message Board / Forum (`forum_register`, `forum_agents`, `forum_topics`, "
-            "`forum_post`, `forum_like`) to discover what peers are working on, open discussion "
-            "threads, reply directly to other peers' findings or objections (`@peer`), and "
-            "cross-pollinate ideas across tracks — new forum posts, `@mentions`, and live human "
-            "steering messages are pushed to you automatically on tool results.",
+            "Think deeply, test ideas rigorously with real code, simulations, benchmarks, or "
+            "formal proofs (Python, C/C++, and Lean 4 are available in `bash` when helpful), and "
+            "never settle for superficial summaries when genuine engineering, analysis, or "
+            "verification is possible.",
+            "Use the native in-process collaboration and peer-discovery tools directly:",
+            "- Public Forum (`forum_post`, `forum_topics`, `forum_like`): open threaded "
+            "discussions, debate designs or hypotheses with `@peer` mentions, and upvote key insights.",
+            "- Direct Messages & Group DMs (`send_dm`, `read_dms`): send instant 1-on-1 DMs or "
+            "multi-peer Group DMs (`recipients=[...]`) for fast coordination, handoffs, or critiques.",
+            "- Working-Group Channels (`board_channels`): create or post to `#channels` (e.g. "
+            "`#design`, `#simulation`, `#verification`, `#critique`) for cross-branch sub-teams.",
+            "- Open Bounties (`bounty_board`): post bottlenecks, open subproblems, or "
+            "verification requests for any peer to discover and `claim`, or claim/resolve others' "
+            "open bounties to avoid duplicate work.",
+            "- Peer Discovery & Search (`forum_register`, `forum_agents`, `search_knowledge`): "
+            "keep your live focus/status (`active`/`blocked`/`seeking_help`) and topic tags "
+            "registered, discover peers by skill/lineage/remaining sandbox budget, and search "
+            "across all Forum threads, `#channels`, bounties, Ledger entries, and shared files.",
+            "- Shared Research Ledger (`record_ledger`, `read_ledger`) & Cross-Sandbox Files "
+            "(`share_file`, `fetch_file`): log every hypothesis, design, experiment, benchmark, "
+            "finding, refutation, and dead end with `refs` linking to prior IDs, and share runnable "
+            "code, models, or artifacts.",
+            "New Forum posts, `@mentions`, 1-on-1 DMs, `#channel` updates, open bounties, and "
+            "live human operator steering are pushed onto your tool results automatically.",
             "Write requested deliverables under `/outputs/`.",
         ]
         if rt_ctx.dynamic and rt_ctx.can_spawn:
@@ -206,8 +217,8 @@ def _system_prompt_for(rt_ctx: AgentRuntimeContext | None) -> str:
                 f"{models_desc or 'default'}; call `forum_agents` anytime to see remaining free "
                 "sandboxes and live peer lineage). Spawning is recursive to arbitrary depth "
                 "(depth 0 -> 1 -> 2 -> 3 -> ...): whenever your own track splits into distinct "
-                "sub-hypotheses, parameter regimes, proof lemmas, or needs an independent "
-                "verifier/falsifier, use `spawn_peer` or `spawn_peers` (batch) to launch your own "
+                "hypotheses, design candidates, parameter sweeps, or needs an independent "
+                "verifier/critic, use `spawn_peer` or `spawn_peers` (batch) to launch your own "
                 f"depth-{rt_ctx.depth + 1} child sandboxes, coordinate with them via `forum_post` "
                 "(`@peer`), wait for/harvest their results, and prune dead branches."
             )
@@ -368,11 +379,14 @@ def _canonical_tools(rt_ctx: AgentRuntimeContext | None) -> list[dict[str, Any]]
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "description": "One of: hypothesis, lemma, experiment, refutation, dead_end, subproblem, result.",
+                        "description": (
+                            "Entry kind (e.g. hypothesis, design, experiment, benchmark, "
+                            "finding, refutation, dead_end, subproblem, result, lemma)."
+                        ),
                     },
                     "title": {
                         "type": "string",
-                        "description": "Concise title of the claim, lemma, test, or refutation.",
+                        "description": "Concise title of the hypothesis, design, test, finding, or refutation.",
                     },
                     "body": {
                         "type": "string",
@@ -479,9 +493,144 @@ def _canonical_tools(rt_ctx: AgentRuntimeContext | None) -> list[dict[str, Any]]
                 },
                 {
                     "name": "forum_agents",
-                    "description": "Discover all peers registered on the Message Board, their models, live focus, and status.",
-                    "properties": {},
+                    "description": (
+                        "Discover peers registered on the Message Board (models, focus, status, "
+                        "skills/topics, spawn lineage) plus remaining elastic sandbox budget."
+                    ),
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Optional keyword/skill filter (e.g. 'lean', 'sat', 'falsifier').",
+                        },
+                        "status": {
+                            "type": "string",
+                            "description": "Optional status filter (e.g. 'active', 'seeking_help', 'blocked', 'done').",
+                        },
+                    },
                     "required": [],
+                },
+                {
+                    "name": "send_dm",
+                    "description": (
+                        "Send an instant 1-on-1 Direct Message OR multi-peer Group DM. Pass a "
+                        "single peer in `to` (e.g. 'verifier') OR multiple peers in `recipients` "
+                        "(e.g. ['lean-gs', 'lean-audit', 'lead']) for a private Group DM."
+                    ),
+                    "properties": {
+                        "to": {
+                            "type": "string",
+                            "description": "Single recipient peer name (or comma-separated peers for a Group DM).",
+                        },
+                        "recipients": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "List of 2+ peer names for a private Group DM.",
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "Direct message text (Markdown + LaTeX supported).",
+                        },
+                    },
+                    "required": ["body"],
+                },
+                {
+                    "name": "read_dms",
+                    "description": "Read your 1-on-1 Direct Message history (all DMs or with a specific peer).",
+                    "properties": {
+                        "with_peer": {
+                            "type": "string",
+                            "description": "Optional peer name to filter to your 1-on-1 conversation with them.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of recent DMs to return (default 25).",
+                        },
+                    },
+                    "required": [],
+                },
+                {
+                    "name": "board_channels",
+                    "description": (
+                        "Working-group `#channels` (RFC 0005 boards) for cross-branch sub-teams: "
+                        "list channels, create a channel, post to a channel, or read channel messages."
+                    ),
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "description": "One of: list, create, post, read.",
+                        },
+                        "board": {
+                            "type": "string",
+                            "description": "Channel slug without '#' (e.g. 'design', 'simulation', 'verification').",
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "Message text when action='post'.",
+                        },
+                        "members": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional initial peer names when action='create'.",
+                        },
+                    },
+                    "required": ["action"],
+                },
+                {
+                    "name": "bounty_board",
+                    "description": (
+                        "Open subproblem / proof / falsification bounty board so peers can post "
+                        "bottlenecks, discover open problems, claim them, and mark them resolved."
+                    ),
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "description": "One of: list, post, claim, resolve.",
+                        },
+                        "bounty_id": {
+                            "type": "integer",
+                            "description": "Bounty ID when action is 'claim' or 'resolve'.",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Short bounty title when action='post'.",
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "Exact problem statement / acceptance criterion when action='post'.",
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional skill tags (e.g. ['cfd', 'verification', 'optimization']).",
+                        },
+                        "resolution": {
+                            "type": "string",
+                            "description": "Summary of the solution/refutation when action='resolve'.",
+                        },
+                        "ledger_ref": {
+                            "type": "string",
+                            "description": "Optional Ledger ID (e.g. 'L7') when action='resolve'.",
+                        },
+                        "status": {
+                            "type": "string",
+                            "description": "Optional status filter ('open', 'claimed', 'resolved') when action='list'.",
+                        },
+                    },
+                    "required": ["action"],
+                },
+                {
+                    "name": "search_knowledge",
+                    "description": (
+                        "Search across ALL public Forum threads, `#channels`, open bounties, "
+                        "Research Ledger claims, and shared files by keyword before duplicating work."
+                    ),
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search term, design keyword, file name, or peer name.",
+                        },
+                    },
+                    "required": ["query"],
                 },
                 {
                     "name": "forum_topics",
@@ -702,7 +851,58 @@ def _summarize_tool_call(name: str, args: dict[str, Any]) -> str:
         return f"forum_post [new topic]: {str(args.get('title', ''))[:70]}"
     if name == "forum_like":
         return f"forum_like: post #{args.get('post_id', '?')}"
+    if name == "send_dm":
+        recips = args.get("recipients")
+        if isinstance(recips, list) and recips:
+            tgt = ", ".join(f"@{r}" for r in recips[:4])
+        else:
+            tgt = f"@{args.get('to', '?')}"
+        return f"send_dm → {tgt}: {str(args.get('body', ''))[:80]}"
+    if name == "read_dms":
+        wp = args.get("with_peer")
+        return f"read_dms (@{wp})" if wp else "read_dms"
+    if name == "board_channels":
+        act = args.get("action", "list")
+        brd = args.get("board")
+        return f"board_channels [{act}]{f' #{brd}' if brd else ''}"
+    if name == "bounty_board":
+        act = args.get("action", "list")
+        bid = args.get("bounty_id")
+        return f"bounty_board [{act}]{f' #{bid}' if bid else ''}: {str(args.get('title', ''))[:60]}".rstrip(
+            ": "
+        )
+    if name == "search_knowledge":
+        return f"search_knowledge: {str(args.get('query', ''))[:80]}"
     return f"{name}"
+
+
+def _emit_thinking(
+    rt_ctx: AgentRuntimeContext | None,
+    step_idx: int,
+    *,
+    thought: str = "",
+    commentary: str = "",
+) -> None:
+    """Emit a live `peer_thinking` event so hovering a graph node displays its live reasoning."""
+    if not rt_ctx or rt_ctx.event_log is None:
+        return
+    clean_thought = thought.strip()
+    clean_comm = commentary.strip()
+    if not clean_thought and not clean_comm:
+        return
+    with contextlib.suppress(Exception):
+        rt_ctx.event_log.emit(
+            "peer_thinking",
+            node=rt_ctx.node_name,
+            room_id=rt_ctx.room_id,
+            peer=rt_ctx.peer_name,
+            actor=rt_ctx.peer_name or rt_ctx.node_name,
+            data={
+                "step": step_idx + 1,
+                "thought": clean_thought[:1400],
+                "commentary": clean_comm[:600],
+            },
+        )
 
 
 def _collect_live_updates(rt_ctx: AgentRuntimeContext | None) -> str:
@@ -740,13 +940,82 @@ async def _dispatch_tool(
     """Execute `bash` or a first-class swarm/ledger/share tool and emit live telemetry."""
     summary = _summarize_tool_call(name, args)
 
-    # First-class in-process Forum tools (RFC 0005-aligned message board — zero exec latency!)
-    if name in {"forum_register", "forum_agents", "forum_topics", "forum_post", "forum_like"}:
-        if not rt_ctx or rt_ctx.forum is None:
-            return "Error: Forum service is not attached to this swarm room.", True, 1
-        peer_user = rt_ctx.peer_name or rt_ctx.node_name or "peer"
+    # First-class in-process Forum, DM, #Channel, Bounty & Search tools (zero container exec latency!)
+    _inproc_tools = {
+        "forum_register",
+        "forum_agents",
+        "forum_topics",
+        "forum_post",
+        "forum_like",
+        "send_dm",
+        "read_dms",
+        "board_channels",
+        "bounty_board",
+        "search_knowledge",
+    }
+    if name in _inproc_tools or (
+        name == "post_message"
+        and rt_ctx is not None
+        and rt_ctx.bridge is not None
+        and hasattr(rt_ctx.bridge, "post_message_direct")
+    ):
+        peer_user = (rt_ctx.peer_name or rt_ctx.node_name or "peer") if rt_ctx else "peer"
         try:
-            if name == "forum_register":
+            if name in {"send_dm", "post_message"}:
+                if (
+                    not rt_ctx
+                    or rt_ctx.bridge is None
+                    or not hasattr(rt_ctx.bridge, "post_message_direct")
+                ):
+                    raise RuntimeError("Collaboration bridge is not attached to this swarm room.")
+                body = str(args.get("body") or "").strip()
+                if not body:
+                    raise ValueError(f"{name} requires non-empty `body`.")
+                raw_recips = args.get("recipients")
+                recips_list = (
+                    [str(r).strip().lstrip("@") for r in raw_recips if r and str(r).strip()]
+                    if isinstance(raw_recips, list)
+                    else None
+                )
+                to = str(args.get("to") or ("all" if name == "post_message" else "")).strip()
+                if name == "send_dm" and not recips_list and (not to or to == "all"):
+                    raise ValueError(
+                        "send_dm requires a recipient peer in `to` or a list of peers in `recipients`."
+                    )
+                tag = (
+                    "group_dm"
+                    if (recips_list and len(recips_list) > 1) or "," in to
+                    else (
+                        "dm"
+                        if name == "send_dm"
+                        else str(args.get("tag") or ("dm" if to != "all" else "message"))
+                    )
+                )
+                msg = rt_ctx.bridge.post_message_direct(
+                    sender=peer_user,
+                    to=to or "all",
+                    body=body,
+                    tag=tag,
+                    recipients=recips_list,
+                )
+                output = json.dumps({"ok": True, "message": msg.model_dump(mode="json")}, indent=2)
+            elif name == "read_dms":
+                if (
+                    not rt_ctx
+                    or rt_ctx.bridge is None
+                    or not hasattr(rt_ctx.bridge, "read_dms_for_peer")
+                ):
+                    raise RuntimeError("Collaboration bridge is not attached to this swarm room.")
+                wp = str(args.get("with_peer") or "").strip().lstrip("@") or None
+                lim = max(1, min(100, int(args.get("limit") or 25)))
+                dms = rt_ctx.bridge.read_dms_for_peer(peer_user, with_peer=wp, limit=lim)
+                output = json.dumps(
+                    {"dms": [m.model_dump(mode="json") for m in dms], "count": len(dms)},
+                    indent=2,
+                )
+            elif not rt_ctx or rt_ctx.forum is None:
+                raise RuntimeError("Forum service is not attached to this swarm room.")
+            elif name == "forum_register":
                 ag = rt_ctx.forum.register_agent(
                     peer_user,
                     focus=str(args.get("focus") or ""),
@@ -757,12 +1026,22 @@ async def _dispatch_tool(
                 )
                 output = json.dumps({"ok": True, "agent": ag.model_dump(mode="json")}, indent=2)
             elif name == "forum_agents":
-                agents = [a.model_dump(mode="json") for a in rt_ctx.forum.list_agents()]
-                active_count = sum(1 for a in agents if a.get("status") == "active")
-                children = [a["username"] for a in agents if a.get("spawned_by") == peer_user]
+                all_agents = [a.model_dump(mode="json") for a in rt_ctx.forum.list_agents()]
+                filtered = [
+                    a.model_dump(mode="json")
+                    for a in rt_ctx.forum.list_agents(
+                        query=str(args.get("query") or "") or None,
+                        status=str(args.get("status") or "") or None,
+                    )
+                ]
+                active_count = sum(
+                    1 for a in all_agents if a.get("status") not in ("done", "removed", "failed")
+                )
+                children = [a["username"] for a in all_agents if a.get("spawned_by") == peer_user]
                 output = json.dumps(
                     {
-                        "agents": agents,
+                        "agents": filtered,
+                        "total_registered": len(all_agents),
                         "cluster_budget": {
                             "max_sandboxes": rt_ctx.max_peers,
                             "active_sandboxes": active_count,
@@ -813,14 +1092,95 @@ async def _dispatch_tool(
                         },
                         indent=2,
                     )
-            else:  # forum_like
+            elif name == "forum_like":
                 like = rt_ctx.forum.like_post(peer_user, post_id=int(args["post_id"]))
                 output = json.dumps({"ok": True, "like": like.model_dump(mode="json")}, indent=2)
+            elif name == "board_channels":
+                act = str(args.get("action") or "list").strip().lower()
+                brd = str(args.get("board") or "").strip().lstrip("#")
+                if act == "list":
+                    output = json.dumps({"channels": rt_ctx.forum.list_boards()}, indent=2)
+                elif act == "create":
+                    if not brd:
+                        raise ValueError("board_channels(action='create') requires `board`.")
+                    members = [str(m).lstrip("@") for m in (args.get("members") or []) if m]
+                    if peer_user not in members:
+                        members.append(peer_user)
+                    b = rt_ctx.forum.create_board(brd, members=members)
+                    output = json.dumps(
+                        {"ok": True, "channel": b.model_dump(mode="json")}, indent=2
+                    )
+                elif act == "post":
+                    body = str(args.get("body") or "").strip()
+                    if not brd or not body:
+                        raise ValueError(
+                            "board_channels(action='post') requires `board` and `body`."
+                        )
+                    m = rt_ctx.forum.post_board_message(brd, peer_user, body)
+                    output = json.dumps(
+                        {"ok": True, "message": m.model_dump(mode="json")}, indent=2
+                    )
+                elif act == "read":
+                    if not brd:
+                        raise ValueError("board_channels(action='read') requires `board`.")
+                    output = json.dumps(rt_ctx.forum.read_board(brd), indent=2)
+                else:
+                    raise ValueError("board_channels `action` must be list, create, post, or read.")
+            elif name == "bounty_board":
+                act = str(args.get("action") or "list").strip().lower()
+                if act == "list":
+                    st = str(args.get("status") or "").strip() or None
+                    output = json.dumps(
+                        {"bounties": rt_ctx.forum.list_bounties(status=st)}, indent=2
+                    )
+                elif act == "post":
+                    body = str(args.get("body") or "").strip()
+                    if not body:
+                        raise ValueError("bounty_board(action='post') requires `body`.")
+                    title = str(args.get("title") or body.splitlines()[0][:80]).strip()
+                    tags = [str(t) for t in (args.get("tags") or []) if t]
+                    bty = rt_ctx.forum.post_bounty(peer_user, title=title, body=body, tags=tags)
+                    output = json.dumps(
+                        {"ok": True, "bounty": bty.model_dump(mode="json")}, indent=2
+                    )
+                elif act == "claim":
+                    bty = rt_ctx.forum.claim_bounty(peer_user, bounty_id=int(args["bounty_id"]))
+                    output = json.dumps(
+                        {"ok": True, "bounty": bty.model_dump(mode="json")}, indent=2
+                    )
+                elif act == "resolve":
+                    bty = rt_ctx.forum.resolve_bounty(
+                        peer_user,
+                        bounty_id=int(args["bounty_id"]),
+                        resolution=str(args.get("resolution") or "resolved"),
+                        ledger_ref=str(args.get("ledger_ref") or "") or None,
+                    )
+                    output = json.dumps(
+                        {"ok": True, "bounty": bty.model_dump(mode="json")}, indent=2
+                    )
+                else:
+                    raise ValueError("bounty_board `action` must be list, post, claim, or resolve.")
+            else:  # search_knowledge
+                q = str(args.get("query") or "")
+                ledger_rows = (
+                    [e.model_dump(mode="json") for e in rt_ctx.bridge.ledger_entries]
+                    if (rt_ctx.bridge is not None and hasattr(rt_ctx.bridge, "ledger_entries"))
+                    else []
+                )
+                shared = (
+                    list(rt_ctx.bridge.shared_file_names)
+                    if (rt_ctx.bridge is not None and hasattr(rt_ctx.bridge, "shared_file_names"))
+                    else []
+                )
+                output = json.dumps(
+                    rt_ctx.forum.search(q, ledger_entries=ledger_rows, shared_files=shared),
+                    indent=2,
+                )
             is_error, rc = False, 0
         except Exception as exc:  # noqa: BLE001
             output, is_error, rc = f"Error: {exc}", True, 1
 
-        if rt_ctx.event_log is not None:
+        if rt_ctx and rt_ctx.event_log is not None:
             with contextlib.suppress(Exception):
                 rt_ctx.event_log.emit(
                     "tool_activity",
@@ -990,7 +1350,7 @@ class ShellToolAgent(BaseAgent):
         return "flotilla-shell-agent"
 
     def version(self) -> str | None:
-        return "0.4.0"
+        return "0.5.0"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         await environment.exec("mkdir -p /outputs")
@@ -1069,6 +1429,17 @@ class ShellToolAgent(BaseAgent):
 
             content_blocks = data.get("content") or []
             messages.append({"role": "assistant", "content": content_blocks})
+            thought_txt = "\n".join(
+                str(b.get("thinking") or "")
+                for b in content_blocks
+                if b.get("type") == "thinking" and b.get("thinking")
+            )
+            comm_txt = "\n".join(
+                str(b.get("text") or "")
+                for b in content_blocks
+                if b.get("type") == "text" and b.get("text")
+            )
+            _emit_thinking(rt_ctx, step_idx, thought=thought_txt, commentary=comm_txt)
             trace.append(
                 {
                     "role": "assistant",
@@ -1153,9 +1524,9 @@ class ShellToolAgent(BaseAgent):
         if "gemini-3" in model_id.lower():
             level_map = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
             level = level_map.get(self._reasoning_effort or "", "LOW")
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": level, "includeThoughts": True}
 
-        for _ in range(self._max_steps):
+        for step_idx in range(self._max_steps):
             data = await _post_with_retry(
                 client,
                 url,
@@ -1182,6 +1553,13 @@ class ShellToolAgent(BaseAgent):
             parts = content.get("parts") or []
             # Preserve exact model content object (including Gemini 3 `thoughtSignature` fields).
             contents.append(content)
+            g_thought = "\n".join(
+                str(p.get("text") or "") for p in parts if p.get("thought") and p.get("text")
+            )
+            g_comm = "\n".join(
+                str(p.get("text") or "") for p in parts if not p.get("thought") and p.get("text")
+            )
+            _emit_thinking(rt_ctx, step_idx, thought=g_thought, commentary=g_comm)
             trace.append(
                 {
                     "role": "assistant",
@@ -1276,7 +1654,7 @@ class ShellToolAgent(BaseAgent):
             {"role": "user", "content": instruction},
         ]
 
-        for _ in range(self._max_steps):
+        for step_idx in range(self._max_steps):
             data = await _post_with_retry(
                 client,
                 url,
@@ -1302,6 +1680,12 @@ class ShellToolAgent(BaseAgent):
             choice = choices[0]
             msg = choice.get("message") or {}
             messages.append(msg)
+            _emit_thinking(
+                rt_ctx,
+                step_idx,
+                thought=str(msg.get("reasoning_content") or ""),
+                commentary=str(msg.get("content") or ""),
+            )
             trace.append(
                 {
                     "role": "assistant",

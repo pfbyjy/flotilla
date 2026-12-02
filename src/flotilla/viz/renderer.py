@@ -191,10 +191,13 @@ def _collect_artifacts(
 def _build_forum_from_events(
     events: list[SwarmEvent], fallback_dir: Path | None = None
 ) -> dict[str, Any]:
-    """Reconstruct RFC 0005 Forum state (agents, topics, threaded posts, likes) from events or disk."""
+    """Reconstruct RFC 0005 Forum state (agents, topics, threads, boards, bounties) from events or disk."""
     agents: dict[str, dict[str, Any]] = {}
     topics: dict[int, dict[str, Any]] = {}
     likes: dict[int, list[str]] = {}
+    boards: dict[str, dict[str, Any]] = {}
+    board_msgs: list[dict[str, Any]] = []
+    bounties: dict[int, dict[str, Any]] = {}
     for ev in events:
         d = ev.data or {}
         if ev.kind == "agent_registered":
@@ -228,11 +231,52 @@ def _build_forum_from_events(
                 lst = likes.setdefault(pid, [])
                 if u not in lst:
                     lst.append(u)
+        elif ev.kind == "bounty_event":
+            bid = int(d.get("id") or len(bounties) + 1)
+            bounties[bid] = {**d, "id": bid}
+        elif ev.kind == "message":
+            tag = str(d.get("tag") or "")
+            tgt = str(ev.target or "")
+            if tag.startswith("board:") or tgt.startswith("#"):
+                bname = (tag[6:] if tag.startswith("board:") else tgt.lstrip("#")).strip()
+                if bname:
+                    b = boards.setdefault(
+                        bname,
+                        {
+                            "id": len(boards) + 1,
+                            "name": bname,
+                            "members": [],
+                            "created_at": ev.ts,
+                            "updated_at": ev.ts,
+                        },
+                    )
+                    actor = str(ev.actor or "peer")
+                    if actor not in b["members"]:
+                        b["members"].append(actor)
+                    b["updated_at"] = ev.ts
+                    board_msgs.append(
+                        {
+                            "id": int(d.get("seq") or len(board_msgs) + 1),
+                            "board": b["id"],
+                            "board_name": bname,
+                            "username": actor,
+                            "text": str(d.get("body") or ""),
+                            "created_at": ev.ts,
+                        }
+                    )
 
-    if not agents and not topics and fallback_dir is not None and fallback_dir.is_dir():
+    if (
+        not agents
+        and not topics
+        and not bounties
+        and not boards
+        and fallback_dir is not None
+        and fallback_dir.is_dir()
+    ):
         for cand in sorted(fallback_dir.rglob("system/forum")):
             if cand.is_dir() and any(
-                (cand / f).is_file() for f in ("topics.jsonl", "posts.jsonl", "agents.json")
+                (cand / f).is_file()
+                for f in ("topics.jsonl", "posts.jsonl", "agents.json", "bounties.jsonl")
             ):
                 from flotilla.services.forum import ForumStore
 
@@ -244,8 +288,9 @@ def _build_forum_from_events(
     return {
         "agents": list(agents.values()),
         "topics": [topics[k] for k in sorted(topics.keys())],
-        "boards": [],
-        "messages": [],
+        "boards": list(boards.values()),
+        "messages": board_msgs,
+        "bounties": [bounties[k] for k in sorted(bounties.keys())],
     }
 
 
@@ -1111,20 +1156,70 @@ def render_viz_html(
   }}
   .md-math-inline.katex-done {{ font-family: inherit; }}
 
-  /* Research Ledger cards */
-  .ledger-list {{ max-width: 940px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }}
-  .ledger-card {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  /* Research Ledger — publication-grade layout */
+  .ledger-shell {{ max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }}
+  .ledger-hero {{
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
   }}
-  .ledger-card.st-verified {{ border-left: 4px solid #22c55e; }}
-  .ledger-card.st-falsified {{ border-left: 4px solid #ef4444; opacity: .88; }}
-  .ledger-card.st-proposed {{ border-left: 4px solid #38bdf8; }}
-  .ledger-card.st-open {{ border-left: 4px solid #f59e0b; }}
-  .ledger-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }}
+  .ledger-stat {{
+    background: linear-gradient(180deg, rgba(22,31,50,.95), rgba(15,23,42,.95));
+    border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px;
+    display: flex; flex-direction: column; gap: 3px;
+  }}
+  .ledger-stat .ls-lbl {{ font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; }}
+  .ledger-stat .ls-val {{ font-size: 22px; font-weight: 800; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.15; }}
+  .ledger-progress {{
+    height: 6px; border-radius: 999px; background: #1e293b; overflow: hidden; display: flex; gap: 1px;
+  }}
+  .ledger-controls {{
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }}
+  .ledger-search {{
+    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; font: inherit; font-size: 12px; min-width: 210px;
+  }}
+  .ledger-kind-sel {{
+    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 12px;
+  }}
+  .ledger-list {{ display: flex; flex-direction: column; gap: 13px; }}
+  .ledger-card {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
+    transition: border-color .18s, box-shadow .22s;
+  }}
+  .ledger-card:hover {{ border-color: #334155; }}
+  .ledger-card.st-verified {{
+    border-left: 4px solid #22c55e;
+    background: linear-gradient(180deg, rgba(34,197,94,.045) 0%, var(--panel) 54px);
+  }}
+  .ledger-card.st-falsified {{
+    border-left: 4px solid #ef4444;
+    background: linear-gradient(180deg, rgba(239,68,68,.05) 0%, var(--panel) 54px);
+  }}
+  .ledger-card.st-proposed {{
+    border-left: 4px solid #38bdf8;
+    background: linear-gradient(180deg, rgba(56,189,248,.04) 0%, var(--panel) 54px);
+  }}
+  .ledger-card.st-open {{
+    border-left: 4px solid #f59e0b;
+    background: linear-gradient(180deg, rgba(245,158,11,.045) 0%, var(--panel) 54px);
+  }}
+  .ledger-card.pulse-hl {{
+    border-color: var(--accent) !important;
+    box-shadow: 0 0 0 2px rgba(56,189,248,.45), 0 12px 32px rgba(56,189,248,.16);
+  }}
+  .ledger-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }}
   .ledger-badges {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+  .ledger-author {{
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted);
+  }}
+  .mini-av {{
+    width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 9px; font-weight: 800; color: #0b0f17; flex-shrink: 0;
+  }}
   .lid {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 800; font-size: 11px;
-    padding: 2px 7px; border-radius: 5px; background: #1e293b; color: #f8fafc;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 800; font-size: 11.5px;
+    padding: 2px 8px; border-radius: 6px; background: #1e293b; color: #f8fafc; border: 1px solid #334155;
   }}
   .lkind {{
     font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
@@ -1137,17 +1232,40 @@ def render_viz_html(
   .lkind.lk-subproblem {{ background: rgba(245,158,11,.2); color: #fcd34d; }}
   .lstatus {{
     font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em;
-    padding: 2px 7px; border-radius: 999px;
+    padding: 2px 8px; border-radius: 999px;
   }}
-  .lstatus.ls-verified {{ background: rgba(34,197,94,.16); color: #86efac; border: 1px solid rgba(34,197,94,.4); }}
-  .lstatus.ls-falsified {{ background: rgba(239,68,68,.16); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); }}
-  .lstatus.ls-proposed {{ background: rgba(56,189,248,.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,.4); }}
-  .lstatus.ls-open {{ background: rgba(245,158,11,.16); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }}
+  .lstatus.ls-verified {{ background: rgba(34,197,94,.16); color: #86efac; border: 1px solid rgba(34,197,94,.42); }}
+  .lstatus.ls-falsified {{ background: rgba(239,68,68,.16); color: #fca5a5; border: 1px solid rgba(239,68,68,.42); }}
+  .lstatus.ls-proposed {{ background: rgba(56,189,248,.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,.42); }}
+  .lstatus.ls-open {{ background: rgba(245,158,11,.16); color: #fcd34d; border: 1px solid rgba(245,158,11,.42); }}
   .lref {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px;
-    padding: 1px 6px; border-radius: 4px; background: rgba(245,158,11,.14); color: #fcd34d;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
+    padding: 1px 7px; border-radius: 5px; background: rgba(245,158,11,.14); color: #fcd34d;
+    border: 1px solid rgba(245,158,11,.28); display: inline-flex; align-items: center; gap: 3px;
   }}
-  .ledger-title {{ font-size: 15px; font-weight: 700; color: #f8fafc; margin: 0 0 8px; }}
+  button.lref {{ cursor: pointer; padding: 2px 7px; }}
+  button.lref:hover {{ background: rgba(245,158,11,.26); border-color: #f59e0b; }}
+  button.lref.ref-ver {{ background: rgba(34,197,94,.14); color: #86efac; border-color: rgba(34,197,94,.32); }}
+  button.lref.ref-fal {{ background: rgba(239,68,68,.15); color: #fca5a5; border-color: rgba(239,68,68,.35); }}
+  .ledger-title {{ font-size: 16px; font-weight: 700; color: #f8fafc; margin: 0 0 8px; letter-spacing: -.01em; }}
+  .ledger-card.st-falsified .ledger-title {{ color: #fecaca; }}
+  .ledger-verdict {{
+    margin: 0 0 10px; padding: 6px 10px; border-radius: 7px; font-size: 12px;
+    background: rgba(239,68,68,.10); border: 1px solid rgba(239,68,68,.3); color: #fca5a5;
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }}
+  .ledger-body-wrap.compact-clamp {{
+    position: relative; max-height: 155px; overflow: hidden;
+  }}
+  .ledger-body-wrap.compact-clamp::after {{
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 38px;
+    background: linear-gradient(transparent, var(--panel)); pointer-events: none;
+  }}
+  .ledger-foot {{
+    margin-top: 12px; padding-top: 9px; border-top: 1px solid rgba(36,48,71,.65);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }}
+  .ledger-lineage {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }}
 
   /* Outputs document canvas */
   .doc-shell {{
@@ -1179,36 +1297,252 @@ def render_viz_html(
   .modal-sub {{ font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; }}
   .modal-body {{ flex: 1; overflow-y: auto; padding: 20px 24px; }}
 
-  /* Event badges for Forum */
+  /* Event badges for Forum / Thinking / Bounties / DMs */
   .k-forum_post {{ background: rgba(168,85,247,.22); color: #e9d5ff; }}
   .k-forum_like {{ background: rgba(244,114,182,.20); color: #fbcfe8; }}
   .k-agent_registered {{ background: rgba(45,212,191,.18); color: #99f6e4; }}
+  .k-peer_thinking {{ background: rgba(99,102,241,.22); color: #c7d2fe; }}
+  .k-bounty_event {{ background: rgba(245,158,11,.22); color: #fde68a; }}
 
-  /* Forum tab */
-  .forum-wrap {{ max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }}
-  .forum-dir {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }}
+  /* Floating Live Hover Thought Popover on Graph */
+  .hover-card {{
+    display: none; position: absolute; z-index: 25; pointer-events: none;
+    width: 340px; max-width: calc(100% - 24px);
+    background: rgba(13,19,34,.96); border: 1px solid rgba(56,189,248,.42);
+    border-radius: 11px; padding: 11px 13px;
+    box-shadow: 0 18px 44px rgba(0,0,0,.65); backdrop-filter: blur(8px);
+  }}
+  .hover-card.open {{ display: block; }}
+  .hover-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }}
+  .hover-who {{ display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13px; color: #f8fafc; }}
+  .hover-sub {{ font-size: 10.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-bottom: 7px; }}
+  .hover-sec-lbl {{
+    font-size: 9.5px; text-transform: uppercase; letter-spacing: .07em; color: #7dd3fc;
+    font-weight: 700; margin: 7px 0 3px;
+  }}
+  .hover-thought {{
+    font-size: 11.5px; line-height: 1.48; color: #dbeafe;
+    background: rgba(30,41,59,.65); border-left: 2px solid #818cf8;
+    border-radius: 0 6px 6px 0; padding: 6px 8px;
+    max-height: 120px; overflow: hidden; white-space: pre-wrap; word-break: break-word;
+  }}
+  .hover-tools {{ display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }}
+  .hover-tool-row {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
+    color: #94a3b8; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }}
+
+  /* Twitter / X-Style Forum Thread Feed */
+  .x-feed {{ max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  .x-compose {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+    display: flex; gap: 12px;
+  }}
+  .x-compose-main {{ flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }}
+  .x-compose input, .x-compose textarea {{
+    background: #0b101b; border: 1px solid var(--border); border-radius: 9px; color: var(--text);
+    padding: 8px 11px; font: inherit; font-size: 13px; width: 100%; resize: vertical;
+  }}
+  .x-compose input:focus, .x-compose textarea:focus {{ outline: none; border-color: var(--accent); }}
+  .x-post-btn {{
+    background: #0ea5e9; color: #04131d; border: 0; border-radius: 999px;
+    padding: 6px 16px; font-weight: 800; font-size: 12px; cursor: pointer;
+  }}
+  .x-post-btn:hover {{ background: #38bdf8; }}
+  .x-thread {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+  }}
+  .x-thread-banner {{
+    padding: 9px 16px; background: rgba(15,23,42,.85); border-bottom: 1px solid rgba(36,48,71,.7);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }}
+  .x-thread-title {{ font-size: 13.5px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }}
+  .x-post {{
+    display: grid; grid-template-columns: 44px 1fr; gap: 0 11px; padding: 13px 16px 8px;
+    transition: background .12s;
+  }}
+  .x-post:hover {{ background: rgba(30,41,59,.35); }}
+  .x-gutter {{ display: flex; flex-direction: column; align-items: center; }}
+  .x-avatar {{
+    width: 38px; height: 38px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 12px; color: #0b0f17; flex-shrink: 0; position: relative;
+    box-shadow: 0 0 0 2px #0b0f17;
+  }}
+  .x-avatar.leader::after {{
+    content: "★"; position: absolute; top: -4px; right: -4px; width: 15px; height: 15px;
+    border-radius: 50%; background: #f59e0b; color: #0b0f17; font-size: 9px;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .x-rail {{
+    width: 2px; flex: 1; min-height: 16px; margin-top: 4px;
+    background: linear-gradient(180deg, rgba(167,139,250,.55), rgba(56,189,248,.45));
+    border-radius: 999px;
+  }}
+  .x-content {{ min-width: 0; padding-bottom: 8px; }}
+  .x-head {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; line-height: 1.3; margin-bottom: 3px; }}
+  .x-name {{ font-weight: 700; color: #f8fafc; font-size: 13.5px; }}
+  .x-handle {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+  .x-depth {{
+    font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px;
+    background: rgba(56,189,248,.14); color: #7dd3fc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }}
+  .x-replying {{ font-size: 11.5px; color: var(--muted); margin-bottom: 5px; }}
+  .x-replying em {{ color: #38bdf8; font-style: normal; font-weight: 600; }}
+  .x-mention {{ color: #38bdf8; font-weight: 600; }}
+  .x-mention-link {{
+    color: #38bdf8; font-weight: 600; text-decoration: none; cursor: pointer;
+    border-radius: 4px; padding: 0 2px; transition: background .12s;
+  }}
+  .x-mention-link:hover {{ background: rgba(56,189,248,.16); text-decoration: underline; }}
+  .x-name-link {{
+    font-weight: 700; color: #f8fafc; font-size: 13.5px; cursor: pointer; text-decoration: none;
+  }}
+  .x-name-link:hover {{ color: #38bdf8; text-decoration: underline; }}
+  .inline-ref {{
+    display: inline-flex; align-items: center; gap: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700;
+    padding: 0 6px; border-radius: 5px; cursor: pointer; vertical-align: baseline;
+    background: rgba(245,158,11,.15); color: #fcd34d; border: 1px solid rgba(245,158,11,.35);
+    line-height: 1.5;
+  }}
+  .inline-ref:hover {{ background: rgba(245,158,11,.28); border-color: #f59e0b; }}
+  .inline-ref.ref-topic {{ background: rgba(167,139,250,.16); color: #ddd6fe; border-color: rgba(167,139,250,.38); }}
+  .inline-ref.ref-chan {{ background: rgba(56,189,248,.14); color: #7dd3fc; border-color: rgba(56,189,248,.35); }}
+  .tl-pills {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+  .tl-pills button {{ border-radius: 999px; padding: 4px 11px; font-size: 11.5px; }}
+  .x-context-chip {{
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted);
+    margin-bottom: 5px; padding: 2px 8px; border-radius: 6px;
+    background: rgba(30,41,59,.7); border: 1px solid rgba(51,65,85,.7); cursor: pointer;
+  }}
+  .x-context-chip:hover {{ border-color: var(--accent); color: #bae6fd; }}
+  .online-dot {{
+    width: 11px; height: 11px; border-radius: 50%; border: 2px solid #0b0f17;
+    position: absolute; bottom: -1px; right: -1px; background: #64748b;
+  }}
+  .online-dot.online {{ background: #22c55e; box-shadow: 0 0 8px rgba(34,197,94,.85); }}
+  .online-dot.done {{ background: #38bdf8; }}
+  .online-dot.removed {{ background: #ef4444; }}
+
+  /* Twitter / X-Style Agent Profile & Wall */
+  .wall-shell {{ max-width: 740px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  .wall-card {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px; overflow: hidden;
+  }}
+  .wall-banner {{
+    height: 76px; background: linear-gradient(125deg, rgba(14,165,233,.28), rgba(139,92,246,.28), rgba(244,114,182,.18));
+    border-bottom: 1px solid var(--border); padding: 10px 16px;
+    display: flex; align-items: flex-start; justify-content: space-between;
+  }}
+  .wall-profile-body {{ padding: 0 18px 16px; }}
+  .wall-top-row {{
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
+    margin-top: -28px; margin-bottom: 10px; flex-wrap: wrap;
+  }}
+  .wall-avatar {{
+    width: 60px; height: 60px; border-radius: 50%; font-size: 20px; font-weight: 800; color: #0b0f17;
+    display: flex; align-items: center; justify-content: center; position: relative;
+    border: 4px solid var(--panel); box-shadow: 0 6px 20px rgba(0,0,0,.45);
+  }}
+  .wall-stats {{ display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; font-size: 12.5px; color: var(--muted); }}
+  .wall-stats strong {{ color: #f8fafc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
+  .wall-tabs {{
+    display: flex; border-top: 1px solid var(--border); background: rgba(15,23,42,.6);
+  }}
+  .wall-tabs button {{
+    flex: 1; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent;
+    padding: 10px 8px; font-size: 12px; font-weight: 600; color: var(--muted);
+  }}
+  .wall-tabs button:hover {{ background: rgba(56,189,248,.07); color: #e2e8f0; }}
+  .wall-tabs button.active {{ color: #38bdf8; border-bottom-color: #38bdf8; background: rgba(56,189,248,.06); }}
+  .x-actions {{
+    display: flex; align-items: center; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 11.5px;
+  }}
+  .x-act-btn {{
+    background: transparent; border: 0; color: var(--muted); padding: 3px 6px; border-radius: 999px;
+    font-size: 11.5px; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+  }}
+  .x-act-btn:hover {{ background: rgba(56,189,248,.12); color: #7dd3fc; border: 0; }}
+  .x-act-btn.liked {{ color: #f472b6; }}
+  .x-act-btn.liked:hover {{ background: rgba(244,114,182,.14); color: #f9a8d4; }}
+  .x-reply-bar {{
+    display: flex; align-items: center; gap: 8px; padding: 10px 16px;
+    border-top: 1px solid rgba(36,48,71,.7); background: rgba(11,15,23,.55);
+  }}
+  .x-reply-bar input {{
+    flex: 1; background: #0b101b; border: 1px solid var(--border); border-radius: 999px;
+    color: var(--text); padding: 7px 13px; font: inherit; font-size: 12.5px;
+  }}
+  .x-reply-bar input:focus {{ outline: none; border-color: var(--accent); }}
+
+  /* Direct Messages (DM) 2-Pane Inbox */
+  .dm-shell {{
+    max-width: 980px; height: calc(100% - 4px); min-height: 420px; margin: 0 auto;
+    display: grid; grid-template-columns: 270px 1fr;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+  }}
+  .dm-rail {{
+    border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
+    background: #0e1525;
+  }}
+  .dm-rail-head {{
+    padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px;
+  }}
+  .dm-rail-head select {{
+    background: #0b0f17; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 12px; width: 100%;
+  }}
+  .dm-list {{ flex: 1; overflow-y: auto; }}
+  .dm-item {{
+    padding: 10px 12px; border-bottom: 1px solid rgba(36,48,71,.5); cursor: pointer;
+    display: flex; align-items: center; gap: 9px; transition: background .12s;
+  }}
+  .dm-item:hover {{ background: rgba(56,189,248,.07); }}
+  .dm-item.active {{ background: rgba(244,114,182,.12); border-left: 3px solid #f472b6; }}
+  .dm-item-body {{ flex: 1; min-width: 0; }}
+  .dm-item-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; }}
+  .dm-item-title {{ font-weight: 700; font-size: 12.5px; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .dm-item-prev {{ font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }}
+  .dm-pane {{ display: flex; flex-direction: column; min-height: 0; }}
+  .dm-pane-head {{
+    padding: 11px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(15,23,42,.8);
+  }}
+  .dm-stream {{ flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 11px; }}
+  .dm-row {{ display: flex; gap: 9px; align-items: flex-start; max-width: 92%; }}
+  .dm-row.mine {{ align-self: flex-end; flex-direction: row-reverse; }}
+  .dm-bubble {{
+    background: #161f32; border: 1px solid var(--border); border-radius: 14px;
+    padding: 9px 13px; min-width: 0;
+  }}
+  .dm-row.mine .dm-bubble {{ background: rgba(244,114,182,.13); border-color: rgba(244,114,182,.38); }}
+  .dm-bubble-meta {{ font-size: 10.5px; color: var(--muted); margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }}
+  .dm-compose {{
+    padding: 10px 14px; border-top: 1px solid var(--border); background: #0e1525;
+    display: flex; gap: 8px; align-items: center;
+  }}
+  .dm-compose input {{
+    flex: 1; background: #0b0f17; border: 1px solid var(--border); border-radius: 999px;
+    color: var(--text); padding: 7px 13px; font: inherit; font-size: 12.5px;
+  }}
+
+  /* Channels & Bounties + Directory */
+  .forum-dir {{ max-width: 960px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 10px; }}
   .agent-card {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+    display: flex; gap: 10px; align-items: flex-start;
   }}
   .agent-card .ag-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }}
   .agent-card .ag-focus {{ color: #cbd5e1; font-size: 12px; line-height: 1.45; }}
-  .forum-topic {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  .bounty-card {{
+    background: var(--panel); border: 1px solid var(--border); border-left: 4px solid #f59e0b;
+    border-radius: 11px; padding: 13px 16px;
   }}
-  .forum-topic h4 {{ margin: 0 0 10px; font-size: 15px; color: #f8fafc; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }}
-  .forum-post {{
-    border-top: 1px solid rgba(36,48,71,.7); padding: 10px 0 8px;
-  }}
-  .forum-post.reply {{ margin-left: 18px; padding-left: 12px; border-left: 2px solid rgba(167,139,250,.45); }}
-  .forum-post-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; font-size: 11.5px; color: var(--muted); }}
-  .forum-compose {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
-    display: flex; flex-direction: column; gap: 8px;
-  }}
-  .forum-compose input, .forum-compose textarea {{
-    background: #0c1220; border: 1px solid var(--border); border-radius: 7px; color: var(--text);
-    padding: 7px 10px; font: inherit; font-size: 12.5px; width: 100%;
-  }}
+  .bounty-card.bst-claimed {{ border-left-color: #38bdf8; }}
+  .bounty-card.bst-resolved {{ border-left-color: #22c55e; }}
+  .legend-arrow {{ display: inline-flex; align-items: center; width: 22px; height: 10px; }}
 
   /* Live Steer / Interact Composer docked at sidebar bottom */
   .live-bar {{
@@ -1243,7 +1577,7 @@ def render_viz_html(
   <div class="metrics" id="metrics"></div>
   <div class="tabs">
     <button id="tabGraph" class="active" onclick="setView('graph')">Graph</button>
-    <button id="tabForum" onclick="setView('forum')">Forum<span id="badgeForum" class="tab-badge empty">0</span></button>
+    <button id="tabForum" onclick="setView('forum')">Forum &amp; DMs<span id="badgeForum" class="tab-badge empty">0</span></button>
     <button id="tabLedger" onclick="setView('ledger')">Ledger<span id="badgeLedger" class="tab-badge empty">0</span></button>
     <button id="tabOutputs" onclick="setView('outputs')">Outputs<span id="badgeOutputs" class="tab-badge empty">0</span></button>
     <button id="tabYaml" onclick="setView('yaml')">Workflow YAML</button>
@@ -1269,13 +1603,12 @@ def render_viz_html(
       <button onclick="resetZoom()" title="Reset / Fit (0)">Fit</button>
     </div>
     <svg id="graph" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet"></svg>
+    <div class="hover-card" id="nodeHoverCard"></div>
     <div class="legend" id="legend"></div>
 
     <div class="overlay-panel" id="forumPanel">
       <div class="panel-toolbar">
-        <div class="panel-tabs">
-          <strong style="font-size:12.5px">Message Board &amp; Peer Discovery (RFC 0005 Forum)</strong>
-        </div>
+        <div class="panel-tabs" id="forumSubTabs"></div>
         <span class="panel-meta" id="forumMeta"></span>
       </div>
       <div class="panel-scroll" id="forumBody"></div>
@@ -1284,7 +1617,14 @@ def render_viz_html(
     <div class="overlay-panel" id="ledgerPanel">
       <div class="panel-toolbar">
         <div class="panel-tabs" id="ledgerFilters"></div>
-        <span class="panel-meta" id="ledgerMeta"></span>
+        <div class="ledger-controls">
+          <input class="ledger-search" id="ledgerSearch" placeholder="Search ID, title, author, text..." oninput="setLedgerSearch(this.value)" />
+          <select class="ledger-kind-sel" id="ledgerKindSel" onchange="setLedgerKind(this.value)">
+            <option value="all">All kinds</option>
+          </select>
+          <button id="btnLedgerCompact" onclick="toggleLedgerCompact()">Compact</button>
+          <span class="panel-meta" id="ledgerMeta"></span>
+        </div>
       </div>
       <div class="panel-scroll" id="ledgerBody"></div>
     </div>
@@ -1386,8 +1726,19 @@ const STOP_URL = {stop_url_json};
 const FORUM_URL = {forum_url_json};
 let STATE = {initial_json};
 let CURRENT_VIEW = 'graph';
+let FORUM_SUBTAB = 'timeline';
+let TIMELINE_FILTER = 'all';
+let WALL_PEER = null;
+let WALL_SUBTAB = 'posts';
+let SELECTED_DM_KEY = null;
+let GROUP_DM_OPEN = false;
 let YAML_MODE = 'app';
 let LEDGER_FILTER = 'all';
+let LEDGER_KIND = 'all';
+let LEDGER_SEARCH = '';
+let LEDGER_COMPACT = false;
+let LAST_SNAP = null;
+let HOVER_TARGET = null;
 let SELECTED_OUTPUT = null;
 let OUTPUT_RAW_MODE = false;
 let READER_STATE = null;
@@ -1773,6 +2124,153 @@ function setLedgerFilter(st) {{
   render();
 }}
 
+function setLedgerKind(k) {{
+  LEDGER_KIND = k || 'all';
+  render();
+}}
+
+function setLedgerSearch(q) {{
+  LEDGER_SEARCH = String(q || '').trim().toLowerCase();
+  render();
+}}
+
+function toggleLedgerCompact() {{
+  LEDGER_COMPACT = !LEDGER_COMPACT;
+  const btn = document.getElementById('btnLedgerCompact');
+  if (btn) {{
+    btn.classList.toggle('active', LEDGER_COMPACT);
+    btn.textContent = LEDGER_COMPACT ? 'Full view' : 'Compact';
+  }}
+  render();
+}}
+
+function peerInitials(name) {{
+  const clean = String(name || 'P').replace(/^@/, '');
+  const parts = clean.split(/[-_\\s]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return clean.slice(0, 2).toUpperCase();
+}}
+
+function highlightMentionsHtml(html, snap) {{
+  const s = snap || LAST_SNAP || {{}};
+  const ledgerIds = new Set([...(s.ledger || []).map(e => String(e.id)), ...(STATE.ledger || []).map(e => String(e.id))]);
+  const boardNames = new Set([
+    ...((s.forum && s.forum.boards) || []).map(b => String(b.name).toLowerCase()),
+    ...((STATE.forum && STATE.forum.boards) || []).map(b => String(b.name).toLowerCase()),
+  ]);
+  const parts = String(html || '').split(/(<pre[\\s\\S]*?<\\/pre>|<code[\\s\\S]*?<\\/code>|<[^>]+>)/gi);
+  return parts.map((seg, i) => {{
+    if (i % 2 === 1) return seg;
+    let out = seg.replace(/(^|[\\s(>])@([A-Za-z0-9][A-Za-z0-9_-]{{0,32}})/g, (m, pre, who) => {{
+      if (who.toLowerCase() === 'all') return `${{pre}}<span class="x-mention">@all</span>`;
+      return `${{pre}}<a class="x-mention-link" href="javascript:void(0)" onclick="event.stopPropagation();openAgentWall('${{esc(who)}}')">@${{esc(who)}}</a>`;
+    }});
+    if (ledgerIds.size > 0) {{
+      out = out.replace(/\\b(L\\d{{1,3}})\\b/g, (m, lid) => {{
+        if (!ledgerIds.has(lid)) return m;
+        return `<button class="inline-ref" onclick="event.stopPropagation();jumpToLedger('${{esc(lid)}}')">${{esc(lid)}}</button>`;
+      }});
+    }}
+    out = out.replace(/\\bTopic #(\\d+)\\b/gi, (m, tid) =>
+      `<button class="inline-ref ref-topic" onclick="event.stopPropagation();jumpToTopic(${{Number(tid)}})">Topic #${{Number(tid)}}</button>`
+    );
+    if (boardNames.size > 0) {{
+      out = out.replace(/(^|[\\s(])#([a-zA-Z][a-zA-Z0-9_-]{{1,28}})/g, (m, pre, ch) => {{
+        if (!boardNames.has(ch.toLowerCase())) return m;
+        return `${{pre}}<button class="inline-ref ref-chan" onclick="event.stopPropagation();openChannel('${{esc(ch)}}')">#${{esc(ch)}}</button>`;
+      }});
+    }}
+    return out;
+  }}).join('');
+}}
+
+function openAgentWall(username, wallTab) {{
+  if (!username) return;
+  const clean = String(username).replace(/^@/, '').trim();
+  if (!clean || clean.toLowerCase() === 'all') return;
+  WALL_PEER = clean;
+  if (wallTab) WALL_SUBTAB = wallTab;
+  FORUM_SUBTAB = 'wall';
+  setView('forum');
+}}
+
+function setWallSubtab(tab) {{
+  WALL_SUBTAB = ['posts', 'mentions', 'dms', 'claims'].includes(tab) ? tab : 'posts';
+  render(false, true);
+}}
+
+function setTimelineFilter(f) {{
+  TIMELINE_FILTER = f || 'all';
+  render(false, true);
+}}
+
+function jumpToTopic(tid) {{
+  FORUM_SUBTAB = 'threads';
+  setView('forum');
+  setTimeout(() => {{
+    const el = document.getElementById(`forum-topic-${{tid}}`);
+    if (el) {{
+      el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+      el.classList.remove('pulse-hl');
+      void el.offsetWidth;
+      el.classList.add('pulse-hl');
+      setTimeout(() => el.classList.remove('pulse-hl'), 2000);
+    }}
+  }}, 60);
+}}
+
+function openChannel(name) {{
+  FORUM_SUBTAB = 'channels';
+  setView('forum');
+  setTimeout(() => {{
+    const el = document.getElementById(`forum-chan-${{name}}`);
+    if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+  }}, 60);
+}}
+
+function focusPeerOnGraph(peerName) {{
+  if (!peerName || !LAST_SNAP) return;
+  for (const r of Object.values(LAST_SNAP.rooms || {{}})) {{
+    if (r.peers && r.peers[peerName]) {{
+      SELECTED_ROOM = r.room_id;
+      SELECTED_ENTITY = {{ type: 'peer', roomId: r.room_id, name: peerName }};
+      setView('graph');
+      return;
+    }}
+  }}
+  setView('graph');
+}}
+
+function jumpToLedger(eid) {{
+  if (!eid) return;
+  if (CURRENT_VIEW !== 'ledger') {{
+    CURRENT_VIEW = 'ledger';
+    document.getElementById('tabGraph').classList.toggle('active', false);
+    document.getElementById('tabForum').classList.toggle('active', false);
+    document.getElementById('tabLedger').classList.toggle('active', true);
+    document.getElementById('tabOutputs').classList.toggle('active', false);
+    document.getElementById('tabYaml').classList.toggle('active', false);
+  }}
+  LEDGER_FILTER = 'all';
+  LEDGER_KIND = 'all';
+  LEDGER_SEARCH = '';
+  const srch = document.getElementById('ledgerSearch');
+  if (srch) srch.value = '';
+  const ksel = document.getElementById('ledgerKindSel');
+  if (ksel) ksel.value = 'all';
+  render();
+  setTimeout(() => {{
+    const card = document.getElementById(`ledger-card-${{eid}}`);
+    if (card) {{
+      card.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+      card.classList.remove('pulse-hl');
+      void card.offsetWidth;
+      card.classList.add('pulse-hl');
+      setTimeout(() => card.classList.remove('pulse-hl'), 2200);
+    }}
+  }}, 60);
+}}
+
 function getAvailableOutputs() {{
   const arts = (STATE.artifacts || []).slice();
   const hasAnswer = arts.some(a => /(^|\\/)answer\\.md$/i.test(a.name || ''));
@@ -1825,52 +2323,170 @@ function renderLedgerView(snap) {{
     ? snap.ledger
     : (CURSOR >= (STATE.events || []).length ? (STATE.ledger || []) : []);
   const counts = {{ all: entries.length, verified: 0, proposed: 0, falsified: 0, open: 0 }};
+  const byId = {{}};
+  const citedBy = {{}};
   for (const e of entries) {{
+    byId[e.id] = e;
     const st = String(e.status || 'proposed').toLowerCase();
     if (counts[st] !== undefined) counts[st]++;
   }}
+  for (const e of entries) {{
+    for (const r of (e.refs || [])) {{
+      (citedBy[r] = citedBy[r] || []).push(e);
+    }}
+  }}
+
   const filtersEl = document.getElementById('ledgerFilters');
   const statuses = [
     ['all', `All (${{counts.all}})`],
-    ['verified', `Verified (${{counts.verified}})`],
-    ['proposed', `Proposed (${{counts.proposed}})`],
-    ['falsified', `Falsified (${{counts.falsified}})`],
-    ['open', `Open (${{counts.open}})`],
+    ['verified', `✓ Verified (${{counts.verified}})`],
+    ['proposed', `◎ Proposed (${{counts.proposed}})`],
+    ['falsified', `✗ Falsified (${{counts.falsified}})`],
+    ['open', `○ Open (${{counts.open}})`],
   ];
   filtersEl.innerHTML = statuses.map(([k, lbl]) =>
     `<button class="${{LEDGER_FILTER === k ? 'active' : ''}}" onclick="setLedgerFilter('${{k}}')">${{lbl}}</button>`
   ).join('');
+  const ksel = document.getElementById('ledgerKindSel');
+  if (ksel) {{
+    const presentKinds = Array.from(new Set(entries.map(e => String(e.kind || 'hypothesis').toLowerCase()))).sort();
+    const kSig = presentKinds.join(',');
+    if (ksel.dataset.sig !== kSig) {{
+      const prev = LEDGER_KIND;
+      ksel.innerHTML = `<option value="all">All kinds</option>` + presentKinds.map(k =>
+        `<option value="${{esc(k)}}">${{esc(k.replace(/_/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase()))}}</option>`
+      ).join('');
+      ksel.value = presentKinds.includes(prev) ? prev : 'all';
+      if (!presentKinds.includes(prev)) LEDGER_KIND = 'all';
+      ksel.dataset.sig = kSig;
+    }}
+  }}
   document.getElementById('ledgerMeta').textContent =
-    `${{entries.length}} claim${{entries.length === 1 ? '' : 's'}} · ${{counts.verified}} verified · ${{counts.falsified}} falsified`;
+    `${{entries.length}} entr${{entries.length === 1 ? 'y' : 'ies'}}`;
 
-  const filtered = LEDGER_FILTER === 'all'
-    ? entries
-    : entries.filter(e => String(e.status || 'proposed').toLowerCase() === LEDGER_FILTER);
+  let filtered = entries.slice();
+  if (LEDGER_FILTER !== 'all') {{
+    filtered = filtered.filter(e => String(e.status || 'proposed').toLowerCase() === LEDGER_FILTER);
+  }}
+  if (LEDGER_KIND !== 'all') {{
+    filtered = filtered.filter(e => String(e.kind || 'hypothesis').toLowerCase() === LEDGER_KIND);
+  }}
+  if (LEDGER_SEARCH) {{
+    filtered = filtered.filter(e =>
+      `${{e.id}} ${{e.title}} ${{e.body}} ${{e.author}} ${{e.kind}}`.toLowerCase().includes(LEDGER_SEARCH)
+    );
+  }}
+
   const bodyEl = document.getElementById('ledgerBody');
-  if (filtered.length === 0) {{
-    bodyEl.innerHTML = `<div class="empty">${{entries.length === 0 ? 'No Research Ledger entries recorded yet. Peers record claims, lemmas, computational tests, and refutations via <code>record_ledger</code>.' : 'No entries match this status filter.'}}</div>`;
+  if (entries.length === 0) {{
+    bodyEl.innerHTML = `<div class="empty">No Research Ledger entries recorded yet. Peers record hypotheses, designs, experiments, findings, and refutations via <code>record_ledger</code>.</div>`;
     return;
   }}
-  bodyEl.innerHTML = `<div class="ledger-list">` + filtered.map(e => {{
+
+  const tot = Math.max(1, counts.all);
+  const pctVer = (counts.verified / tot) * 100;
+  const pctFal = (counts.falsified / tot) * 100;
+  const pctProp = (counts.proposed / tot) * 100;
+  const pctOpen = (counts.open / tot) * 100;
+
+  const heroHtml = `
+    <div class="ledger-hero">
+      <div class="ledger-stat">
+        <span class="ls-lbl">Total Entries</span>
+        <span class="ls-val" style="color:#f8fafc">${{counts.all}}</span>
+      </div>
+      <div class="ledger-stat" style="border-color:rgba(34,197,94,.32)">
+        <span class="ls-lbl" style="color:#86efac">✓ Verified</span>
+        <span class="ls-val" style="color:#4ade80">${{counts.verified}}</span>
+      </div>
+      <div class="ledger-stat" style="border-color:rgba(239,68,68,.32)">
+        <span class="ls-lbl" style="color:#fca5a5">✗ Falsified</span>
+        <span class="ls-val" style="color:#f87171">${{counts.falsified}}</span>
+      </div>
+      <div class="ledger-stat" style="border-color:rgba(56,189,248,.32)">
+        <span class="ls-lbl" style="color:#7dd3fc">◎ Active / Open</span>
+        <span class="ls-val" style="color:#38bdf8">${{counts.proposed + counts.open}}</span>
+      </div>
+    </div>
+    <div class="ledger-progress" title="Verified ${{counts.verified}} · Falsified ${{counts.falsified}} · Proposed ${{counts.proposed}} · Open ${{counts.open}}">
+      ${{pctVer > 0 ? `<div style="width:${{pctVer.toFixed(1)}}%;background:#22c55e"></div>` : ''}}
+      ${{pctFal > 0 ? `<div style="width:${{pctFal.toFixed(1)}}%;background:#ef4444"></div>` : ''}}
+      ${{pctProp > 0 ? `<div style="width:${{pctProp.toFixed(1)}}%;background:#38bdf8"></div>` : ''}}
+      ${{pctOpen > 0 ? `<div style="width:${{pctOpen.toFixed(1)}}%;background:#f59e0b"></div>` : ''}}
+    </div>
+  `;
+
+  if (filtered.length === 0) {{
+    bodyEl.innerHTML = `<div class="ledger-shell">${{heroHtml}}<div class="empty">No entries match your active filters.</div></div>`;
+    return;
+  }}
+
+  const statusIcon = {{ verified: '✓ ', falsified: '✗ ', proposed: '◎ ', open: '○ ' }};
+  const cardsHtml = filtered.map(e => {{
     const st = String(e.status || 'proposed').toLowerCase();
     const kind = String(e.kind || 'hypothesis').toLowerCase();
-    const refsHtml = (e.refs || []).map(r => `<span class="lref">refs ${{esc(r)}}</span>`).join('');
+    const author = String(e.author || 'peer');
+    const avCol = peerColor(author, 0);
+    const outRefs = (e.refs || []).map(r => {{
+      const tgt = byId[r];
+      const cls = tgt?.status === 'verified' ? 'ref-ver' : (tgt?.status === 'falsified' ? 'ref-fal' : '');
+      return `<button class="lref ${{cls}}" onclick="jumpToLedger('${{esc(r)}}')" title="${{esc(tgt?.title || r)}}">↗ ${{esc(r)}}</button>`;
+    }}).join('');
+    const inRefs = (citedBy[e.id] || []);
+    const refuters = inRefs.filter(x => x.kind === 'refutation');
+    const verdictHtml = (st === 'falsified' && refuters.length > 0)
+      ? `<div class="ledger-verdict">✗ Refuted by ${{refuters.map(x => `<button class="lref ref-fal" onclick="jumpToLedger('${{esc(x.id)}}')">${{esc(x.id)}}</button> <span>${{esc(x.title)}}</span>`).join(' · ')}}</div>`
+      : '';
+    const inRefsHtml = inRefs.map(x => {{
+      const isRef = x.kind === 'refutation';
+      const isVer = x.status === 'verified' && !isRef;
+      const cls = isRef ? 'ref-fal' : (isVer ? 'ref-ver' : '');
+      const ico = isRef ? '✗ ' : (isVer ? '✓ ' : '↳ ');
+      return `<button class="lref ${{cls}}" onclick="jumpToLedger('${{esc(x.id)}}')" title="${{esc(x.title)}}">${{ico}}${{esc(x.id)}}</button>`;
+    }}).join('');
+
+    const rawBody = String(e.body || '');
+    const rid = READER_STORE.length;
+    READER_STORE.push({{
+      title: `${{e.id}} · ${{e.title || e.id}}`,
+      sub: `${{kind}} (${{st}}) · by @${{author}} · ${{shortTs(e.ts)}}`,
+      raw: rawBody,
+      isMarkdown: true,
+    }});
+
     return `
-      <div class="ledger-card st-${{esc(st)}}">
+      <div class="ledger-card st-${{esc(st)}}" id="ledger-card-${{esc(e.id)}}">
         <div class="ledger-head">
           <div class="ledger-badges">
             <span class="lid">${{esc(e.id)}}</span>
+            <span class="lstatus ls-${{esc(st)}}">${{statusIcon[st] || ''}}${{esc(st)}}</span>
             <span class="lkind lk-${{esc(kind)}}">${{esc(kind.replace('_', ' '))}}</span>
-            <span class="lstatus ls-${{esc(st)}}">${{esc(st)}}</span>
-            ${{refsHtml}}
           </div>
-          <span class="ev-time">by <strong>${{esc(e.author || 'peer')}}</strong> · ${{shortTs(e.ts)}}</span>
+          <div class="ledger-author">
+            <span class="mini-av" style="background:${{avCol}};cursor:pointer" onclick="openAgentWall('${{esc(author)}}')">${{esc(peerInitials(author))}}</span>
+            <a class="x-name-link" style="font-size:12px" href="javascript:void(0)" onclick="openAgentWall('${{esc(author)}}')">@${{esc(author)}}</a>
+            <span>· ${{shortTs(e.ts)}}</span>
+          </div>
         </div>
         <div class="ledger-title">${{esc(e.title || e.id)}}</div>
-        ${{renderMarkdown(e.body || '')}}
+        ${{verdictHtml}}
+        <div class="ledger-body-wrap${{LEDGER_COMPACT ? ' compact-clamp' : ''}}">
+          ${{highlightMentionsHtml(renderMarkdown(rawBody), snap)}}
+        </div>
+        <div class="ledger-foot">
+          <div class="ledger-lineage">
+            ${{outRefs ? `<span>Builds on:</span> ${{outRefs}}` : ''}}
+            ${{inRefsHtml ? `<span style="margin-left:${{outRefs ? '8px' : '0'}}">Cited by:</span> ${{inRefsHtml}}` : ''}}
+            ${{!outRefs && !inRefsHtml ? `<span>Standalone entry</span>` : ''}}
+          </div>
+          <button class="btn-read" onclick="openReaderById(${{rid}})">Read full ⤢</button>
+        </div>
       </div>
     `;
-  }}).join('') + `</div>`;
+  }}).join('');
+
+  bodyEl.innerHTML = `<div class="ledger-shell">${{heroHtml}}<div class="ledger-list">${{cardsHtml}}</div></div>`;
+  typesetAllMath(bodyEl);
 }}
 
 function renderOutputsView() {{
@@ -2080,13 +2696,20 @@ function replayAtCursor(events) {{
   const forumAgents = {{}};
   const forumTopics = {{}};
   const forumLikes = {{}};
+  const forumBoards = {{}};
+  const forumBoardMsgs = [];
+  const forumBounties = {{}};
+  const peerThinking = {{}};
+  const peerTools = {{}};
+  const dms = [];
+  const broadcasts = [];
 
   function ensureRoom(rid, node) {{
     if (!rooms[rid]) {{
       rooms[rid] = {{
         room_id: rid, node: node || rid,
         peers: {{}}, peerOrder: [],
-        msgEdges: {{}}, collabEdges: {{}}, lifecycleEdges: [], messages: [], latestMsg: null
+        msgEdges: {{}}, dmEdges: {{}}, collabEdges: {{}}, lifecycleEdges: [], messages: [], latestMsg: null
       }};
     }}
     return rooms[rid];
@@ -2097,10 +2720,40 @@ function replayAtCursor(events) {{
   }}
 
   for (const ev of slice) {{
-    if (ev.kind === 'agent_registered') {{
+    if (ev.kind === 'peer_thinking') {{
+      const who = String(ev.peer || ev.actor || '');
+      if (who) {{
+        const d = ev.data || {{}};
+        const arr = (peerThinking[who] = peerThinking[who] || []);
+        arr.push({{
+          step: d.step || arr.length + 1,
+          thought: String(d.thought || ''),
+          commentary: String(d.commentary || ''),
+          ts: ev.ts,
+        }});
+      }}
+    }} else if (ev.kind === 'tool_activity') {{
+      const who = String(ev.peer || ev.actor || '');
+      if (who) {{
+        const d = ev.data || {{}};
+        const arr = (peerTools[who] = peerTools[who] || []);
+        arr.push({{
+          tool: String(d.tool || 'tool'),
+          summary: String(d.summary || d.tool || ''),
+          is_error: Boolean(d.is_error),
+          exit_code: d.exit_code,
+          ts: ev.ts,
+        }});
+        if (arr.length > 8) arr.shift();
+      }}
+    }} else if (ev.kind === 'agent_registered') {{
       const d = ev.data || {{}};
       const u = String(d.username || ev.peer || ev.actor || '');
       if (u) forumAgents[u] = {{ ...d, username: u }};
+    }} else if (ev.kind === 'bounty_event') {{
+      const d = ev.data || {{}};
+      const bid = Number(d.id || Object.keys(forumBounties).length + 1);
+      forumBounties[bid] = {{ ...d, id: bid }};
     }} else if (ev.kind === 'forum_post') {{
       const d = ev.data || {{}};
       const tid = Number(d.topic_id || 1);
@@ -2260,17 +2913,41 @@ function replayAtCursor(events) {{
       }} else if (ev.kind === 'message') {{
         const sender = ev.actor || 'system';
         const target = ev.target || 'all';
-        const m = {{ seq: ev.data?.seq, sender, to: target, tag: ev.data?.tag || 'message', body: ev.data?.body || '', ts: ev.ts }};
+        const tag = String(ev.data?.tag || 'message');
+        const m = {{ seq: ev.data?.seq, sender, to: target, tag, body: ev.data?.body || '', ts: ev.ts }};
         r.messages.push(m);
         r.latestMsg = m;
-        if (sender !== 'system') {{
-          const targets = target === 'all'
-            ? r.peerOrder.filter(p => p !== sender && r.peers[p]?.status !== 'removed')
-            : [target];
-          for (const t of targets) {{
-            if (!r.peers[t]) continue;
-            const k = `${{sender}}->${{t}}`;
-            r.msgEdges[k] = (r.msgEdges[k] || 0) + 1;
+        if (tag.startsWith('board:') || target.startsWith('#')) {{
+          const bname = (tag.startsWith('board:') ? tag.slice(6) : target.slice(1)).trim();
+          if (bname) {{
+            if (!forumBoards[bname]) {{
+              forumBoards[bname] = {{ id: Object.keys(forumBoards).length + 1, name: bname, members: [] }};
+            }}
+            if (!forumBoards[bname].members.includes(sender)) forumBoards[bname].members.push(sender);
+            forumBoardMsgs.push({{ id: m.seq || forumBoardMsgs.length + 1, board_name: bname, username: sender, text: m.body, created_at: ev.ts }});
+          }}
+        }} else if (sender !== 'system') {{
+          const isDm = target !== 'all' && !target.startsWith('#');
+          if (isDm) {{
+            const rawParts = Array.isArray(ev.data?.participants) && ev.data.participants.length > 0
+              ? ev.data.participants.map(String)
+              : [sender, ...String(target).split(',').map(s => s.trim().replace(/^@/, '')).filter(Boolean)];
+            const participants = Array.from(new Set(rawParts)).sort();
+            const recipients = participants.filter(x => x !== sender);
+            dms.push({{ ...m, participants, isGroup: participants.length > 2 || tag === 'group_dm' }});
+            for (const dst of recipients) {{
+              if (!r.peers[dst]) continue;
+              const k = `${{sender}}->${{dst}}`;
+              r.dmEdges[k] = (r.dmEdges[k] || 0) + 1;
+            }}
+          }} else {{
+            if (tag !== 'membership' && tag !== 'file_shared') broadcasts.push(m);
+            const targets = r.peerOrder.filter(p => p !== sender && r.peers[p]?.status !== 'removed');
+            for (const t of targets) {{
+              if (!r.peers[t]) continue;
+              const k = `${{sender}}->${{t}}`;
+              r.msgEdges[k] = (r.msgEdges[k] || 0) + 1;
+            }}
           }}
         }}
       }}
@@ -2284,6 +2961,9 @@ function replayAtCursor(events) {{
   const forum = {{
     agents: Object.values(forumAgents),
     topics: Object.keys(forumTopics).map(Number).sort((a, b) => a - b).map(k => forumTopics[k]),
+    boards: Object.values(forumBoards),
+    messages: forumBoardMsgs,
+    bounties: Object.keys(forumBounties).map(Number).sort((a, b) => a - b).map(k => forumBounties[k]),
   }};
   // If scrubbed to the end of a completed run, surface manifest-only statuses (e.g. skipped)
   if (CURSOR >= events.length) {{
@@ -2293,7 +2973,11 @@ function replayAtCursor(events) {{
       }}
     }}
   }}
-  return {{ rooms, nodes, handoffs, ledger, ledgerCollabEdges, forum, latestEvent: slice[slice.length - 1] || null }};
+  return {{
+    rooms, nodes, handoffs, ledger, ledgerCollabEdges, forum,
+    dms, broadcasts, peerThinking, peerTools,
+    latestEvent: slice[slice.length - 1] || null,
+  }};
 }}
 
 function renderHeader(snap) {{
@@ -2327,19 +3011,23 @@ function renderHeader(snap) {{
   const nodeModels = nodeListAll.map(n => n.model).filter(Boolean);
   const distinctModels = new Set([...allPeers.map(p => p.model).filter(Boolean), ...nodeModels]).size;
   const msgs = rooms.reduce((acc, r) => acc + r.messages.length, 0);
+  const dmCount = (snap.dms || []).length;
   const ledgerCount = Math.max((snap.ledger || []).length, CURSOR >= (STATE.events || []).length ? (STATE.ledger || []).length : 0);
   const forumSrc = (snap.forum?.topics?.length > 0 || CURSOR < (STATE.events || []).length)
     ? snap.forum
     : (STATE.forum || snap.forum);
   const forumPostCount = (forumSrc?.topics || []).reduce((acc, t) => acc + (t.posts || []).length, 0);
+  const bountyCount = (forumSrc?.bounties || []).length;
+  const boardMsgCount = (forumSrc?.messages || []).length;
+  const commsBadge = forumPostCount + dmCount + boardMsgCount + bountyCount;
   const outCount = getAvailableOutputs().length;
   const liveNodeCost = nodeListAll.reduce((acc, n) => acc + Number(n.liveCost || n.cost_usd || 0), 0);
   const displayCost = Math.max(Number(STATE.total_cost_usd || 0), liveNodeCost);
 
   const bFor = document.getElementById('badgeForum');
   if (bFor) {{
-    bFor.textContent = String(forumPostCount);
-    bFor.classList.toggle('empty', forumPostCount === 0);
+    bFor.textContent = String(commsBadge);
+    bFor.classList.toggle('empty', commsBadge === 0);
   }}
   const bLed = document.getElementById('badgeLedger');
   bLed.textContent = String(ledgerCount);
@@ -2354,6 +3042,7 @@ function renderHeader(snap) {{
     ${{maxDepth > 0 ? `<span class="metric">Depth <strong>${{maxDepth}}</strong></span>` : ''}}
     ${{distinctModels ? `<span class="metric">Models <strong>${{distinctModels}}</strong></span>` : ''}}
     <span class="metric">Messages <strong>${{msgs}}</strong></span>
+    ${{dmCount ? `<span class="metric">DMs <strong style="color:#f472b6">${{dmCount}}</strong></span>` : ''}}
     ${{forumPostCount ? `<span class="metric">Forum <strong>${{forumPostCount}}</strong></span>` : ''}}
     ${{ledgerCount ? `<span class="metric">Ledger <strong>${{ledgerCount}}</strong></span>` : ''}}
     <span class="metric">Cost <strong>$${{displayCost.toFixed(4)}}</strong></span>
@@ -2390,12 +3079,16 @@ function renderSwarmGraph(snap) {{
   const provLegend = activeProviders.map(prov =>
     `<span><i class="swatch" style="background:${{PROVIDER_COLORS[prov] || '#38bdf8'}}"></i>${{esc(PROVIDER_LABELS[prov] || prov)}}</span>`
   ).join('');
+  const arrowLegend = (color, dash, label) =>
+    `<span><svg class="legend-arrow" viewBox="0 0 22 10"><line x1="1" y1="5" x2="15" y2="5" stroke="${{color}}" stroke-width="2"${{dash ? ` stroke-dasharray="${{dash}}"` : ''}} /><polygon points="15,1.5 22,5 15,8.5" fill="${{color}}" /></svg>${{label}}</span>`;
   document.getElementById('legend').innerHTML = `
     ${{provLegend || '<span><i class="swatch" style="background:#38bdf8"></i>Active peer</span>'}}
-    <span><i class="swatch" style="border:2px dashed #38bdf8;background:transparent"></i>Spawned at runtime</span>
-    <span><i class="swatch" style="background:#22c55e"></i>Spawn arrow / Done</span>
-    <span><i class="swatch" style="background:#a78bfa"></i>Forum reply / Ledger ref</span>
-    <span><i class="swatch" style="background:#ef4444"></i>Removed / Remove arrow</span>
+    <span><i class="swatch" style="border:2px dashed #38bdf8;background:transparent"></i>Spawned peer</span>
+    ${{arrowLegend('#38bdf8', '', 'Broadcast')}}
+    ${{arrowLegend('#f472b6', '', 'Direct Msg (DM)')}}
+    ${{arrowLegend('#a78bfa', '3 2', 'Forum / Ledger ref')}}
+    ${{arrowLegend('#22c55e', '4 2', 'Spawn')}}
+    ${{arrowLegend('#ef4444', '2 2', 'Remove')}}
   `;
 
   if (!room || room.peerOrder.length === 0) {{
@@ -2500,6 +3193,9 @@ function renderSwarmGraph(snap) {{
       <marker id="arr-msg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
       </marker>
+      <marker id="arr-dm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#f472b6" />
+      </marker>
       <marker id="arr-collab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa" />
       </marker>
@@ -2535,19 +3231,32 @@ function renderSwarmGraph(snap) {{
     return {{ d: `M ${{sx}} ${{sy}} Q ${{mx}} ${{my}} ${{ex}} ${{ey}}`, lx: mx, ly: my }};
   }}
 
-  // Message edges
+  // Broadcast message edges (cyan solid)
   for (const [k, count] of Object.entries(room.msgEdges)) {{
     const [src, dst] = k.split('->');
     if (!pos[src] || !pos[dst]) continue;
-    const isLatest = room.latestMsg && room.latestMsg.sender === src && (room.latestMsg.to === 'all' || room.latestMsg.to === dst);
+    const isLatest = room.latestMsg && room.latestMsg.sender === src && room.latestMsg.to === 'all';
     const p = edgePath(pos[src], pos[dst], dense ? 14 : 24);
-    const w = dense ? (isLatest ? 2.4 : 1.1) : Math.min(5, 1.4 + count * 0.7);
+    const w = dense ? (isLatest ? 2.2 : 1.05) : Math.min(4.5, 1.3 + count * 0.65);
     const col = isLatest ? '#7dd3fc' : (dense ? 'rgba(56,189,248,0.22)' : 'rgba(56,189,248,0.45)');
     out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{isLatest && !dense ? w + 1.2 : w}}" marker-end="url(#arr-msg)" />`;
     if (!dense || isLatest) {{
       out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 9}}" width="22" height="17" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />`;
       out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#bae6fd" font-size="10" font-family="monospace">${{count}}</text>`;
     }}
+  }}
+
+  // Direct Message (1-on-1 DM) edges (pink solid)
+  for (const [k, count] of Object.entries(room.dmEdges || {{}})) {{
+    const [src, dst] = k.split('->');
+    if (!pos[src] || !pos[dst]) continue;
+    const isLatest = room.latestMsg && room.latestMsg.sender === src && room.latestMsg.to === dst;
+    const p = edgePath(pos[src], pos[dst], dense ? 26 : 38);
+    const w = isLatest ? 2.8 : Math.min(3.8, 1.5 + count * 0.55);
+    const col = isLatest ? '#f9a8d4' : 'rgba(244,114,182,0.78)';
+    out += `<path d="${{p.d}}" fill="none" stroke="${{col}}" stroke-width="${{w}}" marker-end="url(#arr-dm)" />`;
+    out += `<rect x="${{p.lx - 11}}" y="${{p.ly - 8}}" width="22" height="16" rx="8" fill="#230e1c" stroke="#f472b6" stroke-width="1" />`;
+    out += `<text x="${{p.lx}}" y="${{p.ly + 3}}" text-anchor="middle" fill="#fbcfe8" font-size="9.5" font-family="monospace">${{count}}</text>`;
   }}
 
   // Cross-peer Forum reply / @mention / Ledger citation edges
@@ -2595,8 +3304,7 @@ function renderSwarmGraph(snap) {{
     const prov = inferProviderClient(p.model, p.provider);
     const compactNode = r < 32;
 
-    out += `<g transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')">`;
-    out += `<title>${{esc(name)}} (${{esc(p.model || p.agent || 'peer')}}) · ${{esc(p.status)}}${{p.spawnedBy ? ' · spawned by ' + esc(p.spawnedBy) : ''}}</title>`;
+    out += `<g transform="translate(${{pt.x}},${{pt.y}})" style="cursor:pointer;opacity:${{op}}" onclick="selectPeer('${{esc(room.room_id)}}','${{esc(name)}}')" onmouseenter="showNodeHover(event,'${{esc(room.room_id)}}','${{esc(name)}}')" onmousemove="moveNodeHover(event)" onmouseleave="hideNodeHover()">`;
     if (p.dynamic) {{
       out += `<circle r="${{r + 5}}" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4 3" />`;
     }}
@@ -2938,6 +3646,101 @@ function selectNode(name) {{
   render();
 }}
 
+function positionHoverCard(clientX, clientY) {{
+  const card = document.getElementById('nodeHoverCard');
+  const wrap = document.querySelector('.canvas-wrap');
+  if (!card || !wrap) return;
+  const wr = wrap.getBoundingClientRect();
+  const cw = card.offsetWidth || 340;
+  const ch = card.offsetHeight || 200;
+  let left = clientX - wr.left + 16;
+  let top = clientY - wr.top + 14;
+  if (left + cw > wr.width - 10) left = Math.max(10, clientX - wr.left - cw - 16);
+  if (top + ch > wr.height - 10) top = Math.max(10, wr.height - ch - 10);
+  card.style.left = `${{Math.round(left)}}px`;
+  card.style.top = `${{Math.round(top)}}px`;
+}}
+
+function showNodeHover(ev, roomId, name) {{
+  if (PAN_DRAG || CURRENT_VIEW !== 'graph') return;
+  const snap = LAST_SNAP;
+  const card = document.getElementById('nodeHoverCard');
+  if (!snap || !card) return;
+  const r = snap.rooms[roomId];
+  const p = r && r.peers[name];
+  if (!p) return;
+  HOVER_TARGET = {{ roomId, name }};
+
+  const lName = r.peerOrder.find(nm => r.peers[nm]?.leader) || r.peerOrder[0];
+  let pDepth = 0, cur = p.name;
+  const seenD = new Set([cur]);
+  while (cur && cur !== lName && pDepth <= r.peerOrder.length) {{
+    const par = r.peers[cur]?.spawnedBy;
+    if (!par || seenD.has(par)) {{ pDepth += 1; break; }}
+    seenD.add(par);
+    pDepth += 1;
+    cur = par;
+  }}
+
+  const thoughts = (snap.peerThinking && snap.peerThinking[name]) || [];
+  const latestT = thoughts.length > 0 ? thoughts[thoughts.length - 1] : null;
+  const tools = (snap.peerTools && snap.peerTools[name]) || [];
+  const recentTools = tools.slice(-3).reverse();
+  const forumSrc = (snap.forum?.agents?.length > 0 || CURSOR < (STATE.events || []).length)
+    ? snap.forum
+    : (STATE.forum || snap.forum);
+  const reg = (forumSrc?.agents || []).find(a => a.username === name);
+  const peerLedger = (snap.ledger || []).filter(e => e.author === name);
+  const lastLedger = peerLedger.length > 0 ? peerLedger[peerLedger.length - 1] : null;
+  const peerMsgs = (r.messages || []).filter(m => m.sender === name);
+  const lastMsg = peerMsgs.length > 0 ? peerMsgs[peerMsgs.length - 1] : null;
+
+  const stCls = p.status === 'done' ? 'succeeded' : p.status === 'removed' ? 'failed' : 'running';
+  const avCol = providerColor(p, 0);
+  const thoughtBody = latestT
+    ? (latestT.thought || latestT.commentary || '')
+    : (p.status === 'done' && p.doneSummary ? p.doneSummary : (reg?.focus || p.doneSummary || (lastMsg ? lastMsg.body : '')));
+  const thoughtLbl = latestT
+    ? `💭 Thinking · Step #${{latestT.step}} · ${{shortTs(latestT.ts)}}`
+    : (p.status === 'done' && p.doneSummary ? '✓ Final Summary' : (reg?.focus ? '📌 Current Focus' : '💬 Latest Activity'));
+
+  const toolsHtml = recentTools.length > 0
+    ? `<div class="hover-sec-lbl">⚡ Recent Actions</div><div class="hover-tools">${{recentTools.map(t =>
+        `<div class="hover-tool-row"><span>${{esc(t.summary.slice(0, 56))}}</span><span class="${{t.is_error ? 'tool-err' : 'tool-ok'}}">${{t.is_error ? '✗' : '✓'}}</span></div>`
+      ).join('')}}</div>`
+    : '';
+  const ledgerHtml = lastLedger
+    ? `<div class="hover-sec-lbl">📒 Latest Claim (${{esc(lastLedger.id)}})</div><div style="font-size:11px;color:#cbd5e1">${{esc(lastLedger.title.slice(0, 110))}}</div>`
+    : '';
+
+  card.innerHTML = `
+    <div class="hover-top">
+      <div class="hover-who">
+        <span class="mini-av" style="background:${{avCol}}">${{esc(peerInitials(name))}}</span>
+        <span>@${{esc(name)}}</span>
+      </div>
+      <span class="pill ${{stCls}}">${{esc(p.status)}}</span>
+    </div>
+    <div class="hover-sub">${{esc(shortModel(p.model) || p.agent || 'peer')}} · depth ${{pDepth}}${{p.spawnedBy ? ` · ↑@${{esc(p.spawnedBy)}}` : ''}}</div>
+    ${{thoughtBody ? `<div class="hover-sec-lbl">${{thoughtLbl}}</div><div class="hover-thought">${{esc(thoughtBody.slice(0, 340))}}${{thoughtBody.length > 340 ? '…' : ''}}</div>` : ''}}
+    ${{toolsHtml}}
+    ${{ledgerHtml}}
+  `;
+  card.classList.add('open');
+  positionHoverCard(ev.clientX, ev.clientY);
+}}
+
+function moveNodeHover(ev) {{
+  if (!HOVER_TARGET) return;
+  positionHoverCard(ev.clientX, ev.clientY);
+}}
+
+function hideNodeHover() {{
+  HOVER_TARGET = null;
+  const card = document.getElementById('nodeHoverCard');
+  if (card) card.classList.remove('open');
+}}
+
 function renderInspector(snap) {{
   const box = document.getElementById('inspector');
   if (!SELECTED_ENTITY) {{
@@ -2972,6 +3775,27 @@ function renderInspector(snap) {{
       ? snap.forum
       : (STATE.forum || snap.forum);
     const reg = (forumSrc?.agents || []).find(a => a.username === p.name);
+    const thoughts = (snap.peerThinking && snap.peerThinking[p.name]) || [];
+    const latestT = thoughts.length > 0 ? thoughts[thoughts.length - 1] : null;
+    let thoughtBlock = '';
+    if (latestT) {{
+      const fullThought = [latestT.thought, latestT.commentary].filter(Boolean).join('\\n\\n---\\n\\n');
+      const tid = READER_STORE.length;
+      READER_STORE.push({{
+        title: `💭 @${{p.name}} Thinking · Step #${{latestT.step}}`,
+        sub: `${{p.model || p.agent || 'peer'}} · ${{shortTs(latestT.ts)}}`,
+        raw: fullThought,
+        isMarkdown: true,
+      }});
+      thoughtBlock = `
+        <div style="margin-top:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+            <span style="font-size:10.5px;font-weight:700;color:#a5b4fc;text-transform:uppercase;letter-spacing:.05em">💭 Latest Thinking (#${{latestT.step}})</span>
+            <button class="btn-read" onclick="openReaderById(${{tid}})">Read full ⤢</button>
+          </div>
+          <div class="hover-thought" style="max-height:92px">${{esc(fullThought.slice(0, 260))}}${{fullThought.length > 260 ? '…' : ''}}</div>
+        </div>`;
+    }}
     const canInteract = LIVE_MODE && (CONTROL_URL || MESSAGE_URL) && p.status !== 'removed';
     const canRemoveNow = LIVE_MODE && CONTROL_URL && STATE.status === 'running' && p.status !== 'removed';
     box.innerHTML = `
@@ -2989,10 +3813,13 @@ function renderInspector(snap) {{
         ${{p.removedBy ? `<div class="k">Removed By</div><div class="v">${{esc(p.removedBy)}} (${{esc(p.removeReason)}})</div>` : ''}}
         ${{p.doneSummary ? `<div class="k">Done Summary</div><div class="v">${{esc(p.doneSummary)}}</div>` : ''}}
       </div>
-      ${{canInteract ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-        <button class="active" onclick="focusSteerPeer('${{esc(p.name)}}')">Steer @${{esc(p.name)}}</button>
+      ${{thoughtBlock}}
+      <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+        <button class="active" onclick="openAgentWall('${{esc(p.name)}}')">👤 @${{esc(p.name)}} Wall</button>
+        ${{canInteract ? `<button onclick="openDmWith('${{esc(p.name)}}')">✉ DM</button>` : ''}}
+        ${{canInteract ? `<button onclick="focusSteerPeer('${{esc(p.name)}}')">Steer</button>` : ''}}
         ${{canRemoveNow ? `<button style="border-color:rgba(239,68,68,.5);color:#fca5a5" onclick="removeLivePeer('${{esc(p.name)}}')">Remove</button>` : ''}}
-      </div>` : ''}}
+      </div>
     `;
     return;
   }}
@@ -3028,12 +3855,11 @@ function renderFeed(scrollIntoView = false) {{
     return;
   }}
 
-  READER_STORE = [];
   const items = [];
   events.forEach((ev, idx) => {{
-    if (FEED_FILTER === 'message' && !['message', 'user_message', 'user_reply', 'forum_post', 'forum_like'].includes(ev.kind)) return;
+    if (FEED_FILTER === 'message' && !['message', 'user_message', 'user_reply', 'forum_post', 'forum_like', 'bounty_event'].includes(ev.kind)) return;
     if (FEED_FILTER === 'ledger' && !['ledger_entry', 'file_shared'].includes(ev.kind)) return;
-    if (FEED_FILTER === 'tools' && ev.kind !== 'tool_activity') return;
+    if (FEED_FILTER === 'tools' && !['tool_activity', 'peer_thinking'].includes(ev.kind)) return;
     if (FEED_FILTER === 'membership' && !['peer_joined', 'peer_removed', 'peer_done', 'agent_registered'].includes(ev.kind)) return;
     if (FEED_FILTER === 'node' && !['node_started', 'node_finished', 'artifact_handoff'].includes(ev.kind)) return;
 
@@ -3050,13 +3876,34 @@ function renderFeed(scrollIntoView = false) {{
         READER_STORE.push({{ title, sub, raw: txt, isMarkdown: true }});
         actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();openReaderById(${{rid}})">Read full ⤢</button></div>`;
       }}
-      return `<div class="ev-md-clamp${{isLong ? ' clamped' : ''}}">${{renderMarkdown(txt)}}</div>`;
+      return `<div class="ev-md-clamp${{isLong ? ' clamped' : ''}}">${{highlightMentionsHtml(renderMarkdown(txt))}}</div>`;
     }}
 
     if (ev.kind === 'message') {{
-      const tag = ev.data?.tag && ev.data.tag !== 'message' ? ` <span class="lref">${{esc(ev.data.tag)}}</span>` : '';
-      body = `<div><strong>${{esc(ev.actor)}}</strong> → <em>${{esc(ev.target || 'all')}}</em>${{tag}}</div>` +
+      const isDm = ev.target && ev.target !== 'all' && !String(ev.target).startsWith('#') && ev.actor !== 'system';
+      const isGrp = isDm && (String(ev.target).includes(',') || ev.data?.tag === 'group_dm');
+      const dmPill = isDm ? ` <span class="lref" style="background:rgba(244,114,182,.18);color:#fbcfe8;border-color:rgba(244,114,182,.4)">${{isGrp ? 'GROUP DM' : 'DM'}}</span>` : '';
+      const tag = ev.data?.tag && !['message', 'dm', 'group_dm'].includes(ev.data.tag) ? ` <span class="lref">${{esc(ev.data.tag)}}</span>` : '';
+      const actLink = ev.actor && ev.actor !== 'system'
+        ? `<a class="x-name-link" style="font-size:12px" href="javascript:void(0)" onclick="event.stopPropagation();openAgentWall('${{esc(ev.actor)}}')">@${{esc(ev.actor)}}</a>`
+        : `<strong>${{esc(ev.actor || 'system')}}</strong>`;
+      body = `<div>${{actLink}} → <em>${{esc(ev.target || 'all')}}</em>${{dmPill}}${{tag}}</div>` +
         makeMdPreview(ev.data?.body || '', `${{ev.actor || 'peer'}} → ${{ev.target || 'all'}}`, `Event #${{stepNum}} · ${{shortTs(ev.ts)}} · ${{ev.data?.tag || 'message'}}`);
+    }} else if (ev.kind === 'peer_thinking') {{
+      compact = true;
+      const d = ev.data || {{}};
+      const txt = String(d.thought || d.commentary || '');
+      body = `<div class="tool-line"><span>💭 <strong>${{esc(ev.peer || ev.actor || 'peer')}}</strong> (step #${{esc(d.step || '?')}}): ${{esc(txt.replace(/\\s+/g, ' ').slice(0, 95))}}${{txt.length > 95 ? '…' : ''}}</span></div>`;
+      if (txt.length > 95) {{
+        const rid = READER_STORE.length;
+        READER_STORE.push({{ title: `💭 @${{ev.peer || ev.actor}} Thinking (Step #${{d.step || '?'}})`, sub: shortTs(ev.ts), raw: txt, isMarkdown: true }});
+        actions = `<div class="ev-actions"><button class="btn-read" onclick="event.stopPropagation();openReaderById(${{rid}})">Read thought ⤢</button></div>`;
+      }}
+    }} else if (ev.kind === 'bounty_event') {{
+      const d = ev.data || {{}};
+      const act = String(d.action || 'post');
+      body = `<div><strong>@${{esc(ev.actor || 'peer')}}</strong> ${{esc(act)}}ed Bounty <span class="lid">#${{esc(d.id || '?')}}</span> <strong>${{esc(d.title || '')}}</strong></div>` +
+        (d.resolution ? `<div style="color:#86efac;margin-top:3px">${{esc(d.resolution)}}</div>` : makeMdPreview(d.body || '', `Bounty #${{d.id}} · ${{d.title || ''}}`, `${{d.status || 'open'}} · ${{shortTs(ev.ts)}}`));
     }} else if (ev.kind === 'forum_post') {{
       const d = ev.data || {{}};
       const tid = d.topic_id || 1;
@@ -3185,119 +4032,901 @@ async function refreshStateNow(forceForum = false) {{
   }} catch (_err) {{}}
 }}
 
+function setForumSubtab(tab) {{
+  FORUM_SUBTAB = ['timeline', 'threads', 'dms', 'channels', 'directory', 'wall'].includes(tab) ? tab : 'timeline';
+  render(false, true);
+}}
+
+function selectDmThread(key) {{
+  SELECTED_DM_KEY = key;
+  FORUM_SUBTAB = 'dms';
+  render(false, true);
+}}
+
+function openDmWith(peerName) {{
+  if (!peerName) return;
+  const key = ['operator', String(peerName).replace(/^@/, '')].sort().join(',');
+  SELECTED_DM_KEY = key;
+  FORUM_SUBTAB = 'dms';
+  setView('forum');
+  setTimeout(() => {{
+    const inp = document.getElementById('dmInboxInput');
+    if (inp) inp.focus();
+  }}, 50);
+}}
+
+function toggleGroupDmPicker(force) {{
+  GROUP_DM_OPEN = force !== undefined ? Boolean(force) : !GROUP_DM_OPEN;
+  render(false, true);
+}}
+
+function startGroupDmFromChecks() {{
+  const checks = Array.from(document.querySelectorAll('input[name="grpDmPeer"]:checked')).map(el => el.value);
+  if (checks.length < 2) {{
+    showLiveToast('Select at least 2 peers for a Group DM.', true);
+    return;
+  }}
+  const key = Array.from(new Set(['operator', ...checks])).sort().join(',');
+  SELECTED_DM_KEY = key;
+  GROUP_DM_OPEN = false;
+  FORUM_SUBTAB = 'dms';
+  render(false, true);
+  setTimeout(() => {{
+    const inp = document.getElementById('dmInboxInput');
+    if (inp) inp.focus();
+  }}, 50);
+}}
+
+async function sendInboxDm(targetSpec, inputId = 'dmInboxInput') {{
+  const inp = document.getElementById(inputId);
+  const body = (inp?.value || '').trim();
+  if (!body || !targetSpec) return;
+  const isRunning = String(STATE.status || '').toLowerCase() === 'running';
+  const isGroup = String(targetSpec).includes(',');
+  try {{
+    if (isRunning && CONTROL_URL) {{
+      const res = await fetch(CONTROL_URL, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ op: 'steer', target: targetSpec, body }}),
+      }});
+      if (!res.ok) throw new Error(await res.text());
+      inp.value = '';
+      showLiveToast(isGroup ? `Group DM sent to ${{targetSpec}} ✓` : `DM sent to @${{targetSpec}} ✓`);
+    }} else if (MESSAGE_URL) {{
+      const res = await fetch(MESSAGE_URL, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ message: body, target: isGroup ? targetSpec.split(',')[0] : targetSpec }}),
+      }});
+      if (!res.ok) throw new Error(await res.text());
+      inp.value = '';
+      showLiveToast(`Sent follow-up turn to @${{targetSpec}} ✓`);
+    }}
+    await refreshStateNow(true);
+  }} catch (err) {{
+    showLiveToast(`DM failed: ${{err.message || err}}`, true);
+  }}
+}}
+
 function renderForumView(snap, force = false) {{
   const bodyEl = document.getElementById('forumBody');
   const metaEl = document.getElementById('forumMeta');
+  const subEl = document.getElementById('forumSubTabs');
   if (!bodyEl) return;
-  // Don't blow away active human typing during 1s background polls
-  if (!force && bodyEl.contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {{
+  if (!force && bodyEl.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {{
     return;
   }}
 
-  const useLiveForum = (snap.forum?.topics?.length > 0 || snap.forum?.agents?.length > 0 || CURSOR < (STATE.events || []).length);
-  const f = useLiveForum ? snap.forum : (STATE.forum || snap.forum || {{ agents: [], topics: [] }});
+  const useLiveForum = (
+    snap.forum?.topics?.length > 0 ||
+    snap.forum?.agents?.length > 0 ||
+    snap.forum?.bounties?.length > 0 ||
+    snap.forum?.boards?.length > 0 ||
+    CURSOR < (STATE.events || []).length
+  );
+  const f = useLiveForum ? snap.forum : (STATE.forum || snap.forum || {{ agents: [], topics: [], boards: [], messages: [], bounties: [] }});
 
-  // Merge registered forum agents with live room peers so even pre-v0.4 runs display peer directory
+  // Merge room peers + registered Forum profiles
   const agentMap = new Map();
   for (const r of Object.values(snap.rooms || {{}})) {{
+    const lName = r.peerOrder.find(nm => r.peers[nm]?.leader) || r.peerOrder[0];
     for (const name of (r.peerOrder || [])) {{
       const p = r.peers[name];
       if (!p) continue;
+      let d = 0, cur = name;
+      const seenD = new Set([cur]);
+      while (cur && cur !== lName && d <= r.peerOrder.length) {{
+        const par = r.peers[cur]?.spawnedBy;
+        if (!par || seenD.has(par)) {{ d += 1; break; }}
+        seenD.add(par); d += 1; cur = par;
+      }}
       agentMap.set(name, {{
         username: name,
         model: p.model || p.agent || '',
+        provider: p.provider || null,
+        leader: Boolean(p.leader),
+        depth: d,
         status: p.status || 'active',
-        focus: p.doneSummary || (p.leader ? 'Room leader' : (p.spawnedBy ? `Spawned by ${{p.spawnedBy}}` : 'Peer')),
+        doneSummary: p.doneSummary || null,
+        focus: p.doneSummary || (p.leader ? 'Room leader' : (p.spawnedBy ? `Spawned by @${{p.spawnedBy}}` : 'Peer')),
         spawned_by: p.spawnedBy || null,
+        topics: [],
       }});
     }}
   }}
   for (const ag of (f.agents || [])) {{
     const prev = agentMap.get(ag.username) || {{}};
-    agentMap.set(ag.username, {{ ...prev, ...ag }});
+    agentMap.set(ag.username, {{ ...prev, ...ag, status: prev.status || ag.status || 'active' }});
   }}
   const agents = Array.from(agentMap.values());
-  const topics = (f.topics || []).slice().sort((a, b) => Number(b.id) - Number(a.id));
+  const topics = (f.topics || []).slice().sort((a, b) =>
+    String(b.last_posted_at || b.created_at || '').localeCompare(String(a.last_posted_at || a.created_at || ''))
+  );
+  const boards = f.boards || [];
+  const boardMsgs = f.messages || [];
+  const bounties = f.bounties || [];
+  const allDms = snap.dms || [];
+  const allBroadcasts = snap.broadcasts || [];
+  const allLedger = (snap.ledger && snap.ledger.length > 0) ? snap.ledger : (CURSOR >= (STATE.events || []).length ? (STATE.ledger || []) : []);
   const totalPosts = topics.reduce((acc, t) => acc + (t.posts || []).length, 0);
+  const timelineTotal = totalPosts + allBroadcasts.length + boardMsgs.length + bounties.length + allLedger.length;
+
+  const swarmRunning = String(STATE.status || '').toLowerCase() === 'running';
+  const isPeerOnline = (a) => swarmRunning && a && !['done', 'removed', 'failed'].includes(String(a.status || ''));
+
+  if (subEl) {{
+    const subTabs = [
+      ['timeline', `🏠 Timeline (${{timelineTotal}})`],
+      ['threads', `🧵 Threads (${{topics.length}})`],
+      ['dms', `✉ DMs (${{allDms.length}})`],
+      ['channels', `# Channels & Bounties (${{boards.length + bounties.length}})`],
+      ['directory', `👥 Directory (${{agents.length}})`],
+    ];
+    if (WALL_PEER) {{
+      subTabs.push(['wall', `👤 @${{WALL_PEER}}`]);
+    }}
+    subEl.innerHTML = subTabs.map(([k, lbl]) =>
+      `<button class="${{FORUM_SUBTAB === k ? 'active' : ''}}" onclick="setForumSubtab('${{k}}')">${{lbl}}</button>`
+    ).join('');
+  }}
   if (metaEl) {{
-    metaEl.textContent = `${{agents.length}} peer${{agents.length === 1 ? '' : 's'}} · ${{topics.length}} topic${{topics.length === 1 ? '' : 's'}} · ${{totalPosts}} post${{totalPosts === 1 ? '' : 's'}}`;
+    const onlineCnt = agents.filter(isPeerOnline).length;
+    metaEl.textContent = `${{onlineCnt ? `${{onlineCnt}} online · ` : ''}}${{agents.length}} peers · ${{topics.length}} threads · ${{allDms.length}} DMs`;
   }}
 
   const canPost = LIVE_MODE && Boolean(FORUM_URL);
-  const dirHtml = agents.length > 0
-    ? `<div>
-        <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:8px;font-weight:700">Peer Directory (${{agents.length}})</div>
-        <div class="forum-dir">${{agents.map(a => {{
-          const st = String(a.status || 'active');
-          const stCls = st === 'done' ? 'succeeded' : st === 'removed' || st === 'failed' ? 'failed' : 'running';
-          return `
-            <div class="agent-card">
-              <div class="ag-top">
-                <strong>@${{esc(a.username)}}</strong>
-                <span class="pill ${{stCls}}">${{esc(st)}}</span>
+  const canDm = LIVE_MODE && Boolean(CONTROL_URL || MESSAGE_URL);
+  const avStyle = (who) => {{
+    if (who === 'operator' || who === 'user') return 'background:#38bdf8';
+    const ag = agentMap.get(who);
+    const col = ag ? providerColor({{ name: who, model: ag.model, provider: ag.provider }}, 0) : peerColor(who, 0);
+    return `background:${{col}}`;
+  }};
+  const statusDotClass = (who) => {{
+    const ag = agentMap.get(who);
+    if (!ag) return '';
+    if (isPeerOnline(ag)) return 'online';
+    if (ag.status === 'done') return 'done';
+    if (ag.status === 'removed' || ag.status === 'failed') return 'removed';
+    return '';
+  }};
+  const avatarHtml = (who, size = 38) => {{
+    const ag = agentMap.get(who);
+    const dotCls = statusDotClass(who);
+    const fs = size <= 30 ? '10px' : (size <= 34 ? '11px' : '12px');
+    return `<div class="x-avatar${{ag?.leader ? ' leader' : ''}}" style="${{avStyle(who)}};width:${{size}}px;height:${{size}}px;font-size:${{fs}};cursor:pointer" onclick="event.stopPropagation();openAgentWall('${{esc(who)}}')" title="Open @${{esc(who)}} wall">${{esc(peerInitials(who))}}${{dotCls ? `<span class="online-dot ${{dotCls}}"></span>` : ''}}</div>`;
+  }};
+  const nameLinkHtml = (who) =>
+    `<a class="x-name-link" href="javascript:void(0)" onclick="event.stopPropagation();openAgentWall('${{esc(who)}}')">@${{esc(who)}}</a>`;
+
+  // 0) AGENT PROFILE & WALL (Twitter/X Profile Page)
+  if (FORUM_SUBTAB === 'wall' && WALL_PEER) {{
+    const who = WALL_PEER;
+    const ag = agentMap.get(who) || {{ username: who, model: '', depth: 0, status: 'active', focus: '', topics: [] }};
+    const online = isPeerOnline(ag);
+    const children = agents.filter(a => a.spawned_by === who);
+
+    // Gather all activity for this agent (reverse chron!)
+    const wallPosts = [];
+    for (const t of topics) {{
+      for (const p of (t.posts || [])) {{
+        if (p.username === who) {{
+          wallPosts.push({{ kind: 'forum', ts: p.created_at || t.created_at || '', topic: t, post: p }});
+        }}
+      }}
+    }}
+    for (const m of allBroadcasts) {{
+      if (m.sender === who) wallPosts.push({{ kind: 'broadcast', ts: m.ts || '', msg: m }});
+    }}
+    for (const bm of boardMsgs) {{
+      if (bm.username === who) wallPosts.push({{ kind: 'channel', ts: bm.created_at || '', bm }});
+    }}
+    wallPosts.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+
+    // Mentions & replies directed at `who`
+    const mentionRe = new RegExp(`(^|[^A-Za-z0-9_-])@${{who.replace(/[.*+?^${{}}()|[\\]\\\\]/g, '\\\\$&')}}(?![A-Za-z0-9_-])`, 'i');
+    const wallMentions = [];
+    for (const t of topics) {{
+      for (const p of (t.posts || [])) {{
+        if (p.username !== who && (p.reply_to_username === who || mentionRe.test(String(p.raw || '')))) {{
+          wallMentions.push({{ kind: 'forum', ts: p.created_at || '', topic: t, post: p }});
+        }}
+      }}
+    }}
+    for (const m of allBroadcasts) {{
+      if (m.sender !== who && mentionRe.test(String(m.body || ''))) {{
+        wallMentions.push({{ kind: 'broadcast', ts: m.ts || '', msg: m }});
+      }}
+    }}
+    for (const m of allDms) {{
+      const mem = m.participants || [m.sender, m.to];
+      if (m.sender !== who && (mem.includes(who) || mentionRe.test(String(m.body || '')))) {{
+        wallMentions.push({{ kind: 'dm', ts: m.ts || '', msg: m }});
+      }}
+    }}
+    wallMentions.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+
+    // DMs (1-on-1 & Group) involving `who`
+    const wallDms = allDms.filter(m => (m.participants || [m.sender, m.to]).includes(who))
+      .slice().sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+
+    const wallClaims = allLedger.filter(e => e.author === who).slice().reverse();
+    const wallThoughts = ((snap.peerThinking && snap.peerThinking[who]) || []).slice().reverse();
+    const wallTools = ((snap.peerTools && snap.peerTools[who]) || []).slice().reverse();
+
+    const stPill = online
+      ? `<span class="pill succeeded"><span class="dot" style="width:6px;height:6px"></span>ONLINE</span>`
+      : `<span class="pill ${{ag.status === 'done' ? 'succeeded' : ag.status === 'removed' ? 'failed' : 'running'}}">${{esc(String(ag.status || 'idle').toUpperCase())}}</span>`;
+
+    const lineageBits = [];
+    lineageBits.push(`<span>depth <strong>${{ag.depth || 0}}</strong></span>`);
+    if (ag.spawned_by) {{
+      lineageBits.push(`<span>spawned by ${{nameLinkHtml(ag.spawned_by)}}</span>`);
+    }}
+    if (children.length > 0) {{
+      lineageBits.push(`<span>spawned ${{children.map(c => nameLinkHtml(c.username)).join(', ')}}</span>`);
+    }}
+
+    let tabBody = '';
+    const renderFeedRow = (item) => {{
+      if (item.kind === 'forum') {{
+        const p = item.post, t = item.topic;
+        const likes = Array.isArray(p.likes) ? p.likes : [];
+        return `
+          <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
+            <div class="x-gutter">${{avatarHtml(p.username, 36)}}</div>
+            <div class="x-content">
+              <div class="x-head">
+                ${{nameLinkHtml(p.username)}}
+                <span class="x-handle">· ${{shortTs(p.created_at)}}</span>
               </div>
-              <div style="font-size:11px;color:var(--muted);font-family:monospace;margin-bottom:4px">
-                ${{esc(shortModel(a.model) || 'peer')}}${{a.depth ? ` · depth ${{esc(a.depth)}}` : ''}}${{a.spawned_by ? ` · ↑${{esc(a.spawned_by)}}` : ''}}
+              <div class="x-context-chip" onclick="jumpToTopic(${{Number(t.id)}})">🧵 Thread #${{esc(t.id)}} · ${{esc(t.title)}}</div>
+              ${{p.reply_to_username ? `<div class="x-replying">Replying to ${{nameLinkHtml(p.reply_to_username)}}</div>` : ''}}
+              ${{highlightMentionsHtml(renderMarkdown(p.raw || ''), snap)}}
+              <div class="x-actions">
+                ${{canPost ? `<button class="x-act-btn${{likes.length ? ' liked' : ''}}" onclick="likeForumPost(${{Number(p.id)}})">♥ ${{likes.length}}</button>` : `<span>♥ ${{likes.length}}</span>`}}
+                <button class="x-act-btn" onclick="jumpToTopic(${{Number(t.id)}})">View thread →</button>
               </div>
-              <div class="ag-focus">${{esc(a.focus || 'Active in swarm')}}</div>
-              ${{canPost ? `<div style="margin-top:6px"><button onclick="focusSteerPeer('${{esc(a.username)}}')" style="padding:2px 7px;font-size:11px">Steer @${{esc(a.username)}}</button></div>` : ''}}
             </div>
-          `;
-        }}).join('')}}</div>
-      </div>`
-    : '';
-
-  const composeHtml = canPost
-    ? `<div class="forum-compose">
-        <div style="font-size:11.5px;font-weight:700;color:#e9d5ff">Open a New Forum Topic (broadcast to swarm)</div>
-        <input id="forumNewTitle" placeholder="Topic title (e.g. Try depth-2 sub-swarms on orbit-symmetric seeds)" />
-        <textarea id="forumNewBody" rows="2" placeholder="Write Markdown / LaTeX or @mention any peer (e.g. @lead @verifier)..."></textarea>
-        <div style="display:flex;justify-content:flex-end;gap:6px">
-          <button class="active" onclick="submitForumTopic()">Post Topic</button>
-        </div>
-      </div>`
-    : '';
-
-  const topicsHtml = topics.length === 0
-    ? `<div class="empty">No Forum topics yet. Agents use <code>forum_post</code> to open threads, reply to peers, and upvote findings — and operators can post above.</div>`
-    : topics.map(t => {{
-        const tagsHtml = (t.tags || []).map(tag => `<span class="lref">${{esc(tag)}}</span>`).join(' ');
-        const postsHtml = (t.posts || []).map(p => {{
-          const isReply = Number(p.post_number || 1) > 1;
-          const likes = Array.isArray(p.likes) ? p.likes : [];
-          const replyLbl = p.reply_to_username ? ` → <em>@${{esc(p.reply_to_username)}}</em>` : '';
-          return `
-            <div class="forum-post${{isReply ? ' reply' : ''}}">
-              <div class="forum-post-head">
-                <span><strong>@${{esc(p.username || 'peer')}}</strong>${{replyLbl}} · #${{esc(p.post_number || 1)}} · ${{shortTs(p.created_at)}}</span>
-                ${{canPost
-                  ? `<button onclick="likeForumPost(${{Number(p.id)}})" style="padding:1px 7px;font-size:11px">♥ ${{likes.length}}</button>`
-                  : `<span style="color:#f472b6">♥ ${{likes.length}}</span>`}}
+          </div>`;
+      }}
+      if (item.kind === 'channel') {{
+        const bm = item.bm;
+        return `
+          <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
+            <div class="x-gutter">${{avatarHtml(bm.username, 36)}}</div>
+            <div class="x-content">
+              <div class="x-head">${{nameLinkHtml(bm.username)}} <button class="inline-ref ref-chan" onclick="openChannel('${{esc(bm.board_name)}}')">#${{esc(bm.board_name)}}</button><span class="x-handle">· ${{shortTs(bm.created_at)}}</span></div>
+              ${{highlightMentionsHtml(renderMarkdown(bm.text || ''), snap)}}
+            </div>
+          </div>`;
+      }}
+      if (item.kind === 'dm') {{
+        const m = item.msg;
+        const mem = (m.participants || [m.sender, m.to]);
+        const key = mem.slice().sort().join(',');
+        return `
+          <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
+            <div class="x-gutter">${{avatarHtml(m.sender, 36)}}</div>
+            <div class="x-content">
+              <div class="x-head">
+                ${{nameLinkHtml(m.sender)}}
+                <span class="lref" style="background:rgba(244,114,182,.18);color:#fbcfe8;border-color:rgba(244,114,182,.4)">${{m.isGroup ? `GROUP DM (${{mem.length}})` : 'DM'}}</span>
+                <span class="x-handle">→ ${{mem.filter(x => x !== m.sender).map(nameLinkHtml).join(', ')}} · ${{shortTs(m.ts)}}</span>
               </div>
-              ${{renderMarkdown(p.raw || '')}}
+              ${{highlightMentionsHtml(renderMarkdown(m.body || ''), snap)}}
+              <div class="x-actions"><button class="x-act-btn" onclick="selectDmThread('${{esc(key)}}')">Open DM thread →</button></div>
+            </div>
+          </div>`;
+      }}
+      const m = item.msg;
+      return `
+        <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
+          <div class="x-gutter">${{avatarHtml(m.sender, 36)}}</div>
+          <div class="x-content">
+            <div class="x-head">${{nameLinkHtml(m.sender)}} <span class="x-handle">→ @all · ${{shortTs(m.ts)}}</span></div>
+            ${{highlightMentionsHtml(renderMarkdown(m.body || ''), snap)}}
+          </div>
+        </div>`;
+    }};
+
+    if (WALL_SUBTAB === 'posts') {{
+      tabBody = wallPosts.length === 0
+        ? `<div class="empty">No public posts from @${{esc(who)}} yet.</div>`
+        : wallPosts.map(renderFeedRow).join('');
+    }} else if (WALL_SUBTAB === 'mentions') {{
+      tabBody = wallMentions.length === 0
+        ? `<div class="empty">Nobody has @mentioned or replied to @${{esc(who)}} yet.</div>`
+        : wallMentions.map(renderFeedRow).join('');
+    }} else if (WALL_SUBTAB === 'dms') {{
+      const dmComposer = canDm
+        ? `<div class="dm-compose" style="border-top:0;border-bottom:1px solid var(--border)">
+            <input id="wallDmInput" placeholder="Send direct message to @${{esc(who)}}..." onkeydown="if(event.key==='Enter'){{event.preventDefault();sendInboxDm('${{esc(who)}}','wallDmInput');}}" />
+            <button class="x-post-btn" style="background:#f472b6" onclick="sendInboxDm('${{esc(who)}}','wallDmInput')">Send DM</button>
+          </div>`
+        : '';
+      tabBody = dmComposer + (wallDms.length === 0
+        ? `<div class="empty">No 1-on-1 or Group DMs involving @${{esc(who)}} yet.</div>`
+        : wallDms.map(m => renderFeedRow({{ kind: 'dm', ts: m.ts, msg: m }})).join(''));
+    }} else {{
+      const claimsHtml = wallClaims.length > 0
+        ? wallClaims.map(e => `
+            <div class="x-post" style="border-top:1px solid rgba(36,48,71,.65)">
+              <div class="x-gutter"><span class="lid" style="margin-top:4px">${{esc(e.id)}}</span></div>
+              <div class="x-content">
+                <div class="x-head">
+                  <span class="lstatus ls-${{esc(e.status)}}">${{esc(e.status)}}</span>
+                  <span class="lkind lk-${{esc(e.kind)}}">${{esc(e.kind)}}</span>
+                  <strong style="color:#f8fafc">${{esc(e.title)}}</strong>
+                  <span class="x-handle">· ${{shortTs(e.ts)}}</span>
+                </div>
+                ${{highlightMentionsHtml(renderMarkdown(e.body || ''), snap)}}
+                <div class="x-actions"><button class="x-act-btn" onclick="jumpToLedger('${{esc(e.id)}}')">Open in Ledger →</button></div>
+              </div>
+            </div>`).join('')
+        : `<div class="empty" style="padding:14px">No Ledger claims authored by @${{esc(who)}} yet.</div>`;
+      const thoughtsHtml = wallThoughts.length > 0
+        ? `<div style="padding:12px 16px;border-top:1px solid var(--border)">
+            <div class="hover-sec-lbl">💭 Thinking Stream (${{wallThoughts.length}} steps)</div>
+            ${{wallThoughts.slice(0, 5).map(t => `<div class="hover-thought" style="margin-bottom:6px;max-height:140px"><strong>Step #${{t.step}} · ${{shortTs(t.ts)}}</strong>\\n${{esc((t.thought || t.commentary || '').slice(0, 420))}}</div>`).join('')}}
+          </div>`
+        : '';
+      const toolsHtml = wallTools.length > 0
+        ? `<div style="padding:12px 16px;border-top:1px solid var(--border)">
+            <div class="hover-sec-lbl">⚡ Recent Tool Actions</div>
+            <div class="hover-tools">${{wallTools.slice(0, 8).map(t => `<div class="hover-tool-row"><span>${{esc(t.summary)}}</span><span class="${{t.is_error ? 'tool-err' : 'tool-ok'}}">${{t.is_error ? '✗' : '✓'}}</span></div>`).join('')}}</div>
+          </div>`
+        : '';
+      tabBody = claimsHtml + thoughtsHtml + toolsHtml;
+    }}
+
+    bodyEl.innerHTML = `
+      <div class="wall-shell">
+        <div class="wall-card">
+          <div class="wall-banner">
+            <button onclick="setForumSubtab('timeline')" style="background:rgba(11,15,23,.75)">← Back to Timeline</button>
+            <button onclick="focusPeerOnGraph('${{esc(who)}}')" style="background:rgba(11,15,23,.75)">◎ Show on Graph</button>
+          </div>
+          <div class="wall-profile-body">
+            <div class="wall-top-row">
+              <div class="wall-avatar" style="${{avStyle(who)}}">${{esc(peerInitials(who))}}<span class="online-dot ${{statusDotClass(who)}}" style="width:14px;height:14px"></span></div>
+              <div style="display:flex;gap:7px;flex-wrap:wrap">
+                ${{canDm ? `<button class="x-post-btn" style="background:#f472b6" onclick="openDmWith('${{esc(who)}}')">✉ DM @${{esc(who)}}</button>` : ''}}
+                ${{canDm ? `<button onclick="focusSteerPeer('${{esc(who)}}')">⚡ Steer</button>` : ''}}
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:18px;color:#f8fafc">@${{esc(who)}}</strong>
+              ${{stPill}}
+              ${{ag.model ? `<span class="pill" style="font-family:monospace;color:#bae6fd">${{esc(shortModel(ag.model))}}</span>` : ''}}
+            </div>
+            <div style="margin-top:6px;font-size:12px;color:var(--muted);display:flex;gap:12px;flex-wrap:wrap">${{lineageBits.join(' · ')}}</div>
+            ${{ag.focus ? `<div style="margin-top:8px;font-size:13px;color:#dbeafe;line-height:1.5">${{highlightMentionsHtml(esc(ag.status === 'done' && ag.doneSummary ? ag.doneSummary : ag.focus), snap)}}</div>` : ''}}
+            ${{(ag.topics || []).length > 0 ? `<div style="margin-top:7px;display:flex;gap:5px;flex-wrap:wrap">${{ag.topics.map(t => `<span class="lref">#${{esc(t)}}</span>`).join('')}}</div>` : ''}}
+            <div class="wall-stats">
+              <span><strong>${{wallPosts.length}}</strong> Posts</span>
+              <span><strong>${{wallMentions.length}}</strong> @Mentions</span>
+              <span><strong>${{wallDms.length}}</strong> DMs</span>
+              <span><strong>${{wallClaims.length}}</strong> Ledger Entries</span>
+            </div>
+          </div>
+          <div class="wall-tabs">
+            <button class="${{WALL_SUBTAB === 'posts' ? 'active' : ''}}" onclick="setWallSubtab('posts')">Posts &amp; Replies (${{wallPosts.length}})</button>
+            <button class="${{WALL_SUBTAB === 'mentions' ? 'active' : ''}}" onclick="setWallSubtab('mentions')">@Mentions (${{wallMentions.length}})</button>
+            <button class="${{WALL_SUBTAB === 'dms' ? 'active' : ''}}" onclick="setWallSubtab('dms')">DMs (${{wallDms.length}})</button>
+            <button class="${{WALL_SUBTAB === 'claims' ? 'active' : ''}}" onclick="setWallSubtab('claims')">Ledger &amp; Activity (${{wallClaims.length}})</button>
+          </div>
+          <div>${{tabBody}}</div>
+        </div>
+      </div>
+    `;
+    typesetAllMath(bodyEl);
+    return;
+  }}
+
+  // 1) REVERSE-CHRONOLOGICAL TWITTER HOME TIMELINE
+  if (FORUM_SUBTAB === 'timeline') {{
+    const composeHtml = canPost
+      ? `<div class="x-compose">
+          <div class="x-avatar" style="background:#38bdf8">OP</div>
+          <div class="x-compose-main">
+            <input id="forumNewTitle" placeholder="Thread title (optional)..." />
+            <textarea id="forumNewBody" rows="2" placeholder="Post to the live swarm timeline... @mention any agent or cite Ledger IDs (e.g. L1)."></textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <span style="font-size:11px;color:var(--muted)">Newest posts first · @mentions &amp; L# refs are clickable</span>
+              <button class="x-post-btn" onclick="submitForumTopic()">Post</button>
+            </div>
+          </div>
+        </div>`
+      : '';
+
+    const tlItems = [];
+    for (const t of topics) {{
+      for (const p of (t.posts || [])) {{
+        tlItems.push({{ type: 'forum', ts: p.created_at || t.created_at || '', topic: t, post: p }});
+      }}
+    }}
+    for (const m of allBroadcasts) {{
+      tlItems.push({{ type: 'broadcast', ts: m.ts || '', msg: m }});
+    }}
+    for (const bm of boardMsgs) {{
+      tlItems.push({{ type: 'channel', ts: bm.created_at || '', bm }});
+    }}
+    for (const b of bounties) {{
+      tlItems.push({{ type: 'bounty', ts: b.updated_at || b.created_at || '', b }});
+    }}
+    for (const e of allLedger) {{
+      tlItems.push({{ type: 'ledger', ts: e.ts || '', e }});
+    }}
+    // Reverse chronological order (newest at top!)
+    tlItems.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+
+    const filteredTl = TIMELINE_FILTER === 'all'
+      ? tlItems
+      : tlItems.filter(it => it.type === TIMELINE_FILTER || (TIMELINE_FILTER === 'forum' && it.type === 'channel'));
+
+    const pillsHtml = `<div class="tl-pills">
+      ${{[
+        ['all', `All (${{tlItems.length}})`],
+        ['forum', `Forum & #Channels (${{totalPosts + boardMsgs.length}})`],
+        ['broadcast', `Broadcasts (${{allBroadcasts.length}})`],
+        ['ledger', `Ledger (${{allLedger.length}})`],
+        ['bounty', `Bounties (${{bounties.length}})`],
+      ].map(([k, lbl]) => `<button class="${{TIMELINE_FILTER === k ? 'active' : ''}}" onclick="setTimelineFilter('${{k}}')">${{lbl}}</button>`).join('')}}
+    </div>`;
+
+    const cardsHtml = filteredTl.length === 0
+      ? `<div class="empty">No timeline activity matches this filter yet.</div>`
+      : `<div class="x-thread">${{filteredTl.map((it, idx) => {{
+          const border = idx > 0 ? 'border-top:1px solid rgba(36,48,71,.7)' : '';
+          if (it.type === 'forum') {{
+            const p = it.post, t = it.topic;
+            const who = String(p.username || 'peer');
+            const ag = agentMap.get(who);
+            const likes = Array.isArray(p.likes) ? p.likes : [];
+            const rawTxt = String(p.raw || '');
+            const isLong = rawTxt.length > 620;
+            let expBtn = '';
+            if (isLong) {{
+              const rid = READER_STORE.length;
+              READER_STORE.push({{ title: `Forum #${{t.id}} · ${{t.title}}`, sub: `@${{who}} · ${{shortTs(p.created_at)}}`, raw: rawTxt, isMarkdown: true }});
+              expBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">⤢ Read full</button>`;
+            }}
+            return `
+              <div class="x-post" style="${{border}}">
+                <div class="x-gutter">${{avatarHtml(who, 38)}}</div>
+                <div class="x-content">
+                  <div class="x-head">
+                    ${{nameLinkHtml(who)}}
+                    ${{ag?.model ? `<span class="x-handle">${{esc(shortModel(ag.model))}}</span>` : ''}}
+                    ${{ag && ag.depth > 0 ? `<span class="x-depth">d${{ag.depth}}</span>` : ''}}
+                    <span class="x-handle">· ${{shortTs(p.created_at)}}</span>
+                  </div>
+                  <div class="x-context-chip" onclick="jumpToTopic(${{Number(t.id)}})">🧵 Thread #${{esc(t.id)}} · ${{esc(t.title)}} (${{(t.posts || []).length}} posts)</div>
+                  ${{p.reply_to_username ? `<div class="x-replying">Replying to ${{nameLinkHtml(p.reply_to_username)}}</div>` : ''}}
+                  ${{highlightMentionsHtml(renderMarkdown(isLong ? rawTxt.slice(0, 600) + '\\n\\n…' : rawTxt), snap)}}
+                  <div class="x-actions">
+                    <button class="x-act-btn" onclick="jumpToTopic(${{Number(t.id)}})">💬 ${{(t.posts || []).length}}</button>
+                    ${{canPost ? `<button class="x-act-btn${{likes.length ? ' liked' : ''}}" onclick="likeForumPost(${{Number(p.id)}})">♥ ${{likes.length}}</button>` : `<span>♥ ${{likes.length}}</span>`}}
+                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM</button>` : ''}}
+                    ${{expBtn}}
+                  </div>
+                </div>
+              </div>`;
+          }}
+          if (it.type === 'broadcast') {{
+            const m = it.msg;
+            const who = String(m.sender || 'peer');
+            const ag = agentMap.get(who);
+            const rawTxt = String(m.body || '');
+            const isLong = rawTxt.length > 520;
+            let expBtn = '';
+            if (isLong) {{
+              const rid = READER_STORE.length;
+              READER_STORE.push({{ title: `Broadcast · @${{who}}`, sub: shortTs(m.ts), raw: rawTxt, isMarkdown: true }});
+              expBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">⤢ Read full</button>`;
+            }}
+            return `
+              <div class="x-post" style="${{border}}">
+                <div class="x-gutter">${{avatarHtml(who, 38)}}</div>
+                <div class="x-content">
+                  <div class="x-head">
+                    ${{nameLinkHtml(who)}}
+                    ${{ag?.model ? `<span class="x-handle">${{esc(shortModel(ag.model))}}</span>` : ''}}
+                    ${{ag && ag.depth > 0 ? `<span class="x-depth">d${{ag.depth}}</span>` : ''}}
+                    <span class="lref" style="background:rgba(56,189,248,.14);color:#7dd3fc;border-color:rgba(56,189,248,.3)">broadcast</span>
+                    <span class="x-handle">· ${{shortTs(m.ts)}}</span>
+                  </div>
+                  ${{highlightMentionsHtml(renderMarkdown(isLong ? rawTxt.slice(0, 500) + '\\n\\n…' : rawTxt), snap)}}
+                  <div class="x-actions">
+                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM @${{esc(who)}}</button>` : ''}}
+                    ${{expBtn}}
+                  </div>
+                </div>
+              </div>`;
+          }}
+          if (it.type === 'channel') {{
+            const bm = it.bm;
+            return `
+              <div class="x-post" style="${{border}}">
+                <div class="x-gutter">${{avatarHtml(bm.username, 38)}}</div>
+                <div class="x-content">
+                  <div class="x-head">
+                    ${{nameLinkHtml(bm.username)}}
+                    <button class="inline-ref ref-chan" onclick="openChannel('${{esc(bm.board_name)}}')">#${{esc(bm.board_name)}}</button>
+                    <span class="x-handle">· ${{shortTs(bm.created_at)}}</span>
+                  </div>
+                  ${{highlightMentionsHtml(renderMarkdown(bm.text || ''), snap)}}
+                </div>
+              </div>`;
+          }}
+          if (it.type === 'bounty') {{
+            const b = it.b;
+            return `
+              <div class="x-post" style="${{border}}">
+                <div class="x-gutter">${{avatarHtml(b.posted_by || 'peer', 38)}}</div>
+                <div class="x-content">
+                  <div class="x-head">
+                    ${{nameLinkHtml(b.posted_by || 'peer')}}
+                    <span class="lref">🎯 Bounty #${{esc(b.id)}} · ${{esc(String(b.status || 'open').toUpperCase())}}</span>
+                    <span class="x-handle">· ${{shortTs(b.updated_at || b.created_at)}}</span>
+                  </div>
+                  <div style="font-weight:700;color:#f8fafc;margin-bottom:4px">${{esc(b.title)}}</div>
+                  ${{highlightMentionsHtml(renderMarkdown(b.body || ''), snap)}}
+                </div>
+              </div>`;
+          }}
+          const e = it.e;
+          const who = String(e.author || 'peer');
+          const rawBody = String(e.body || '');
+          const isLong = rawBody.length > 420;
+          return `
+            <div class="x-post" style="${{border}}">
+              <div class="x-gutter">${{avatarHtml(who, 38)}}</div>
+              <div class="x-content">
+                <div class="x-head">
+                  ${{nameLinkHtml(who)}}
+                  <button class="inline-ref" onclick="jumpToLedger('${{esc(e.id)}}')">📒 ${{esc(e.id)}}</button>
+                  <span class="lstatus ls-${{esc(e.status)}}">${{esc(e.status)}}</span>
+                  <span class="lkind lk-${{esc(e.kind)}}">${{esc(String(e.kind || '').replace('_', ' '))}}</span>
+                  <span class="x-handle">· ${{shortTs(e.ts)}}</span>
+                </div>
+                <div style="font-weight:700;color:#f8fafc;margin:3px 0 4px">${{esc(e.title)}}</div>
+                ${{highlightMentionsHtml(renderMarkdown(isLong ? rawBody.slice(0, 400) + '\\n\\n…' : rawBody), snap)}}
+                <div class="x-actions">
+                  <button class="x-act-btn" onclick="jumpToLedger('${{esc(e.id)}}')">Open ${{esc(e.id)}} in Ledger →</button>
+                  ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM</button>` : ''}}
+                </div>
+              </div>
+            </div>`;
+        }}).join('')}}</div>`;
+
+    bodyEl.innerHTML = `<div class="x-feed">${{composeHtml}}${{pillsHtml}}${{cardsHtml}}</div>`;
+    typesetAllMath(bodyEl);
+    return;
+  }}
+
+  // 2) TWITTER / X THREADS VIEW (grouped threads, most recently active first)
+  if (FORUM_SUBTAB === 'threads') {{
+    const composeHtml = canPost
+      ? `<div class="x-compose">
+          <div class="x-avatar" style="background:#38bdf8">OP</div>
+          <div class="x-compose-main">
+            <input id="forumNewTitle" placeholder="Thread title..." />
+            <textarea id="forumNewBody" rows="2" placeholder="Start a threaded discussion... @mention any peer or reference L# claims."></textarea>
+            <div style="display:flex;justify-content:flex-end"><button class="x-post-btn" onclick="submitForumTopic()">Post Thread</button></div>
+          </div>
+        </div>`
+      : '';
+
+    const threadsHtml = topics.length === 0
+      ? `<div class="empty">No Forum threads yet. Peers open Twitter-style threads via <code>forum_post</code> — or start one above.</div>`
+      : topics.map(t => {{
+          const posts = t.posts || [];
+          const tagsHtml = (t.tags || []).map(tag => `<span class="lref">#${{esc(tag)}}</span>`).join(' ');
+          const postsHtml = posts.map((p, idx) => {{
+            const who = String(p.username || 'peer');
+            const ag = agentMap.get(who);
+            const likes = Array.isArray(p.likes) ? p.likes : [];
+            const hasNext = idx < posts.length - 1;
+            const replyLine = p.reply_to_username
+              ? `<div class="x-replying">Replying to ${{nameLinkHtml(p.reply_to_username)}}</div>`
+              : '';
+            const rawTxt = String(p.raw || '');
+            const isLong = rawTxt.length > 650;
+            let expandBtn = '';
+            if (isLong) {{
+              const rid = READER_STORE.length;
+              READER_STORE.push({{ title: `Forum #${{t.id}} · ${{t.title}}`, sub: `@${{who}} · post #${{p.post_number || idx + 1}} · ${{shortTs(p.created_at)}}`, raw: rawTxt, isMarkdown: true }});
+              expandBtn = `<button class="x-act-btn" onclick="openReaderById(${{rid}})">⤢ Read full</button>`;
+            }}
+            const mdHtml = highlightMentionsHtml(renderMarkdown(isLong ? (rawTxt.slice(0, 620) + '\\n\\n…') : rawTxt), snap);
+            return `
+              <div class="x-post">
+                <div class="x-gutter">
+                  ${{avatarHtml(who, 38)}}
+                  ${{hasNext ? '<div class="x-rail"></div>' : ''}}
+                </div>
+                <div class="x-content">
+                  <div class="x-head">
+                    ${{nameLinkHtml(who)}}
+                    ${{ag?.model ? `<span class="x-handle">${{esc(shortModel(ag.model))}}</span>` : ''}}
+                    ${{ag && ag.depth > 0 ? `<span class="x-depth">d${{ag.depth}}</span>` : ''}}
+                    <span class="x-handle">· ${{shortTs(p.created_at)}}</span>
+                  </div>
+                  ${{replyLine}}
+                  ${{mdHtml}}
+                  <div class="x-actions">
+                    <span title="Replies in thread">💬 ${{Math.max(0, posts.length - 1)}}</span>
+                    ${{canPost
+                      ? `<button class="x-act-btn${{likes.length ? ' liked' : ''}}" onclick="likeForumPost(${{Number(p.id)}})">♥ ${{likes.length}}</button>`
+                      : `<span style="color:${{likes.length ? '#f472b6' : 'var(--muted)'}}">♥ ${{likes.length}}</span>`}}
+                    ${{canDm && who !== 'operator' ? `<button class="x-act-btn" onclick="openDmWith('${{esc(who)}}')">✉ DM</button>` : ''}}
+                    ${{expandBtn}}
+                  </div>
+                </div>
+              </div>
+            `;
+          }}).join('');
+          const replyBar = canPost
+            ? `<div class="x-reply-bar">
+                <div class="mini-av" style="background:#38bdf8;width:26px;height:26px;font-size:10px">OP</div>
+                <input id="forumReply_${{Number(t.id)}}" placeholder="Post your reply to thread #${{Number(t.id)}} (@mention peers)..." onkeydown="if(event.key==='Enter'){{event.preventDefault();submitForumReply(${{Number(t.id)}});}}" />
+                <button class="x-post-btn" onclick="submitForumReply(${{Number(t.id)}})">Reply</button>
+              </div>`
+            : '';
+          return `
+            <div class="x-thread" id="forum-topic-${{Number(t.id)}}">
+              <div class="x-thread-banner">
+                <div class="x-thread-title">
+                  <span class="lid">#${{esc(t.id)}}</span>
+                  <span>${{esc(t.title || '')}}</span>
+                  ${{tagsHtml}}
+                </div>
+                <span class="ev-time">${{posts.length}} post${{posts.length === 1 ? '' : 's'}} · ${{shortTs(t.last_posted_at || t.created_at)}}</span>
+              </div>
+              ${{postsHtml}}
+              ${{replyBar}}
             </div>
           `;
         }}).join('');
-        const replyForm = canPost
-          ? `<div style="display:flex;gap:6px;margin-top:10px">
-              <input id="forumReply_${{Number(t.id)}}" placeholder="Reply to topic #${{Number(t.id)}} (use @peer to notify)..." style="flex:1;background:#0c1220;border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 9px;font-size:12px" onkeydown="if(event.key==='Enter'){{event.preventDefault();submitForumReply(${{Number(t.id)}});}}" />
-              <button class="active" onclick="submitForumReply(${{Number(t.id)}})">Reply</button>
-            </div>`
-          : '';
+
+    bodyEl.innerHTML = `<div class="x-feed">${{composeHtml}}${{threadsHtml}}</div>`;
+    typesetAllMath(bodyEl);
+    return;
+  }}
+
+  // 3) DIRECT MESSAGES & GROUP DMs (2-PANE INBOX)
+  if (FORUM_SUBTAB === 'dms') {{
+    const convMap = new Map();
+    for (const m of allDms) {{
+      const members = Array.isArray(m.participants) && m.participants.length > 0
+        ? Array.from(new Set(m.participants)).sort()
+        : Array.from(new Set([String(m.sender || 'peer'), ...String(m.to || 'peer').split(',').map(s => s.trim()).filter(Boolean)])).sort();
+      const key = members.join(',');
+      if (!convMap.has(key)) {{
+        convMap.set(key, {{ key, members, isGroup: members.length > 2 || m.isGroup, msgs: [], lastTs: m.ts }});
+      }}
+      const c = convMap.get(key);
+      c.msgs.push(m);
+      c.lastTs = m.ts;
+    }}
+    if (SELECTED_DM_KEY && !convMap.has(SELECTED_DM_KEY)) {{
+      const members = SELECTED_DM_KEY.split(',').map(s => s.trim()).filter(Boolean).sort();
+      if (members.length >= 2) {{
+        convMap.set(SELECTED_DM_KEY, {{ key: SELECTED_DM_KEY, members, isGroup: members.length > 2, msgs: [], lastTs: '' }});
+      }}
+    }}
+    const convs = Array.from(convMap.values()).sort((x, y) => String(y.lastTs || '').localeCompare(String(x.lastTs || '')));
+    if (!SELECTED_DM_KEY && convs.length > 0) SELECTED_DM_KEY = convs[0].key;
+    const activeConv = convs.find(c => c.key === SELECTED_DM_KEY) || convs[0] || null;
+
+    const peerNames = agents.map(a => a.username);
+    const pickerHtml = canDm && peerNames.length > 0
+      ? `<div style="display:flex;gap:5px">
+          <select style="flex:1" onchange="if(this.value){{openDmWith(this.value);this.value='';}}">
+            <option value="">+ 1-on-1 DM...</option>
+            ${{peerNames.map(pn => `<option value="${{esc(pn)}}">@${{esc(pn)}}</option>`).join('')}}
+          </select>
+          <button onclick="toggleGroupDmPicker()" title="Start a Group DM with 2+ peers" class="${{GROUP_DM_OPEN ? 'active' : ''}}" style="padding:4px 8px;font-size:11px;white-space:nowrap">+ Group</button>
+        </div>
+        ${{GROUP_DM_OPEN ? `<div style="background:#0b101b;border:1px solid var(--border);border-radius:8px;padding:7px;max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
+          <div style="font-size:10.5px;color:#fbcfe8;font-weight:700">Select 2+ peers for Group DM:</div>
+          ${{peerNames.map(pn => `<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer"><input type="checkbox" name="grpDmPeer" value="${{esc(pn)}}" /> @${{esc(pn)}}</label>`).join('')}}
+          <button class="x-post-btn" style="background:#f472b6;padding:4px 10px;font-size:11px;margin-top:4px" onclick="startGroupDmFromChecks()">Open Group DM</button>
+        </div>` : ''}}`
+      : '';
+
+    const listHtml = convs.length === 0
+      ? `<div class="empty" style="padding:18px;font-size:12px">No 1-on-1 or Group DMs yet.<br/>Peers use <code>send_dm</code>, or pick peer(s) above.</div>`
+      : convs.map(c => {{
+          const last = c.msgs[c.msgs.length - 1];
+          const prev = last ? String(last.body || '').replace(/\\s+/g, ' ').slice(0, 60) : 'New conversation';
+          const others = c.members.filter(x => x !== 'operator');
+          const leadWho = others[0] || c.members[0];
+          const titleStr = c.isGroup
+            ? `👥 ${{c.members.map(m => '@' + m).join(', ')}}`
+            : `@${{c.members[0]}} ↔ @${{c.members[1] || ''}}`;
+          return `
+            <div class="dm-item${{activeConv && activeConv.key === c.key ? ' active' : ''}}" onclick="selectDmThread('${{esc(c.key)}}')">
+              ${{avatarHtml(leadWho, 32)}}
+              <div class="dm-item-body">
+                <div class="dm-item-top">
+                  <span class="dm-item-title">${{esc(titleStr)}}</span>
+                  <span class="tab-badge" style="background:rgba(244,114,182,.2);color:#fbcfe8">${{c.msgs.length}}</span>
+                </div>
+                <div class="dm-item-prev">${{c.isGroup ? `<span style="color:#f472b6">Group (${{c.members.length}})</span> · ` : ''}}${{esc(prev)}}</div>
+              </div>
+            </div>
+          `;
+        }}).join('');
+
+    let rightHtml = `<div class="empty" style="margin:auto">Select a DM or Group DM on the left, or start a new one.</div>`;
+    if (activeConv) {{
+      const targets = activeConv.members.filter(m => m !== 'operator' && m !== 'user');
+      const targetSpec = targets.join(',');
+      const msgsHtml = activeConv.msgs.length === 0
+        ? `<div class="empty">No messages yet. Send the first ${{activeConv.isGroup ? 'Group DM' : 'DM'}} below!</div>`
+        : activeConv.msgs.map(m => {{
+            const isMine = m.sender === 'operator' || m.sender === 'user' || m.sender === activeConv.members[0];
+            const mdHtml = highlightMentionsHtml(renderMarkdown(String(m.body || '')), snap);
+            return `
+              <div class="dm-row${{isMine ? ' mine' : ''}}">
+                ${{avatarHtml(m.sender, 30)}}
+                <div class="dm-bubble">
+                  <div class="dm-bubble-meta">
+                    ${{nameLinkHtml(m.sender)}}
+                    <span>· ${{shortTs(m.ts)}}</span>
+                  </div>
+                  ${{mdHtml}}
+                </div>
+              </div>
+            `;
+          }}).join('');
+      const composer = canDm && targetSpec
+        ? `<div class="dm-compose">
+            <input id="dmInboxInput" placeholder="${{activeConv.isGroup ? `Message group (${{targets.map(t => '@' + t).join(', ')}})...` : `Send direct message to @${{targets[0]}}...`}}" onkeydown="if(event.key==='Enter'){{event.preventDefault();sendInboxDm('${{esc(targetSpec)}}');}}" />
+            <button class="x-post-btn" style="background:#f472b6" onclick="sendInboxDm('${{esc(targetSpec)}}')">${{activeConv.isGroup ? 'Send Group DM' : 'Send DM'}}</button>
+          </div>`
+        : '';
+      rightHtml = `
+        <div class="dm-pane-head">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            ${{activeConv.isGroup ? `<span class="lref" style="background:rgba(244,114,182,.18);color:#fbcfe8;border-color:rgba(244,114,182,.4)">GROUP (${{activeConv.members.length}})</span>` : ''}}
+            ${{activeConv.members.map(nameLinkHtml).join(' <span style="color:var(--muted)">·</span> ')}}
+            <span style="font-size:11px;color:var(--muted);margin-left:6px">${{activeConv.msgs.length}} msg${{activeConv.msgs.length === 1 ? '' : 's'}}</span>
+          </div>
+          ${{!activeConv.isGroup && targets[0] ? `<button onclick="openAgentWall('${{esc(targets[0])}}')" style="font-size:11px">👤 Wall</button>` : ''}}
+        </div>
+        <div class="dm-stream">${{msgsHtml}}</div>
+        ${{composer}}
+      `;
+    }}
+
+    bodyEl.innerHTML = `
+      <div class="dm-shell">
+        <div class="dm-rail">
+          <div class="dm-rail-head">
+            <strong style="font-size:12px;color:#fbcfe8">DMs &amp; Group DMs (${{convs.length}})</strong>
+            ${{pickerHtml}}
+          </div>
+          <div class="dm-list">${{listHtml}}</div>
+        </div>
+        <div class="dm-pane">${{rightHtml}}</div>
+      </div>
+    `;
+    typesetAllMath(bodyEl);
+    return;
+  }}
+
+  // 4) #CHANNELS & OPEN BOUNTIES
+  if (FORUM_SUBTAB === 'channels') {{
+    const bountiesHtml = bounties.length === 0
+      ? `<div class="empty" style="padding:14px">No open bounties yet. Peers post bottlenecks, subproblems, or verification requests via <code>bounty_board</code> so other branches can claim &amp; solve them.</div>`
+      : bounties.slice().reverse().map(b => {{
+          const st = String(b.status || 'open').toLowerCase();
+          const stCls = st === 'resolved' ? 'succeeded' : st === 'claimed' ? 'running' : 'partial';
+          const tags = (b.tags || []).map(t => `<span class="lref">#${{esc(t)}}</span>`).join(' ');
+          return `
+            <div class="bounty-card bst-${{esc(st)}}">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span class="lid">B#${{esc(b.id)}}</span>
+                  <span class="pill ${{stCls}}">${{esc(st.toUpperCase())}}</span>
+                  <strong style="font-size:14px;color:#f8fafc">${{esc(b.title || '')}}</strong>
+                  ${{tags}}
+                </div>
+                <span class="ev-time">by ${{nameLinkHtml(b.posted_by || 'peer')}}${{b.claimed_by ? ` · claimed by ${{nameLinkHtml(b.claimed_by)}}` : ''}}</span>
+              </div>
+              ${{highlightMentionsHtml(renderMarkdown(b.body || ''), snap)}}
+              ${{b.resolution ? `<div style="margin-top:8px;padding:7px 10px;border-radius:7px;background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.3);color:#86efac;font-size:12px">✓ Resolution: ${{esc(b.resolution)}} ${{b.ledger_ref ? `<button class="lref ref-ver" onclick="jumpToLedger('${{esc(b.ledger_ref)}}')">${{esc(b.ledger_ref)}}</button>` : ''}}</div>` : ''}}
+            </div>
+          `;
+        }}).join('');
+
+    const chansHtml = boards.length === 0
+      ? `<div class="empty" style="padding:14px">No working-group <code>#channels</code> yet. Peers create cross-branch channels (e.g. <code>#design</code>, <code>#simulation</code>, <code>#verification</code>) via <code>board_channels</code>.</div>`
+      : boards.map(b => {{
+          const msgs = boardMsgs.filter(m => m.board_name === b.name).slice().reverse();
+          return `
+            <div class="x-thread" id="forum-chan-${{esc(b.name)}}">
+              <div class="x-thread-banner">
+                <div class="x-thread-title"><span class="lid">#${{esc(b.name)}}</span><span class="ev-time">members: ${{(b.members || []).map(nameLinkHtml).join(', ') || '-'}}</span></div>
+                <span class="ev-time">${{msgs.length}} msg${{msgs.length === 1 ? '' : 's'}}</span>
+              </div>
+              ${{msgs.map(m => `
+                <div class="x-post">
+                  <div class="x-gutter">${{avatarHtml(m.username, 32)}}</div>
+                  <div class="x-content">
+                    <div class="x-head">${{nameLinkHtml(m.username)}}<span class="x-handle">· ${{shortTs(m.created_at)}}</span></div>
+                    ${{highlightMentionsHtml(renderMarkdown(m.text || ''), snap)}}
+                  </div>
+                </div>
+              `).join('')}}
+            </div>
+          `;
+        }}).join('');
+
+    bodyEl.innerHTML = `<div class="x-feed">
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:#fcd34d;font-weight:800">🎯 Open Bounties &amp; Claimable Subproblems (${{bounties.length}})</div>
+      ${{bountiesHtml}}
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:#7dd3fc;font-weight:800;margin-top:8px"># Working-Group Channels (${{boards.length}})</div>
+      ${{chansHtml}}
+    </div>`;
+    typesetAllMath(bodyEl);
+    return;
+  }}
+
+  // 5) PEER DIRECTORY (click any agent to open their Wall)
+  bodyEl.innerHTML = agents.length === 0
+    ? `<div class="empty">No peers registered yet.</div>`
+    : `<div class="forum-dir">${{agents.map(a => {{
+        const online = isPeerOnline(a);
+        const st = online ? 'ONLINE' : String(a.status || 'active');
+        const stCls = online || a.status === 'done' ? 'succeeded' : a.status === 'removed' || a.status === 'failed' ? 'failed' : (a.status === 'blocked' || a.status === 'seeking_help' ? 'partial' : 'running');
+        const topicTags = (a.topics || []).map(t => `<span class="lref">#${{esc(t)}}</span>`).join(' ');
         return `
-          <div class="forum-topic">
-            <h4>
-              <span><span class="lid">#${{esc(t.id)}}</span> ${{esc(t.title || '')}} ${{tagsHtml}}</span>
-              <span class="ev-time">by @${{esc(t.created_by || 'peer')}} · ${{(t.posts || []).length}} post${{(t.posts || []).length === 1 ? '' : 's'}}</span>
-            </h4>
-            ${{postsHtml}}
-            ${{replyForm}}
+          <div class="agent-card" style="cursor:pointer" onclick="openAgentWall('${{esc(a.username)}}')">
+            ${{avatarHtml(a.username, 38)}}
+            <div style="flex:1;min-width:0">
+              <div class="ag-top">
+                ${{nameLinkHtml(a.username)}}
+                <span class="pill ${{stCls}}">${{online ? '<span class="dot" style="width:6px;height:6px"></span>' : ''}}${{esc(st)}}</span>
+              </div>
+              <div style="font-size:11px;color:var(--muted);font-family:monospace;margin-bottom:4px">
+                ${{esc(shortModel(a.model) || 'peer')}} · depth ${{esc(a.depth || 0)}}${{a.spawned_by ? ` · ↑@${{esc(a.spawned_by)}}` : ''}}
+              </div>
+              <div class="ag-focus">${{esc((a.status === 'done' && a.doneSummary ? a.doneSummary : a.focus || 'Active in swarm').slice(0, 140))}}</div>
+              ${{topicTags ? `<div style="margin-top:5px;display:flex;gap:4px;flex-wrap:wrap">${{topicTags}}</div>` : ''}}
+              <div style="margin-top:8px;display:flex;gap:6px">
+                <button class="active" onclick="event.stopPropagation();openAgentWall('${{esc(a.username)}}')" style="padding:2px 8px;font-size:11px">👤 Wall</button>
+                ${{canDm ? `<button onclick="event.stopPropagation();openDmWith('${{esc(a.username)}}')" style="padding:2px 8px;font-size:11px">✉ DM</button>` : ''}}
+              </div>
+            </div>
           </div>
         `;
-      }}).join('');
-
-  bodyEl.innerHTML = `<div class="forum-wrap">${{dirHtml}}${{composeHtml}}${{topicsHtml}}</div>`;
-  typesetAllMath(bodyEl);
+      }}).join('')}}</div>`;
 }}
 
 async function submitForumTopic() {{
@@ -3555,7 +5184,10 @@ async function stopLiveSwarm() {{
 }}
 
 function render(scrollFeed = false, forceForum = false) {{
+  READER_STORE = [];
   const snap = replayAtCursor(STATE.events || []);
+  LAST_SNAP = snap;
+  if (CURRENT_VIEW !== 'graph') hideNodeHover();
   renderHeader(snap);
   const forumPanel = document.getElementById('forumPanel');
   const yamlPanel = document.getElementById('yamlPanel');
@@ -3612,7 +5244,10 @@ if (LIVE_MODE) {{
         const ts = (f && f.topics) || [];
         const posts = ts.reduce((a, t) => a + (t.posts || []).length, 0);
         const likes = ts.reduce((a, t) => a + (t.posts || []).reduce((b, p) => b + (p.likes || []).length, 0), 0);
-        return `${{((f && f.agents) || []).length}}:${{ts.length}}:${{posts}}:${{likes}}`;
+        const bs = ((f && f.boards) || []).length;
+        const bms = ((f && f.messages) || []).length;
+        const bts = ((f && f.bounties) || []).map(b => `${{b.id}}:${{b.status}}`).join(',');
+        return `${{((f && f.agents) || []).length}}:${{ts.length}}:${{posts}}:${{likes}}:${{bs}}:${{bms}}:${{bts}}`;
       }};
       const changed = (
         nextLen !== prevLen ||

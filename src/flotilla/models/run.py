@@ -55,6 +55,10 @@ class EnvironmentSpec(BaseModel):
         description="Base image for prompts-only runs (no Dockerfile required).",
     )
     dockerfile: Path | None = None
+    inline_dockerfile: str | None = Field(
+        default=None,
+        description="Optional inline Dockerfile source compiled into `environment/Dockerfile` (cached by Modal/Docker).",
+    )
     context_dir: Path | None = None
     compose_file: Path | None = None
     provider: str = Field(

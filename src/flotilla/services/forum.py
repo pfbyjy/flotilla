@@ -102,6 +102,22 @@ class ForumBoardMessage(BaseModel):
     created_at: str = Field(default_factory=_now_iso)
 
 
+class ForumBounty(BaseModel):
+    """Claimable open subproblem / proof / falsification bounty (`bounties.jsonl`)."""
+
+    id: int
+    title: str
+    body: str
+    tags: list[str] = Field(default_factory=list)
+    posted_by: str
+    status: str = "open"  # open | claimed | resolved
+    claimed_by: str | None = None
+    resolution: str | None = None
+    ledger_ref: str | None = None
+    created_at: str = Field(default_factory=_now_iso)
+    updated_at: str = Field(default_factory=_now_iso)
+
+
 class ForumStore:
     """Thread-safe RFC 0005 Forum & Agent Directory store backed by append-only JSONL files."""
 
@@ -126,6 +142,7 @@ class ForumStore:
         self._likes: list[ForumLike] = []
         self._boards: dict[str, ForumBoard] = {}
         self._board_messages: list[ForumBoardMessage] = []
+        self._bounties: dict[int, ForumBounty] = {}
         self._peer_cursors: dict[str, dict[str, int]] = {}
         self._load_existing()
 
@@ -168,6 +185,13 @@ class ForumStore:
         for row in self._read_jsonl(self.root_dir / "messages.jsonl"):
             try:
                 self._board_messages.append(ForumBoardMessage.model_validate(row))
+            except Exception:  # noqa: BLE001
+                continue
+
+        for row in self._read_jsonl(self.root_dir / "bounties.jsonl"):
+            try:
+                bty = ForumBounty.model_validate(row)
+                self._bounties[bty.id] = bty
             except Exception:  # noqa: BLE001
                 continue
 
@@ -238,9 +262,25 @@ class ForumStore:
                 )
             return agent
 
-    def list_agents(self) -> list[ForumAgent]:
+    def list_agents(
+        self, *, query: str | None = None, status: str | None = None
+    ) -> list[ForumAgent]:
         with self._lock:
-            return list(self._agents.values())
+            out = list(self._agents.values())
+            if status:
+                st_low = status.strip().lower()
+                out = [a for a in out if a.status.lower() == st_low]
+            if query:
+                q = query.strip().lower()
+                out = [
+                    a
+                    for a in out
+                    if q in a.username.lower()
+                    or q in a.focus.lower()
+                    or q in (a.model or "").lower()
+                    or any(q in t.lower() for t in a.topics)
+                ]
+            return out
 
     def create_topic(
         self,
@@ -459,6 +499,182 @@ class ForumStore:
                 )
             return msg
 
+    def list_boards(self) -> list[dict[str, Any]]:
+        with self._lock:
+            msg_counts: dict[str, int] = {}
+            for m in self._board_messages:
+                msg_counts[m.board_name] = msg_counts.get(m.board_name, 0) + 1
+            return [
+                {**b.model_dump(mode="json"), "messages_count": msg_counts.get(b.name, 0)}
+                for b in sorted(self._boards.values(), key=lambda x: x.id)
+            ]
+
+    def read_board(self, board_name: str, *, limit: int = 40) -> dict[str, Any]:
+        with self._lock:
+            key = board_name.strip().lstrip("#")
+            board = self._boards.get(key)
+            if board is None:
+                raise KeyError(f"Channel '#{key}' does not exist.")
+            msgs = [m.model_dump(mode="json") for m in self._board_messages if m.board_name == key]
+            return {"board": board.model_dump(mode="json"), "messages": msgs[-limit:]}
+
+    def post_bounty(
+        self,
+        username: str,
+        *,
+        title: str,
+        body: str,
+        tags: list[str] | None = None,
+    ) -> ForumBounty:
+        with self._lock:
+            now = _now_iso()
+            bid = (max(self._bounties.keys()) + 1) if self._bounties else 1
+            bty = ForumBounty(
+                id=bid,
+                title=title.strip() or f"Bounty #{bid}",
+                body=body.strip(),
+                tags=[str(t) for t in (tags or []) if t],
+                posted_by=username,
+                status="open",
+                created_at=now,
+                updated_at=now,
+            )
+            self._bounties[bid] = bty
+            self._append_jsonl("bounties.jsonl", bty)
+            if self._event_log is not None:
+                self._event_log.emit(
+                    "bounty_event",
+                    node=self._node_name,
+                    room_id=self._room_id,
+                    actor=username,
+                    data={"action": "post", **bty.model_dump(mode="json")},
+                )
+            return bty
+
+    def list_bounties(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            out = sorted(self._bounties.values(), key=lambda x: x.id)
+            if status:
+                st = status.strip().lower()
+                out = [b for b in out if b.status.lower() == st]
+            return [b.model_dump(mode="json") for b in out]
+
+    def claim_bounty(self, username: str, *, bounty_id: int) -> ForumBounty:
+        with self._lock:
+            bty = self._bounties.get(int(bounty_id))
+            if bty is None:
+                raise KeyError(f"Bounty #{bounty_id} does not exist.")
+            if bty.status == "resolved":
+                raise ValueError(f"Bounty #{bounty_id} is already resolved.")
+            bty.status = "claimed"
+            bty.claimed_by = username
+            bty.updated_at = _now_iso()
+            self._append_jsonl("bounties.jsonl", bty)
+            if self._event_log is not None:
+                self._event_log.emit(
+                    "bounty_event",
+                    node=self._node_name,
+                    room_id=self._room_id,
+                    actor=username,
+                    target=bty.posted_by,
+                    data={"action": "claim", **bty.model_dump(mode="json")},
+                )
+            return bty
+
+    def resolve_bounty(
+        self,
+        username: str,
+        *,
+        bounty_id: int,
+        resolution: str,
+        ledger_ref: str | None = None,
+    ) -> ForumBounty:
+        with self._lock:
+            bty = self._bounties.get(int(bounty_id))
+            if bty is None:
+                raise KeyError(f"Bounty #{bounty_id} does not exist.")
+            bty.status = "resolved"
+            bty.claimed_by = bty.claimed_by or username
+            bty.resolution = resolution.strip()
+            bty.ledger_ref = ledger_ref.strip() if ledger_ref else None
+            bty.updated_at = _now_iso()
+            self._append_jsonl("bounties.jsonl", bty)
+            if self._event_log is not None:
+                self._event_log.emit(
+                    "bounty_event",
+                    node=self._node_name,
+                    room_id=self._room_id,
+                    actor=username,
+                    target=bty.posted_by,
+                    data={"action": "resolve", **bty.model_dump(mode="json")},
+                )
+            return bty
+
+    def search(
+        self,
+        query: str,
+        *,
+        ledger_entries: list[dict[str, Any]] | None = None,
+        shared_files: list[str] | None = None,
+        limit: int = 12,
+    ) -> dict[str, Any]:
+        """Full-text keyword search across Forum threads, #boards, bounties, Ledger, and shared files."""
+        q = query.strip().lower()
+        with self._lock:
+            forum_hits: list[dict[str, Any]] = []
+            for p in self._posts:
+                t = self._topics.get(p.topic_id)
+                title = t.title if t else f"Topic #{p.topic_id}"
+                hay = f"{title} {p.username} {p.raw} {' '.join(t.tags if t else [])}".lower()
+                if not q or q in hay:
+                    forum_hits.append(
+                        {
+                            "topic_id": p.topic_id,
+                            "topic_title": title,
+                            "post_id": p.id,
+                            "post_number": p.post_number,
+                            "username": p.username,
+                            "snippet": p.raw[:240],
+                        }
+                    )
+            board_hits = [
+                {
+                    "board": m.board_name,
+                    "username": m.username,
+                    "snippet": m.text[:220],
+                }
+                for m in self._board_messages
+                if not q or q in f"{m.board_name} {m.username} {m.text}".lower()
+            ]
+            bounty_hits = [
+                b.model_dump(mode="json")
+                for b in self._bounties.values()
+                if not q or q in f"{b.title} {b.body} {' '.join(b.tags)} {b.posted_by}".lower()
+            ]
+        ledger_hits = [
+            {
+                "id": e.get("id"),
+                "kind": e.get("kind"),
+                "status": e.get("status"),
+                "author": e.get("author"),
+                "title": e.get("title"),
+                "snippet": str(e.get("body") or "")[:240],
+            }
+            for e in (ledger_entries or [])
+            if not q
+            or q
+            in f"{e.get('id', '')} {e.get('title', '')} {e.get('body', '')} {e.get('author', '')}".lower()
+        ]
+        file_hits = [f for f in (shared_files or []) if not q or q in f.lower()]
+        return {
+            "query": query,
+            "forum_posts": forum_hits[-limit:],
+            "board_messages": board_hits[-limit:],
+            "bounties": bounty_hits[-limit:],
+            "ledger_entries": ledger_hits[-limit:],
+            "shared_files": file_hits[:limit],
+        }
+
     def snapshot_dict(self) -> dict[str, Any]:
         """Return full JSON-serializable forum snapshot for `flotilla viz`."""
         with self._lock:
@@ -478,25 +694,39 @@ class ForumStore:
                 "topics": topics,
                 "boards": [b.model_dump(mode="json") for b in self._boards.values()],
                 "messages": [m.model_dump(mode="json") for m in self._board_messages],
+                "bounties": [
+                    b.model_dump(mode="json")
+                    for b in sorted(self._bounties.values(), key=lambda x: x.id)
+                ],
             }
 
     def unread_digest(self, username: str, *, max_items: int = 6) -> str:
         """Return a concise live digest of new forum activity since `username`'s last turn."""
         with self._lock:
-            cur = self._peer_cursors.setdefault(username, {"post_id": 0, "msg_id": 0})
+            cur = self._peer_cursors.setdefault(
+                username, {"post_id": 0, "msg_id": 0, "bounty_id": 0}
+            )
             last_pid = cur["post_id"]
             last_mid = cur["msg_id"]
+            last_bid = cur.get("bounty_id", 0)
 
             new_posts = [p for p in self._posts if p.id > last_pid and p.username != username]
             new_msgs = [
                 m for m in self._board_messages if m.id > last_mid and m.username != username
             ]
+            new_bounties = [
+                b
+                for b in sorted(self._bounties.values(), key=lambda x: x.id)
+                if b.id > last_bid and b.posted_by != username and b.status == "open"
+            ]
             if self._posts:
                 cur["post_id"] = self._posts[-1].id
             if self._board_messages:
                 cur["msg_id"] = self._board_messages[-1].id
+            if self._bounties:
+                cur["bounty_id"] = max(self._bounties.keys())
 
-            if not new_posts and not new_msgs:
+            if not new_posts and not new_msgs and not new_bounties:
                 return ""
 
             lines = ["[Live Forum Updates]"]
@@ -512,12 +742,15 @@ class ForumStore:
                 )
             for m in new_msgs[-max_items:]:
                 preview = m.text.replace("\n", " ")[:220]
-                lines.append(f"- Board #{m.board_name} by {m.username}: {preview}")
+                lines.append(f"- Channel #{m.board_name} by {m.username}: {preview}")
+            for b in new_bounties[-max_items:]:
+                preview = b.body.replace("\n", " ")[:200]
+                lines.append(f"- Open Bounty #{b.id} ({b.title}) by {b.posted_by}: {preview}")
             return "\n".join(lines)
 
     @classmethod
     def load_snapshot_from_dir(cls, forum_dir: Path) -> dict[str, Any]:
         if not forum_dir.is_dir():
-            return {"agents": [], "topics": [], "boards": [], "messages": []}
+            return {"agents": [], "topics": [], "boards": [], "messages": [], "bounties": []}
         store = cls(forum_dir)
         return store.snapshot_dict()

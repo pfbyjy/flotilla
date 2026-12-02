@@ -218,7 +218,9 @@ def _materialize_environment(
         or (len(required_services) == 1 and "main" not in required_services)
     )
     needs_assets = bool(env_spec.assets) or bool(extra_staged_dirs)
-    needs_dockerfile = env_spec.dockerfile is not None or needs_assets
+    needs_dockerfile = (
+        env_spec.dockerfile is not None or bool(env_spec.inline_dockerfile) or needs_assets
+    )
     needs_env_dir = needs_compose or needs_dockerfile or env_spec.context_dir is not None
 
     # Critical Harbor 0.27.0 invariant: keep `docker_image` populated when there is NO local
@@ -272,8 +274,12 @@ def _materialize_environment(
             copy_lines.append(f"RUN chmod -R a-w {shlex.quote(target_path)}")
 
     has_dockerfile = False
-    if env_spec.dockerfile is not None:
-        base_df = env_spec.dockerfile.read_text(encoding="utf-8")
+    if env_spec.dockerfile is not None or env_spec.inline_dockerfile:
+        base_df = (
+            env_spec.inline_dockerfile
+            if env_spec.inline_dockerfile
+            else env_spec.dockerfile.read_text(encoding="utf-8")  # type: ignore[union-attr]
+        )
         if copy_lines:
             base_df = (
                 base_df.rstrip() + "\n\n# Flotilla bundled assets\n" + "\n".join(copy_lines) + "\n"

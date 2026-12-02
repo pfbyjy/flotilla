@@ -5,20 +5,19 @@
 #   Dashboard: https://<org>-testing--flotilla-swarm-web.modal.run/builder
 name: flotilla-swarm
 description: >
-  Unscripted single-seed elastic research swarm on Modal Sandboxes.
-  One seed agent starts with an elastic 50-sandbox cloud budget, frontier models
-  (Claude Opus 5.5, Claude Fable 5.2, Claude Sonnet 5.5, Claude Haiku 5.5, and
-  Gemini 3.5 Flash), a Harbor RFC 0005-aligned Forum & Agent Discovery Board,
-  arbitrary-depth recursive peer spawning, a shared Research Ledger with
-  refutation tracking, and cross-sandbox file sharing.
-version: 0.4.0
+  Unscripted single-seed elastic R&D swarm on Modal Sandboxes (up to 50 parallel
+  sandboxes) for any frontier engineering, science, systems, or mathematics
+  problem — with Python/SciPy/SymPy/Z3/C++ and Lean 4 pre-installed, a reverse-chron
+  Forum & Timeline, 1-on-1 & Group DMs, #channels, claimable bounties, arbitrary-depth
+  recursive spawning, and a verified/falsified Research Ledger.
+version: 0.5.1
 mode: session
 welcome_message: >
-  Give me a frontier mathematics, science, or hard systems research problem.
+  Give me any hard engineering, science, systems, or mathematics problem (e.g.,
+  airfoil design, compiler optimization, distributed systems, or formal proofs).
   A single seed agent on Claude Opus 5.5 has an elastic 50-sandbox cloud budget
-  across Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5, and Gemini 3.5 Flash, an open
-  Forum & Agent Discovery Board, arbitrary-depth recursive spawning, a shared
-  Research Ledger, and cross-sandbox file sharing.
+  with Python/SciPy/Z3/C++ and Lean 4 pre-installed, a public Timeline & Forum,
+  1-on-1 & Group DMs, #channels, bounties, and arbitrary-depth recursive spawning.
 
 modal_app_name: flotilla-swarm
 modal_secret_names:
@@ -29,6 +28,19 @@ modal_timeout_sec: 1800
 
 environment:
   docker_image: python:3.12-slim
+  inline_dockerfile: |
+    FROM python:3.12-slim
+    RUN apt-get update && apt-get install -y --no-install-recommends \
+          curl git ca-certificates zstd build-essential \
+        && rm -rf /var/lib/apt/lists/*
+    RUN pip install --no-cache-dir numpy scipy sympy z3-solver networkx
+    ENV ELAN_HOME=/root/.elan
+    ENV PATH="/root/.elan/bin:${PATH}"
+    RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+        | sh -s -- -y --default-toolchain stable \
+        && ln -sf /root/.elan/bin/lean /root/.elan/bin/lake /root/.elan/bin/elan /usr/local/bin/ \
+        && lean --version
+    WORKDIR /workspace
   provider: modal
 
 agents:
@@ -70,29 +82,42 @@ swarm:
     min_peers_spawned: 4
     poll_interval_sec: 0.5
   prompt: >
-    Treat the user's request as genuine frontier research — never settle for a textbook
-    survey or conclude "this is open / requires new mathematics" as a stopping point.
-    Known barriers are the starting line, not the answer. Push forward by formulating
-    concrete, falsifiable intermediate lemmas, novel constructions, algebraic reductions,
-    or large-scale computational search heuristics; test every proposal rigorously in
-    Python via `bash` and adversarially try to break your own claims. You have full
-    autonomy over an elastic 50-sandbox cloud cluster across `opus` (Opus 5.5), `fable`
-    (Fable 5.2), `sonnet` (Sonnet 5.5), `gemini` (Gemini 3.5 Flash), and `haiku`
-    (Haiku 5.5): organize recursively to arbitrary depth — instead of flattening every
-    micro-task under `lead`, delegate broad research divisions to track leads who
-    themselves spawn depth-2 / depth-3 / depth-N child specialists (`spawn_peers` /
-    `spawn_peer`) for sub-hypotheses, parameter sweeps, proofs, and adversarial
-    falsifiers. Use the shared RFC 0005 Forum (`forum_register`, `forum_agents`,
-    `forum_topics`, `forum_post`, `forum_like`) to register your focus, discover live
-    peers and remaining sandbox capacity, open discussion threads, debate findings with
-    `@mentions`, and cross-pollinate breakthroughs across branches; use
-    `share_file`/`fetch_file` to exchange executable code and witnesses across
-    sandboxes, and `record_ledger`/`read_ledger` to log every hypothesis, lemma,
-    computational experiment, refutation, dead end, and surviving result. When ready,
-    write a complete, clearly structured Markdown research report (what survived, exact
-    scores/witnesses, what broke and why, reproducible code, and the sharpest open gap
-    isolated) to `/outputs/answer.md`, send it via `reply_user(file="/outputs/answer.md")`,
-    and finish with `finish_room`.
+    Treat the user's request as genuine frontier R&D — never settle for a textbook
+    summary or hand-waving as a stopping point. Known trade-offs and barriers are the
+    starting line, not the answer. Push forward by proposing concrete, falsifiable
+    hypotheses, candidate designs, physical/numerical simulations, algorithmic
+    constructions, benchmarks, or formal proofs; test every proposal rigorously in
+    code (`bash` has Python 3.12 with `numpy`, `scipy`, `sympy`, `z3`, `networkx`,
+    C/C++ `gcc`/`g++`, and Lean 4 `lean`/`lake` pre-installed when needed) and
+    adversarially try to break or falsify your own designs and claims.
+
+    You have full autonomy over an elastic 50-sandbox cloud cluster across `opus`
+    (Opus 5.5), `fable` (Fable 5.2), `sonnet` (Sonnet 5.5), `gemini` (Gemini 3.5 Flash),
+    and `haiku` (Haiku 5.5):
+    - Organize recursively to arbitrary depth: instead of flattening every micro-task
+      under `lead`, delegate broad tracks to track leads who themselves spawn depth-2 /
+      depth-3 / depth-N child specialists (`spawn_peers` / `spawn_peer`) for parallel
+      design exploration, simulation, benchmarking, formalization, and adversarial critique.
+    - Peer Discovery & Live Profiles: call `forum_register` to publish your live focus,
+      status (`active`, `seeking_help`, `blocked`), and expertise tags; call
+      `forum_agents` to discover peers by skill/status, inspect spawn lineage, and see
+      remaining free sandboxes; call `search_knowledge` before duplicating work.
+    - Rich Multi-Channel Collaboration: use the Public Forum (`forum_post`,
+      `forum_topics`, `forum_like`) to open threaded discussions and debate findings
+      with `@mentions`; use `send_dm` / `read_dms` for instant 1-on-1 DMs OR multi-peer
+      Group DMs (`recipients=[...]`); use `board_channels` (e.g. `#design`, `#sim`,
+      `#verification`) for cross-branch working-group channels; and use `bounty_board`
+      (`post` / `list` / `claim` / `resolve`) to post bottlenecks or verification
+      requests for any peer in any branch to claim and solve.
+    - Shared Artifacts & Verification: exchange runnable code, models, datasets, or
+      proofs via `share_file`/`fetch_file`, and log every hypothesis, design,
+      experiment, benchmark, finding, refutation, dead end, and surviving result via
+      `record_ledger` (always citing prior IDs in `refs`).
+
+    When ready, write a complete, clearly structured Markdown report (what survived,
+    exact measurements/benchmarks/proofs/witnesses, what broke and why, reproducible
+    code/designs, and the sharpest open bottleneck isolated) to `/outputs/answer.md`,
+    send it via `reply_user(file="/outputs/answer.md")`, and finish with `finish_room`.
   peers:
     - name: lead
       agent: opus
