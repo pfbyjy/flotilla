@@ -1,0 +1,66 @@
+# Unscripted Autonomous Single-Seed Swarm App on Modal:
+#   flotilla deploy examples/modal_autonomous_swarm.yml --env testing
+#   flotilla call https://<org>-testing--flotilla-swarm-web.modal.run "..."
+name: flotilla-swarm
+description: >
+  Unscripted single-seed autonomous multi-provider swarm on Modal Sandboxes.
+  One seed agent receives the goal, a 5-sandbox concurrency budget, and 4 models
+  across Anthropic & Google — with full autonomy over what topology it invents.
+version: 0.1.0
+mode: session
+welcome_message: >
+  Give me an open-ended engineering task. A single seed agent has a 5-sandbox
+  budget across Claude Sonnet 4.6, Gemini 3.1 Flash-Lite, Claude Haiku 4.5, and
+  Claude Opus 4.6 — with zero scripted workflow — and decides on its own how to
+  organize, parallelize, and verify the work.
+
+modal_app_name: flotilla-swarm
+modal_secret_names:
+  - flotilla-demo-anthropic
+  - flotilla-demo-gemini
+modal_volume_name: flotilla-swarm-runs
+modal_timeout_sec: 1200
+
+workflow:
+  name: autonomous-swarm
+  environment:
+    docker_image: python:3.12-slim
+    provider: modal
+  agents:
+    sonnet:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-sonnet-4-6
+    gemini:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: google/gemini-3.1-flash-lite
+    haiku:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-haiku-4-5-20251001
+    opus:
+      import_path: flotilla.agents.shell_agent:ShellToolAgent
+      model: anthropic/claude-opus-4-6
+  jobs:
+    swarm:
+      outputs:
+        - /outputs/answer.md
+      swarm:
+        dynamic: true
+        max_peers: 5
+        allow_spawn: any
+        allow_remove: any
+        board:
+          transport: host_relay
+          room_id: main-room
+          stop_when: leader_done
+          max_rounds: 25
+          poll_interval_sec: 0.5
+        prompt: >
+          Solve the user's request thoroughly. You have full autonomy over how to
+          organize the work — stay solo or spin up, coordinate, and tear down any
+          peer agents across the available models and sandbox budget as you see fit.
+          Write your final deliverable (<140 lines) to `/outputs/answer.md`, send it
+          via `collab reply --file /outputs/answer.md`, and finish with `collab done`.
+        peers:
+          - name: lead
+            agent: sonnet
+            leader: true

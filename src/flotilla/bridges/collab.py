@@ -704,7 +704,7 @@ class CollabBridge:
             if can_spawn:
                 lines.append(
                     f'- `{cli} spawn <name> --prompt "<assignment>" [--agent <agent_key>]` '
-                    f"(dynamically add a peer; max active peers: {self.board.max_peers})"
+                    f"(dynamically boot a new peer in its own parallel sandbox; max active peers: {self.board.max_peers})"
                 )
                 if self._agent_models:
                     avail = ", ".join(f"`{k}` ({m})" for k, m in sorted(self._agent_models.items()))

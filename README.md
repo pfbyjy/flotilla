@@ -1,12 +1,14 @@
 # Flotilla
 
-**Run multi-agent, multi-provider swarms in [Harbor](https://github.com/laude-institute/harbor), observe how they behave, and turn any run into an eval.**
+**Run multi-agent, multi-provider swarms and DAGs in [Harbor](https://github.com/laude-institute/harbor), observe how they behave, and turn any run into an eval.**
 
-Flotilla is built around three things:
+Flotilla separates **control** from **autonomy** on top of Harbor sandboxes:
 
-1. **Run multi-agent, multi-provider swarms in Harbor** — combine different harnesses (`claude-code`, `codex`, `gemini-cli`, custom agents), models, and container environments inside isolated Harbor sandboxes. Express them as GitHub-Actions-style YAML workflows, dynamic swarms where agents add/remove peers at runtime (`collab spawn` / `collab remove`), normal async Python, or regular Harbor tasks — locally on Docker or deployed as a live App on Modal (`flotilla deploy`).
-2. **Observe everything the swarm does** — every message, artifact handoff, spawn, removal, user reply, and per-model cost streams to `events.jsonl` and renders in an interactive visualizer (`flotilla viz`) with time-scrubber replay.
-3. **Turn any run into an eval in one step** — run `flotilla eval` directly against any local run or deployed Modal session (with an optional `--model` or `--harness` override) to grade and benchmark changes against real production behavior.
+- **DAGs — when you want control.** Declare explicit stages (`jobs:`, `needs:`, read-only `inputs:`, `matrix:` fan-outs) with per-node failure policies (`retry:`, `on_error: fallback` + `fallback_agent:`, `on_error: continue`, and `join: quorum`).
+- **Swarms — when you want autonomy.** Give one or more agents a sandbox budget (`dynamic: true`, `max_peers`, `allow_spawn: any`), a pool of models/harnesses across providers, and `collab` primitives (`spawn`, `post`, `read`, `remove`, `reply`, `done`) — then stay out of their way and let them self-organize.
+- **Hybrid — mix both.** Embed a swarm room inside a DAG stage, or let a Python workflow decide when to spawn a swarm.
+- **Observe everything (`flotilla viz`).** One unified live **`Graph`** + **`Workflow YAML`** visualizer with ahead-of-time planned DAG layout, embedded compound swarm rooms showing live peer messages and `+ SPAWN` / `× REMOVE` arrows, provider/model badges, per-model costs, and time-scrubber replay.
+- **Turn any run into an eval in one step (`flotilla eval`).** Run a Harbor eval straight against any local run or deployed Modal session (optionally swapping `--model` or `--harness`) to grade and benchmark against real production runs.
 
 ---
 
@@ -24,219 +26,148 @@ Requires Python 3.12+ and `harbor>=0.27.0`.
 
 ---
 
-## 1. Define & Run a Multi-Provider Swarm
+## 1. Autonomous Swarms (Give Infra, Not a Script)
 
-Mix agents (`name` ≠ `harness` ≠ `model`), per-agent or per-peer `environments:`, matrix fan-outs, regular Harbor tasks (`uses:`), and peer swarms in strictly validated YAML ([examples/workflow.yml](examples/workflow.yml)):
+Start from a single seed agent with a container budget and multi-provider agent pool — no scripted choreography ([examples/modal_autonomous_swarm.yml](examples/modal_autonomous_swarm.yml)):
 
 ```yaml
-name: repo-audit
-on: [manual, pr]
-
+name: autonomous-swarm
 agents:
-  sol:
-    harness: codex
-    model: openai/gpt-6.2-sol
-    reasoning_effort: high
   sonnet:
     harness: claude-code
-    model: anthropic/claude-sonnet-5-5
+    model: anthropic/claude-sonnet-4-6
+  gemini:
+    harness: gemini-cli
+    model: google/gemini-3.1-flash-lite
+  codex:
+    harness: codex
+    model: openai/gpt-6.2-sol
 
 jobs:
-  scout:
-    agent: sonnet
-    prompt: Map the repository structure and key entrypoints. Write /outputs/map.md.
-    outputs: [/outputs/map.md]
-
-  analyze:
-    needs: [scout]
-    agent: sol
-    matrix:
-      section: [auth, billing, queue]
-    max_parallel: 3
-    min_succeeded: 2
-    inputs:
-      /inputs/map.md: scout:map.md
-    outputs: [/outputs/findings.json]
-    prompt: Read /inputs/map.md and audit ${{ matrix.section }}. Write /outputs/findings.json.
-
-  reconcile:
-    needs: [analyze]
-    inputs:
-      /inputs/analyze: analyze:*
-    outputs: [/outputs/final.json]
+  swarm:
+    outputs: [/outputs/answer.md]
     swarm:
-      prompt: Debate /inputs/analyze over `collab` and agree on /outputs/final.json.
+      dynamic: true
+      max_peers: 5
+      allow_spawn: any     # "leader" | "any" | "none"
+      allow_remove: any
+      board:
+        stop_when: leader_done
+      prompt: Solve the user's request thoroughly using the sandbox & model budget as you see fit.
       peers:
         - name: lead
-          agent: sol
-          leader: true
-        - name: critic
           agent: sonnet
-          on_error: degrade_to_leader
+          leader: true
 ```
+
+Inside containers, Flotilla injects `/usr/local/bin/collab` (works in Python and minimal POSIX `sh` images) and tells peers what models and container budget are available:
+
+```bash
+collab spawn stress-tester --agent gemini --prompt "Write torn-write fault-injection tests for this WAL..."
+collab post "Found CRC32 framing bug on partial tail frames" --to lead
+collab peers
+collab remove stress-tester --reason "tests verified"
+collab reply --file /outputs/answer.md
+collab done "complete"
+```
+
+---
+
+## 2. Controlled DAGs & Failure Policies (Mix Providers + Hybrid Swarms)
+
+When you *do* want deterministic stages, read-only artifact handoffs, parallel fan-out, and explicit failure handling, define `jobs:` with `needs:`, `inputs:`, `retry:`, `on_error:`, and `join:` ([examples/modal_flagship_app.yml](examples/modal_flagship_app.yml)):
+
+```yaml
+jobs:
+  spec:
+    agent: haiku
+    retry: { max_attempts: 2, backoff_sec: 3.0 }
+    prompt: Write a JSON spec to /outputs/spec.json.
+    outputs: [/outputs/spec.json]
+
+  impl_claude:
+    needs: [spec]
+    agent: sonnet
+    inputs: { /inputs/spec.json: spec:spec.json }
+    outputs: [/outputs/impl_claude.py]
+    prompt: Implement /inputs/spec.json in /outputs/impl_claude.py.
+
+  impl_gemini:
+    needs: [spec]
+    agent: gemini
+    retry: { max_attempts: 2 }
+    on_error: fallback       # "fail" | "continue" | "fallback"
+    fallback_agent: sonnet   # automatic cross-provider failover
+    inputs: { /inputs/spec.json: spec:spec.json }
+    outputs: [/outputs/impl_gemini.py]
+    prompt: Implement /inputs/spec.json in /outputs/impl_gemini.py.
+
+  test_suite:
+    needs: [spec]
+    agent: haiku
+    on_error: continue       # optional node; workflow continues if this fails
+    inputs: { /inputs/spec.json: spec:spec.json }
+    outputs: [/outputs/test_suite.py]
+    prompt: Write a blind unittest suite to /outputs/test_suite.py.
+
+  judge:
+    needs: [impl_claude, impl_gemini, test_suite]
+    join: { mode: quorum, min_succeeded: 2, allow_failed_inputs: true }
+    inputs:
+      /inputs/impl_claude.py: impl_claude:impl_claude.py
+      /inputs/impl_gemini.py: impl_gemini:impl_gemini.py
+      /inputs/test_suite.py: test_suite:test_suite.py
+    outputs: [/outputs/verdict.json, /outputs/answer.md]
+    agent: opus
+    prompt: Test both implementations and write /outputs/answer.md.
+```
+
+Run workflows, regular Harbor tasks, or async Python directly:
 
 ```bash
 flotilla validate examples/workflow.yml
 flotilla run examples/workflow.yml
-
-# Regular single Harbor tasks work directly too:
 flotilla run ./tasks/my-harbor-task           # execution mode (verifier skipped)
 flotilla run ./tasks/my-harbor-task --verify  # eval mode (runs Harbor verifier)
 ```
 
-### Dynamic Swarms (`collab spawn` & `collab remove`)
-
-Set `dynamic: true` to let authorized peers recruit and dismiss specialists at runtime ([examples/dynamic_swarm.yml](examples/dynamic_swarm.yml)):
-
-```yaml
-jobs:
-  triage_and_fix:
-    outputs: [/outputs/postmortem.json]
-    swarm:
-      dynamic: true
-      max_peers: 5
-      allow_spawn: leader    # "leader" | "any" | "none"
-      allow_remove: leader   # "leader" | "any" | "none"
-      board:
-        stop_when: leader_done
-      peers:
-        - name: lead
-          agent: commander
-          leader: true
-          prompt: Inspect the repo, spawn specialists as needed, then write /outputs/postmortem.json.
-```
-
-Inside containers, peers coordinate via the auto-injected `collab` CLI (works in Python and minimal POSIX `sh` images):
-
-```bash
-collab post "Found JWT clock-skew issue in auth/middleware.py" --to lead
-collab spawn auth-auditor --prompt "Audit token refresh" --agent debugger
-collab reply "Root cause identified — preparing verified fix."
-collab peers
-collab remove auth-auditor --reason "findings received"
-collab done "complete"
-```
-
-### Per-Job / Per-Agent / Per-Peer Environments
-
-Give different agents or peers different Dockerfiles, images, or cloud providers (`peer.environment` → `job.environment` → `agent.environment` → `workflow.environment`):
-
-```yaml
-environments:
-  py_backend:
-    docker_image: ghcr.io/acme/py:3.12
-    provider: modal
-  web_frontend:
-    dockerfile: ./environments/frontend.Dockerfile
-
-jobs:
-  fullstack:
-    swarm:
-      peers:
-        - name: backend
-          agent: sol
-          environment: py_backend
-          leader: true
-        - name: web
-          agent: sonnet
-          environment: web_frontend
-```
-
-### Or Write Async Python
-
-For arbitrary branching and loops, use the Python SDK directly ([examples/python_run.py](examples/python_run.py)):
-
-```python
-from flotilla import AgentSpec, Flotilla, Peer, map_reduce
-
-sol = AgentSpec(harness="codex", model="openai/gpt-6.2-sol")
-sonnet = AgentSpec(harness="claude-code", model="anthropic/claude-sonnet-5-5")
-
-async with Flotilla.run("audit", agents={"sol": sol, "sonnet": sonnet}) as r:
-    mapped, final = await map_reduce(
-        r,
-        items=[{"id": "auth"}, {"id": "billing"}, {"id": "queue"}],
-        map_agent="sonnet",
-        map_prompt="Audit ${{ matrix.id }} and write /outputs/out.json.",
-        reduce_agent="sol",
-    )
-    if final.json("result.json").get("disputed"):
-        await r.swarm(
-            "tiebreak",
-            peers=[Peer(name="lead", agent="sol", leader=True), Peer(name="critic", agent="sonnet")],
-            dynamic=True,
-            max_peers=4,
-            inputs={"/inputs/result.json": final.output("result.json")},
-            outputs=["/outputs/final.json"],
-        )
-```
+For per-peer / per-agent container environments (`environments:`) and the async Python SDK (`async with Flotilla.run(...) as r:`), see [examples/workflow.yml](examples/workflow.yml) and [examples/python_run.py](examples/python_run.py).
 
 ---
 
-## 2. Deploy as a Swarm App & Interact Live (Modal or Local)
+## 3. Deploy as a Live App on Modal (Builder vs Consumer)
 
-Wrap any workflow or swarm in an `app.yml` ([examples/modal_demo_app.yml](examples/modal_demo_app.yml), [examples/app.yml](examples/app.yml)) to separate **App Builders** (who define, observe, steer, and eval swarms) from **App Consumers** (who just talk to the App):
-
-```bash
-# Run locally on Docker (Consumer UI at http://127.0.0.1:8000/, Builder Viz at /builder/sessions):
-flotilla serve examples/modal_demo_app.yml
-
-# Deploy to Modal (ASGI Web UI/API + Modal workers + Harbor Modal Sandboxes):
-flotilla deploy examples/modal_demo_app.yml --env testing
-```
-
-Consumers talk to the deployed App via the Web UI (`GET /`), HTTP + SSE API, or CLI — without seeing Harbor, containers, or internal peer chatter:
+Wrap any swarm or DAG in an `app.yml` so **Consumers** interact with a clean chat/API surface without seeing Harbor or containers, while **Builders** get `/builder/*` for live viz, mid-run steering/spawning, and 1-step evals:
 
 ```bash
-flotilla chat https://<org>--flotilla-demo-swarm-web.modal.run
-flotilla call https://<org>--flotilla-demo-swarm-web.modal.run "Audit auth/middleware.py"
+flotilla serve examples/modal_autonomous_swarm.yml              # local Docker
+flotilla deploy examples/modal_autonomous_swarm.yml --env testing  # Modal cloud
+
+flotilla chat https://<org>--flotilla-swarm-web.modal.run
+flotilla call https://<org>--flotilla-swarm-web.modal.run "Build and benchmark a crash-safe WAL KV store"
 ```
 
-- **Consumer surface** (optional `FLOTILLA_API_KEY`): `GET /` (Chat UI), `GET /info`, `POST /sessions`, `POST /sessions/{id}/messages` *(steers live if running, starts next turn if idle)*, `GET /sessions/{id}/stream` *(consumer-safe SSE)*, `GET /sessions/{id}/artifacts/{path}`, `POST /sessions/{id}/stop`.
-- **Builder surface** (optional `FLOTILLA_BUILDER_KEY`): `GET /builder/sessions`, `GET /builder/sessions/{id}/viz`, `GET /builder/sessions/{id}/events`, `POST /builder/sessions/{id}/control` *(operator `steer`/`spawn`/`remove`/`cancel`)*, `POST /builder/sessions/{id}/eval`.
+- **Consumer surface** (`FLOTILLA_API_KEY`): `GET /`, `GET /info`, `POST /sessions`, `POST /sessions/{id}/messages` *(steers live if running, starts next turn if idle)*, `GET /sessions/{id}/stream` *(SSE)*, `GET /sessions/{id}/artifacts/{path}`, `POST /sessions/{id}/stop`.
+- **Builder surface** (`FLOTILLA_BUILDER_KEY`): `GET /builder/sessions`, `GET /builder/sessions/{id}/viz`, `GET /builder/sessions/{id}/events`, `POST /builder/sessions/{id}/control` *(operator `steer`/`spawn`/`remove`/`cancel`)*, `POST /builder/sessions/{id}/eval`.
 
 ---
 
-## 3. Observe Swarm Behavior (`flotilla viz`)
-
-Inspect any local or live run's topology, peer-to-peer messages, dynamic `+ SPAWN` / `× REMOVE` arrows, artifact handoffs, and per-model cost with interactive time-scrubber playback:
+## 4. Observe (`flotilla viz`) & Eval (`flotilla eval`)
 
 ```bash
-flotilla viz jobs/repo-audit-20261201... --open         # standalone HTML visualizer
-flotilla viz jobs/repo-audit-20261201... --serve        # live auto-refreshing server
-flotilla viz jobs/repo-audit-20261201... --ascii        # Rich terminal summary
-```
+# Visualize any local run (or open /builder/sessions/<id>/viz on Modal):
+flotilla viz jobs/<run_dir> --open      # standalone interactive HTML
+flotilla viz jobs/<run_dir> --serve     # live auto-refreshing server
+flotilla viz jobs/<run_dir> --ascii     # terminal tree view
 
-For deployed Modal apps, open `/builder/sessions/<session_id>/viz` directly in your browser.
-
----
-
-## 4. Turn Any Run Into an Eval (`flotilla eval`)
-
-Run a Harbor eval directly against any deployed Modal session or local run directory — no separate export/pull step:
-
-```bash
-# Evaluate a live deployed Modal session (optionally testing a different model or harness):
-flotilla eval https://<org>--flotilla-demo-swarm-web.modal.run <session_id> \
+# 1-step Harbor eval straight from a live Modal session or local run:
+flotilla eval https://<org>--flotilla-swarm-web.modal.run <session_id> \
   --require-artifact /outputs/answer.md \
   --model anthropic/claude-haiku-4-5-20251001
 
-# Evaluate a local production run:
-flotilla eval jobs/repo-audit-20261201... --verifier ./checks/test.sh
+flotilla eval jobs/<run_dir> --verifier ./checks/test.sh
 ```
 
-Under the hood, Flotilla freezes the recorded inputs, attaches your verifier, runs inside a fresh Harbor sandbox with `verify=True`, and reports pass/fail, rewards, and cost delta vs the production baseline.
+*(Need a standalone Harbor task folder to commit or run with `harbor run` / `oddish run`? Use `flotilla promote <run_dir> --out ./evals/case-01 --verifier test.sh`.)*
 
-*(Need a standalone Harbor task directory to commit to git or pass to `harbor run` / `oddish run`? `flotilla promote <run_dir> --out ./evals/case-01 --verifier test.sh` writes one directly.)*
-
----
-
-## Patterns & Configuration
-
-```bash
-flotilla patterns              # list starter workflow templates
-flotilla patterns swarm        # print starter swarm YAML
-flotilla inspect <run_dir>     # inspect nodes, models, costs, and outputs
-```
-
-Global defaults live in `flotilla.toml`, `.env`, or `FLOTILLA_*` env vars. See [docs/architecture.md](docs/architecture.md) for isolation, `CollabBridge`, and Modal architecture details.
+See [docs/architecture.md](docs/architecture.md) for isolation, `CollabBridge`, and Modal runtime internals.
