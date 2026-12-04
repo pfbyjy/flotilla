@@ -73,7 +73,7 @@ class ElasticModalPeerEnv(ServiceEnvironment):
         if self._terminated:
             return ExecResult(stdout="", stderr="Sandbox already terminated.", return_code=1)
 
-        effective_user = user if user is not None else self.default_user
+        effective_user = self._exec_user(user)
         if effective_user is not None:
             if isinstance(effective_user, int):
                 user_arg = f"$(getent passwd {effective_user} | cut -d: -f1)"

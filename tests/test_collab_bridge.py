@@ -71,7 +71,14 @@ class LocalIsolatedMultiServiceEnv:
             else f"{svc_root}/run/flotilla/board"
         )
         rewritten = command.replace("/run/flotilla/board", board_root)
-        for prefix in ("/usr/local/bin", "/outputs", "/inputs", "/workspace", "/tmp/flotilla"):
+        for prefix in (
+            "/usr/local/bin",
+            "/outputs",
+            "/inputs",
+            "/workspace",
+            "/tmp/flotilla",
+            "/logs/agent",
+        ):
             rewritten = rewritten.replace(prefix, f"{svc_root}{prefix}")
         return rewritten
 
