@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from harbor.environments.base import BaseEnvironment, ExecResult
+from harbor.environments.ssh import StreamHandle
 
 _MAX_INLINE_B64_CHARS = 32_000
 
@@ -65,6 +66,32 @@ class ServiceEnvironment:
         if user is not None:
             return user
         return getattr(self._base, "default_user", None)
+
+    @property
+    def stream_enabled(self) -> bool:
+        """Whether live trajectory streaming can reach this service.
+
+        A sidecar streams only when the base environment's stream handle can select a
+        Compose service (its reference has a `service` key); otherwise streaming would read
+        the main container's sessions.
+        """
+        if not getattr(self._base, "stream_enabled", False):
+            return False
+        return self.is_main or "service" in self._base.stream_handle.reference
+
+    @property
+    def stream_handle(self) -> StreamHandle:
+        """The base handle, pointed at this service with the main container's workspace cleared."""
+        handle = self._base.stream_handle
+        if self.is_main:
+            return handle
+        if "service" not in handle.reference:
+            raise NotImplementedError(
+                f"The {handle.provider} stream handle cannot select service '{self._service}'."
+            )
+        return handle.model_copy(
+            update={"reference": {**handle.reference, "service": self._service}, "workspace": None}
+        )
 
     @contextlib.contextmanager
     def with_default_user(self, user: str | int | None) -> Generator[None, None, None]:

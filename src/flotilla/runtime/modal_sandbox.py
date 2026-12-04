@@ -61,6 +61,10 @@ class ElasticModalPeerEnv(ServiceEnvironment):
     def terminated(self) -> bool:
         return self._terminated
 
+    @property
+    def stream_enabled(self) -> bool:
+        return False
+
     async def exec(
         self,
         command: str,
