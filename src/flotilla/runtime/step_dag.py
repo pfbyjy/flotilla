@@ -19,6 +19,7 @@ import json
 import logging
 import shutil
 import tomllib
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -193,6 +194,7 @@ class FlotillaDagRunner:
         }
         self._pools = PoolManager(config.pools)
         self._installed_agents: set[tuple[str, str]] = set()
+        self._agent_runs: Counter[str] = Counter()
         self._setup_lock = asyncio.Lock()
         self._setup_pair_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
@@ -228,6 +230,19 @@ class FlotillaDagRunner:
         if name not in self._service_envs:
             self._service_envs[name] = ServiceEnvironment(self.base_env, name)
         return self._service_envs[name]
+
+    async def _kill_leftover_exec_processes(self, svc_env: ServiceEnvironment) -> None:
+        """Kill exec processes on `svc_env` once no agent run is active on it any more."""
+        if self._agent_runs[svc_env.service] > 0 or getattr(svc_env, "terminated", False):
+            return
+        try:
+            await svc_env.kill_exec_processes()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not kill leftover exec processes on service '%s': %s",
+                svc_env.service,
+                exc,
+            )
 
     def resolve_agent_config(
         self,
@@ -583,19 +598,26 @@ class FlotillaDagRunner:
         rt_token = set_active_agent_context(effective_rt)
         try:
             async with self._acquire_provider_slot(provider):
-                with (
-                    svc_env.with_default_user(self.config.agent.user),
-                    svc_env.scoped_exec_env(merged_env),
-                ):
-                    coro = (
-                        agent.resume(instruction, svc_env, ctx)  # type: ignore[arg-type]
-                        if use_resume
-                        else agent.run(instruction, svc_env, ctx)  # type: ignore[arg-type]
-                    )
-                    if timeout_sec is not None:
-                        await asyncio.wait_for(coro, timeout=timeout_sec)
-                    else:
-                        await coro
+                self._agent_runs[svc_env.service] += 1
+                try:
+                    with (
+                        svc_env.with_default_user(self.config.agent.user),
+                        svc_env.scoped_exec_env(merged_env),
+                    ):
+                        coro = (
+                            agent.resume(instruction, svc_env, ctx)  # type: ignore[arg-type]
+                            if use_resume
+                            else agent.run(instruction, svc_env, ctx)  # type: ignore[arg-type]
+                        )
+                        if timeout_sec is not None:
+                            await asyncio.wait_for(coro, timeout=timeout_sec)
+                        else:
+                            await coro
+                except BaseException:
+                    self._agent_runs[svc_env.service] -= 1
+                    await self._kill_leftover_exec_processes(svc_env)
+                    raise
+                self._agent_runs[svc_env.service] -= 1
         finally:
             reset_active_agent_context(rt_token)
 
@@ -978,6 +1000,8 @@ class FlotillaDagRunner:
                         task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await task
+                    elif req.peer not in elastic_envs:
+                        await self._kill_leftover_exec_processes(participant_envs[req.peer])
 
                     if req.peer in elastic_envs:
                         await elastic_envs.pop(req.peer).terminate()

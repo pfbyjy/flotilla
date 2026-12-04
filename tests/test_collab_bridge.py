@@ -15,11 +15,15 @@ from harbor.environments.base import ExecResult
 
 from flotilla.bridges.collab import CollabBridge
 from flotilla.models.dag import BoardConfig, CollabParticipant
-from flotilla.runtime.service_env import ServiceEnvironment
+from flotilla.runtime.service_env import KILL_EXEC_PROCESSES_SCRIPT, ServiceEnvironment
 
 
 class LocalIsolatedMultiServiceEnv:
-    """Filesystem-backed fake Harbor BaseEnvironment with per-service isolated temp dirs."""
+    """Filesystem-backed fake Harbor BaseEnvironment with per-service isolated temp dirs.
+
+    Commands run on the host, so the exec-process killer is recorded in `killed_services`
+    instead of being executed.
+    """
 
     def __init__(self, root: Path, *, shared_dir: Path | None = None) -> None:
         self.root = root
@@ -28,6 +32,7 @@ class LocalIsolatedMultiServiceEnv:
             f"fake_env_overlays_{id(self)}", default=()
         )
         self.default_user: str | int | None = None
+        self.killed_services: list[str] = []
 
     def is_main_service(self, service: str | None) -> bool:
         return service in (None, "main")
@@ -99,6 +104,9 @@ class LocalIsolatedMultiServiceEnv:
         user: str | int | None = None,
     ) -> ExecResult:
         svc = service or "main"
+        if command == KILL_EXEC_PROCESSES_SCRIPT:
+            self.killed_services.append(svc)
+            return ExecResult(stdout="", stderr="", return_code=0)
         cmd = self._rewrite_cmd(svc, command)
         merged = self._merged_env(svc, env)
         work_cwd = str(self._map_path(svc, cwd)) if cwd else str(self.service_root(svc))
