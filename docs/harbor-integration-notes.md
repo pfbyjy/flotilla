@@ -1,0 +1,55 @@
+# Harbor integration notes
+
+These notes come from running Harbor tasks where several agents share one Compose project, each agent in its own service, and from porting the fixes that setup needed into Flotilla. Everything below was checked against Flotilla `main` at 04c941a (v0.4.0) with Harbor 0.27.0, the version `uv.lock` pins.
+
+Flotilla aims at production workflows: the `Run` engine, Swarm Apps, live steering, and promoting a run into an eval. A minimal eval runner only has to start a task, run its agents, and grade. Several suggestions below are about keeping those two goals from pulling on the same code, not about removing features.
+
+Three fixes are already open as separate pull requests:
+
+- [#1](https://github.com/pfbyjy/flotilla/pull/1) kills the processes an interrupted agent run leaves inside its container, so removed, stopped, cancelled, and timed-out peers stop acting before outputs are collected, the verifier runs, or the container is reused.
+- [#2](https://github.com/pfbyjy/flotilla/pull/2) makes installed Harbor harnesses work on sidecar services: bash for agent commands, `/logs/agent`, a readiness wait before setup, the agent's `extra_env`, and the service's own Compose `user:`.
+- [#3](https://github.com/pfbyjy/flotilla/pull/3) wraps every step and peer run in Harbor's `sync_trajectory()` and gives sidecars a stream handle that selects their own service.
+
+## 1. ServiceEnvironment and the MultiStepTrial patch
+
+`ServiceEnvironment` (`src/flotilla/runtime/service_env.py`) is a plain class that agents receive as their environment through `# type: ignore[arg-type]` in `step_dag.py`. Anything it does not define falls through `__getattr__` to the base environment, and the base environment's methods act on `main`. On Harbor 0.27.0 that includes `is_dir`, `ensure_dirs`, `empty_dirs`, `is_path_mounted` and `scoped_output_callback`. Terminus 2, for example, calls `environment.is_dir(self.skills_dir)` when it builds its skills prompt section, which on a sidecar peer checks the path on `main`. `stream_enabled` and `stream_handle` had the same problem until [#3](https://github.com/pfbyjy/flotilla/pull/3).
+
+A subclass of `BaseEnvironment` whose `exec`, upload and download go through the base environment's `service_*` methods, and whose `start` and `stop` raise because the Compose project owns them, would turn each of these into either a correct per-service call or a visible `NotImplementedError`. The type ignores go away with it, and a new `BaseEnvironment` method in a Harbor release can no longer silently target `main`.
+
+`install_flotilla_runtime()` (`src/flotilla/runtime/step_dag.py`) replaces `MultiStepTrial._prepare` and `_run` for the whole process. `_RUNTIME_INSTALLED` makes every later call a no-op, so the `FlotillaSettings` from the first call stay in force: `HarborSandboxBackend.execute_trial()` calls it on every trial, but a second `Run` with different settings in the same process still gets the first one's. The control channel reaches the runner through the `_ACTIVE_CONTROL_CHANNEL` `ContextVar`. The patched methods also re-implement parts of Harbor's trial (verifier dispatch, stopping the environment) and leave out others that Harbor's own `_prepare` and `_run` perform: `_validate_agent_capabilities()`, the agent setup timeout, and the `AGENT_START`/`AGENT_END` hooks.
+
+A `MultiStepTrial` subclass that `HarborSandboxBackend` constructs with its settings and control channel as constructor arguments would keep the same behavior without process-global state, and would make each Harbor upgrade a matter of re-reading the methods it overrides. If Harbor gains a way to choose the trial class per task, Flotilla could select it from `task.toml` instead of detecting Flotilla keys inside a patched method.
+
+## 2. Message transport
+
+With `transport = "host_relay"` (the default), `CollabBridge.start_relay()` (`src/flotilla/bridges/collab.py`) runs `sync_once()` every `poll_interval_sec` (0.5 s by default). Each pass sends one batched `sh` exec to every live peer to drain its outbox, ledger, shared-file and control directories, then more execs to deliver inboxes and sync the roster, ledger and shared files when something changed. That is at least N remote execs per pass for N peers even when nobody is talking, about 100 per second for 50 peers at the default interval, and each one is a `docker compose exec` or a Modal sandbox exec call. Inside the container, `collab read --wait` polls its inbox every 0.25 s (every second in the `sh` fallback). `shared_volume` avoids the execs but needs a mount every peer shares, which separate elastic Modal sandboxes do not have.
+
+The RFC 0005 Forum (`src/flotilla/services/forum.py`) is a host-side `ForumStore` that `ShellToolAgent` reaches in-process through its native `forum_*` tools. The injected `collab` CLI has no forum commands, so harnesses running inside containers see the collab board but not the Forum.
+
+A small HTTP broker would make delivery push-based and give container harnesses the Forum too. The `collab` CLI would talk to it with `curl`, `wget` or `python3`, whichever the image has, the same way it already falls back between `python3` and `sh`. The broker could be a Compose service in the task's project, or an endpoint in the host process exposed to elastic peers through a Modal tunnel. The cost is that peers need network access to the broker, while `host_relay` works with no network at all, which matters for tasks that disable egress, so `host_relay` is worth keeping as the fallback.
+
+## 3. Standby recycling and workspace isolation
+
+When a peer is removed, `_handle_remove` in `_execute_collab_or_swarm_step` returns its service to `standby_queue` (or releases its pool lease), and the next spawn on that service only runs `clean_paths(["/outputs"])`, plus the room directory under `host_relay`. Pool leases reset the pool's `reset_paths`, and only when the step does not resume. Everything else carries over to the next peer: `/workspace`, `/tmp`, the home directory with the previous harness's config and session history, `/logs/agent`, installed tools, and, before [#1](https://github.com/pfbyjy/flotilla/pull/1), the previous peer's running processes. A spawned reviewer can therefore read what the removed author left behind, which matters for blind-review and isolation patterns.
+
+Elastic Modal peers (`src/flotilla/runtime/modal_sandbox.py`) do not have this problem: each spawn creates a fresh `modal.Sandbox` and terminates it when the peer finishes or is removed. Their cost is boot time plus a full harness install on every spawn.
+
+Two directions that keep both modes:
+
+- For Compose standbys, recreate the service (`docker compose up -d --force-recreate --no-deps <service>` or the provider's equivalent) before reuse, or document exactly what a reset covers so task authors can choose `reset_paths` accordingly.
+- For elastic peers, snapshot a sandbox's filesystem once its harness is installed and boot later peers from that image, so on-demand isolation does not pay the install on every spawn.
+
+## 4. Outer Run DAG and inner FlotillaDagRunner
+
+There are two schedulers. `Run.workflow()` (`src/flotilla/run.py`) runs jobs with `needs`, `matrix`, `min_succeeded` quorum and per-job `on_error` (`fail`, `continue`, `fallback`). `FlotillaDagRunner.run()` runs steps inside one trial with `depends_on`, `StepJoinConfig` quorum, `_is_step_useful` cancellation, per-participant `on_error`, retries and loops. `Run.agent()`, `swarm()` and `map()` compile each node into a `FlotillaTaskConfig` and run it as a Harbor trial, with `Run`'s retry settings passed down as the inner step's `StepRetryConfig`; `Run.dag()` runs a whole inner DAG in one trial.
+
+Both layers have quorum and failure policies with different semantics, so the same intent written as YAML jobs and as `task.toml` steps can behave differently on failure. A stated boundary would help: the outer layer owns everything that crosses trials or sandboxes (provisioning, matrix fan-out, fallback agents, promotion to evals), and the inner layer owns what happens among the containers of one trial (artifact handoff, collab rooms, pools). Sharing one quorum and failure-policy model between the two, in one module, would make the two front ends agree where they overlap.
+
+## 5. Smaller items
+
+- **MCP servers and skills for steps and peers.** `_default_agent_builder` calls `AgentFactory.create_agent_from_config(config, logs_dir=...)` with no `mcp_servers` or `skills_dir`. Harbor's `Trial._init_agent` passes `merge_mcp_servers(task.config.environment.mcp_servers, agent.mcp_servers)` and the effective skills directory, and `_patched_prepare` uploads injected skills only to `main`. Steps and peers therefore lose the task's MCP servers, and sidecar agents never get skills. Merging task, agent-spec and participant MCP servers per agent, and uploading skills to every service that runs an agent, would close the gap.
+- **Logs and usage of interrupted runs.** `_run_agent_once` downloads `/logs/agent` and fills the `AgentContext` only when the run returns normally. A peer that is removed, cancelled by `stop_when`, or times out never has its logs synced, so its trajectory and token usage are missing from `step_logs` and from the cost rollup. Syncing in a `finally` block, after its processes are stopped, would keep that spend visible.
+- **Unknown cost stays unknown.** `aggregate_step_usage` (`src/flotilla/runtime/usage.py`) and `HarborSandboxBackend.execute_trial` turn a missing `cost_usd` into `0.0` (`usage.cost_usd or 0.0`), so a model without pricing reports $0. Keeping `None` through the rollup and showing it as unknown would avoid under-reporting.
+- **Uploads to sidecars.** Harbor 0.27.0 has no per-service upload, so `ServiceEnvironment.upload_bytes` sends sidecar files as base64 in 32,000-character chunks, one exec per chunk, and directories as a base64 tarball. That is fine for prompts and small inputs and slow for large ones. If a later Harbor adds `service_upload_file`/`service_upload_dir`, using them when present and keeping base64 as the fallback would remove most of those execs.
+- **Messages posted right before a peer exits.** `_live_peer_envs` skips peers that are done, and `notify_peer_exited` marks a peer done as soon as its agent returns, after polling only its done markers. A `collab post` immediately followed by the agent exiting, without `collab done`, can stay in the outbox and never be delivered. Draining the outbox in `notify_peer_exited` before marking the peer done would fix it.
+- **Removal message before roster update.** `remove_peer` delivers the "removed" system message before `_sync_peers_roster()`, so a peer that runs `collab peers` right after reading the message can still see the removed peer as active. `tests/test_docker_e2e.py::test_real_docker_dynamic_swarm_spawn_remove_and_viz` checks exactly that and fails intermittently on `main` (1 in 6 local runs). Syncing the roster before delivering membership messages would make it deterministic.
